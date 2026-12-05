@@ -183,6 +183,27 @@ void SubmapGrid::ensureBounds(
   }
 }
 
+namespace
+{
+// 4 KiB L1 常驻查表：将 [-8, +8] log-odds 映射为 [0, 254] 量化概率，消除 updateCell 逐格 exp()
+inline std::uint8_t logOddsToProbU8Fast(float lo)
+{
+  static const std::array<std::uint8_t, 4096> kLut = []() {
+      std::array<std::uint8_t, 4096> t{};
+      for (int i = 0; i < 4096; ++i) {
+        const double x = -8.0 + (16.0 * static_cast<double>(i)) / 4095.0;
+        const double p = 1.0 / (1.0 + std::exp(-x));
+        t[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(
+          std::clamp(std::lround(p * 254.0), 0L, 254L));
+      }
+      return t;
+    }();
+  const float clamped = std::clamp(lo, -8.0f, 8.0f);
+  const int lut_idx = static_cast<int>((clamped + 8.0f) * (4095.0f / 16.0f) + 0.5f);
+  return kLut[static_cast<std::size_t>(lut_idx)];
+}
+}  // namespace
+
 void SubmapGrid::updateCell(
   int ix, int iy, float delta_l, bool count_obs, std::uint16_t scan_stamp)
 {
@@ -201,11 +222,13 @@ void SubmapGrid::updateCell(
       return;
     }
   }
-  const float lo = std::clamp(log_odds_[idx] + delta_l, l_min_, l_max_);
-  log_odds_[idx] = lo;
-  const double p = logOddsToProb(lo);
-  prob_u8_[idx] = static_cast<std::uint8_t>(std::clamp(std::lround(p * 254.0), 0L, 254L));
-  observed_[idx] = 1;
+  const float prev_lo = log_odds_[idx];
+  const float lo = std::clamp(prev_lo + delta_l, l_min_, l_max_);
+  if (lo != prev_lo || observed_[idx] == 0u) {
+    log_odds_[idx] = lo;
+    prob_u8_[idx] = logOddsToProbU8Fast(lo);
+    observed_[idx] = 1;
+  }
   if (count_obs && has_counters) {
     if (delta_l > 0.0f) {
       const bool first_hit_in_scan = (scan_stamp == 0u || hit_scan_stamp_[idx] != scan_stamp);

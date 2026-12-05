@@ -546,3 +546,35 @@ TEST(SubmapGridTest, MatchScanIeskfConvergesDirectlyAndUpdatesGyroBias)
   EXPECT_GT(eig.eigenvalues()(0), 0.0);
   EXPECT_LT(res.posterior_P4(2, 2), P4(2, 2));
 }
+
+TEST(SubmapGridTest, UpdateCellLutMatchesExactSigmoidWithinOneLsb)
+{
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  cfg.hit_prob = 0.70;
+  cfg.miss_prob = 0.35;
+  SubmapGrid grid(0, Pose2(0.0, 0.0, 0.0), cfg);
+  Scan s;
+  s.points.emplace_back(1.0, 0.0);
+  s.points.emplace_back(2.0, 0.0);
+  for (int i = 0; i < 10; ++i) {
+    grid.insertScan(Pose2(0.0, 0.0, 0.0), s);
+  }
+  // 验证量化概率缓存与精确概率读取在全图范围内误差 <= 1/254
+  const auto & p8 = grid.quantizedProbData();
+  ASSERT_EQ(p8.size(), static_cast<std::size_t>(grid.width() * grid.height()));
+  int observed_cnt = 0;
+  for (int iy = 0; iy < grid.height(); ++iy) {
+    for (int ix = 0; ix < grid.width(); ++ix) {
+      const std::uint8_t q = p8[static_cast<std::size_t>(iy) * grid.width() + ix];
+      if (q == 255u) {
+        continue;
+      }
+      ++observed_cnt;
+      const double exact_p = grid.probabilityAtCell(ix, iy);
+      const double lut_p = static_cast<double>(q) / 254.0;
+      EXPECT_LE(std::abs(exact_p - lut_p), 1.0 / 254.0 + 1e-6);
+    }
+  }
+  EXPECT_GT(observed_cnt, 10);
+}

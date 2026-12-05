@@ -622,7 +622,10 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     if (should_opt) {
       PoseGraph2D g = job.graph_snapshot;
       g.addEdge(res.edge);
-      (void)g.optimize(job.graph_opt);
+      // 后台异步闭环仅回传优化位姿，关闭联合标定附加 3 维稠密边与回代方差计算
+      PoseGraphOptions precheck_opt = job.graph_opt;
+      precheck_opt.enable_joint_calib_opt = false;
+      (void)g.optimize(precheck_opt);
       const std::size_t n_nodes = g.numNodes();
       res.optimized_poses.reserve(n_nodes);
       for (std::size_t i = 0; i < n_nodes; ++i) {
