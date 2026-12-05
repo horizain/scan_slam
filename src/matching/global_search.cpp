@@ -1418,7 +1418,7 @@ GlobalResult global_relocalize_bev_first(
   const double spent_ms = std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now() - t0).count();
   const double rem_ms = (max_time_ms > 0.0) ?
-    std::max(20.0, max_time_ms - spent_ms) : 0.0;
+    std::max(25.0, max_time_ms - spent_ms) : 0.0;
   return global_correlative(
     field, scan, beams_subsample, ang_step, n_hypotheses, rem_ms);
 }

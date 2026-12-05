@@ -228,7 +228,9 @@ void AsyncGlobalWorker::worker_loop()
       const double eff_max_time_ms =
         (std::isfinite(job.max_time_ms_override) && job.max_time_ms_override >= 0.0) ?
         job.max_time_ms_override : local_cfg.max_time_ms;
-      if (local_cfg.enable_bev_recall) {
+      const bool allow_bev = local_cfg.enable_bev_recall &&
+        (eff_max_time_ms <= 0.0 || eff_max_time_ms >= 60.0);
+      if (allow_bev) {
         if (cached_bev_field_ != job.field.get()) {
           cached_bev_index_.build(*job.field, 2.0);
           cached_bev_field_ = job.field.get();
