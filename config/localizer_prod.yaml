@@ -12,6 +12,8 @@
     global_timeout_scans: 50          # GLOBAL 无竞争假设持续 50 帧未恢复升级 LOST
     scan_timeout: 2.0                 # 雷达断流 2.0s 上报 SCAN_TIMEOUT 并停刷旧 TF
     enable_imu_scale_guard: true
+    enable_ieskf_tracking: true
+    enable_bev_global_recall: true
 
     # 大地图 OOM 护栏
     map_max_memory_mb: 512            # 单张 MapField 预估内存上限 (MB)

@@ -43,6 +43,8 @@ struct GlobalWorkerConfig
   double ang_step{0.0};            // <=0 表示按有效射程 p90 与 σ 自动推导
   int n_hypotheses{8};
   double max_time_ms{220.0};       // 墙钟熔断预算 (ms)，<=0 表示不限
+  bool enable_bev_recall{true};    // 开启旋转不变 BEV 描述子 Top-K 快速召回（未命中无缝回退全图 B&B）
+  int bev_top_k{6};
   std::vector<int> cpu_affinity;   // Linux 绑核列表（例如 RK3399 可设 {5} 或 {2, 3}）
   int nice_value{10};              // Linux 调度 nice 降权值（越大优先级越低，0 表示不调整）
   std::string thread_name{"sloc_global"};  // OS 线程名（Linux 最长 15 字符）
@@ -118,6 +120,8 @@ private:
   GlobalWorkerResult latest_result_{};
   std::uint64_t next_id_{1};
   std::uint64_t epoch_{0};
+  const MapField * cached_bev_field_{nullptr};
+  MapBevIndex cached_bev_index_{};
 
   std::atomic<bool> busy_{false};
   std::atomic<std::uint64_t> dropped_{0};

@@ -80,6 +80,8 @@
     # --- 里程计与 IMU 融合 ---
     use_imu: false                    # true 时用陀螺航向增量替代轮式 Δθ
     enable_imu_scale_guard: true
+    enable_ieskf_tracking: false      # 2D Wheel-IMU-LiDAR 紧耦合 IESKF 跟踪快路径
+    enable_bev_global_recall: true    # BEV 描述子 Top-K 全局重定位快速召回
     odom_trans_var_per_m: 4.0e-4      # 轮式平移方差系数 (m²/m)
     odom_rot_var_per_rad: 1.0e-3      # 轮式旋转方差系数 (rad²/rad)
     odom_rot_var_per_m: 2.0e-3        # 轮式行驶引发航向漂移系数 (rad²/m)

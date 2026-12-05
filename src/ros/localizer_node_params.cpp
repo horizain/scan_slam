@@ -190,6 +190,8 @@ void LocalizerNode::declareParameters()
   // 预测噪声与 IMU 融合
   declare_parameter<bool>("use_imu", core_cfg_.use_imu_yaw);
   declare_parameter<bool>("enable_imu_scale_guard", core_cfg_.enable_imu_scale_guard);
+  declare_parameter<bool>("enable_ieskf_tracking", core_cfg_.enable_ieskf_tracking);
+  declare_parameter<bool>("enable_bev_global_recall", true);
   declare_parameter<double>(
     "odom_trans_var_per_m", core_cfg_.odom_trans_var_per_m);
   declare_parameter<double>(
@@ -350,6 +352,7 @@ bool LocalizerNode::readAndValidateParameters()
   cfg.max_pred_rot_var = get_parameter("max_pred_rot_var").as_double();
   cfg.use_imu_yaw = get_parameter("use_imu").as_bool();
   cfg.enable_imu_scale_guard = get_parameter("enable_imu_scale_guard").as_bool();
+  cfg.enable_ieskf_tracking = get_parameter("enable_ieskf_tracking").as_bool();
   cfg.odom_trans_var_per_m =
     get_parameter("odom_trans_var_per_m").as_double();
   cfg.odom_rot_var_per_rad =
@@ -660,6 +663,8 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       next_cfg.use_imu_yaw = p.as_bool();
     } else if (name == "enable_imu_scale_guard") {
       next_cfg.enable_imu_scale_guard = p.as_bool();
+    } else if (name == "enable_ieskf_tracking") {
+      next_cfg.enable_ieskf_tracking = p.as_bool();
       core_changed = true;
     } else if (name == "match_window_lin") {
       const double v = p.as_double();
@@ -981,6 +986,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       wcfg.ang_step = 0.0;
       wcfg.n_hypotheses = 8;
       wcfg.max_time_ms = global_max_time_ms_;
+      wcfg.enable_bev_recall = get_parameter("enable_bev_global_recall").as_bool();
       wcfg.nice_value = global_worker_nice_;
       wcfg.cpu_affinity = global_worker_cpu_affinity_;
       pipeline_->update_global_worker(wcfg);

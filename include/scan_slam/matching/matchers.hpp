@@ -23,6 +23,7 @@
 //   ComposedMatcher         Correlative(捕获) → FieldGn(精修)：两级流水线
 //   GlobalCorrelative       金字塔 max-pool 全局搜索（冷启动重定位）
 // ============================================================================
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -88,10 +89,28 @@ public:
 // ---------- SDF 连续场高斯-牛顿（点-线等价） ----------
 class FieldGnMatcher : public Matcher {
 public:
+  struct IeskfResult
+  {
+    MatchResult match{};
+    double gyro_bias_delta{0.0};
+    Eigen::Matrix4d posterior_P4{Eigen::Matrix4d::Identity()};
+    int iterations{0};
+    bool converged{false};
+  };
+
   MatchResult match(
     const MapField & field, const Pose2 & prior,
     const Scan & scan,
     const MatchOptions & opt) const override;
+
+  // 2D Wheel-IMU-LiDAR 紧耦合迭代误差状态卡尔曼更新（直接对 MapField SDF 残差迭代）
+  IeskfResult matchIeskf(
+    const MapField & field,
+    const Pose2 & prior,
+    const Eigen::Matrix4d & P4_prior,
+    const Scan & scan,
+    const MatchOptions & opt,
+    double sdf_obs_var = 0.04) const;
 };
 
 // ---------- 经典 ICP（点到点，最近单元对应） ----------
@@ -204,5 +223,36 @@ std::shared_ptr<Matcher> make_matcher(
   const std::string & name,
   const OccupancyGrid * grid = nullptr,
   double ndt_voxel = 0.5);
+
+// 静态全局地图旋转不变 25 维 BEV 描述子空间索引（加速万平米级冷启动/绑架重定位）
+class MapBevIndex
+{
+public:
+  void build(const MapField & field, double anchor_step_m = 2.0);
+  bool empty() const {return anchors_.empty();}
+  std::size_t size() const {return anchors_.size();}
+  std::vector<Vec2> queryTopK(
+    const Scan & scan, int top_k = 6, double min_sep_m = 2.5) const;
+
+private:
+  struct Anchor
+  {
+    Vec2 pos;
+    std::array<float, 25> desc;
+  };
+  std::vector<Anchor> anchors_;
+};
+
+// BEV Top-K 局部窗口 B&B 快速重定位（未达高置信门槛时无缝回退全图 global_correlative）
+GlobalResult global_relocalize_bev_first(
+  const MapField & field,
+  const MapBevIndex & bev_index,
+  const Scan & scan,
+  int beams_subsample = 3,
+  double ang_step = 0.05,
+  int n_hypotheses = 8,
+  double max_time_ms = 0.0,
+  int bev_top_k = 6,
+  double bev_min_accept_score = 0.68);
 
 }  // namespace sloc

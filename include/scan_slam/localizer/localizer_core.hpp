@@ -112,6 +112,11 @@ struct CoreConfig
   bool use_visibility_check{true};
   bool use_map_prior{true};        // 启用 MapField 离线结构张量退化先验与孪生主动播种
   bool adaptive_window{true};      // 按先验协方差 sqrt(P_pred) 动态缩放局部粗搜窗
+  // 2D Wheel-IMU-LiDAR 紧耦合 IESKF 跟踪快路径（平稳帧跳过粗搜，边界帧自动回退粗搜）
+  bool enable_ieskf_tracking{false};
+  double ieskf_fallback_min_score{0.62};
+  double ieskf_fallback_min_inlier{0.58};
+  double ieskf_sdf_obs_var{0.04};
   // 匹配器选项（跟踪窗口基准）
   MatchOptions match_opt{};
 };
@@ -215,6 +220,8 @@ public:
   double gyro_bias_var() const {return P4_(3, 3);}
   bool imu_scale_anomaly_detected() const {return imu_scale_guard_.tripped();}
   double last_imu_scale_ratio() const {return imu_scale_guard_.last_scale_ratio();}
+  std::uint64_t ieskf_direct_frames() const {return ieskf_direct_frames_;}
+  std::uint64_t ieskf_fallback_frames() const {return ieskf_fallback_frames_;}
   // map→odom TF（供 ROS 层发布；基于上一帧扫描时刻锚定的 odom，不受帧间 odom 抖动影响）
   Pose2 map_to_odom() const;
 
@@ -238,6 +245,8 @@ private:
   MatchOptions build_adaptive_match_options(
     bool odom_jump, bool imu_used, double dt_imu,
     double raw_dtrans, double raw_drot, const Cov4 & P4_pred) const;
+  CoreOutput apply_ieskf_posterior(
+    const Pose2 & pred, const FieldGnMatcher::IeskfResult & ieskf_res, CoreOutput & out);
   void check_imu_scale_anomaly(
     double prev_theta, double matched_theta, double raw_imu_dyaw,
     double dt_imu, double raw_odom_dyaw, double inlier_ratio,
@@ -273,6 +282,8 @@ private:
   double imu_yaw_at_last_scan_{0.0};
   double imu_dt_accum_{0.0};
   ImuScaleGuard imu_scale_guard_{};
+  std::uint64_t ieskf_direct_frames_{0};
+  std::uint64_t ieskf_fallback_frames_{0};
   bool has_imu_{false};
   bool imu_consumed_{true};    // true=上一帧已消费，新帧需重新积累
   int reject_streak_{0};
