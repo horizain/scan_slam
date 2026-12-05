@@ -862,7 +862,7 @@ TEST(MatchersTest, WindowedCorrelativeBnbPrefersPriorInRepetitiveCorridor)
 
 TEST(MatchersTest, FieldGnIeskfConvergesAndUpdatesGyroBias)
 {
-  using namespace sloc;
+  using namespace sloc;  // NOLINT
   const auto grid = sim::make_warehouse(0.05);
   MapField field;
   ASSERT_TRUE(field.build(grid, 0.20));
@@ -904,7 +904,7 @@ TEST(MatchersTest, FieldGnIeskfConvergesAndUpdatesGyroBias)
 
 TEST(MatchersTest, MapBevIndexRelocalizesFastAndAccurately)
 {
-  using namespace sloc;
+  using namespace sloc;  // NOLINT
   const auto grid = sim::make_warehouse(0.05);
   MapField field;
   ASSERT_TRUE(field.build(grid, 0.20));

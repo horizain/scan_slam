@@ -2260,7 +2260,7 @@ TEST(LocalizerCore, ImuScaleAnomalyTripsAndFallsBackToOdom)
 
 TEST(LocalizerCoreTest, IeskfTrackingHitsDirectPathAndFallsBackOnOdomJump)
 {
-  using namespace sloc;
+  using namespace sloc;  // NOLINT
   const auto grid = sim::make_warehouse(0.05);
   auto field = std::make_shared<MapField>();
   ASSERT_TRUE(field->build(grid, 0.20));

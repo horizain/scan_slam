@@ -425,6 +425,55 @@ MatchOptions LocalizerCore::build_adaptive_match_options(
   return active_opt;
 }
 
+CoreOutput LocalizerCore::apply_ieskf_posterior(
+  const Pose2 & pred, const FieldGnMatcher::IeskfResult & ieskf_res, CoreOutput & out)
+{
+  Eigen::Vector4d dx(
+    ieskf_res.match.pose.x - pred.x,
+    ieskf_res.match.pose.y - pred.y,
+    wrap_angle(ieskf_res.match.pose.theta - pred.theta),
+    ieskf_res.gyro_bias_delta);
+  if (cfg_.max_update_trans > 0.0) {
+    const double tn = std::hypot(dx(0), dx(1));
+    if (tn > cfg_.max_update_trans) {
+      const double sc = cfg_.max_update_trans / tn;
+      dx(0) *= sc;
+      dx(1) *= sc;
+      out.diag.ekf_update_clamped = true;
+    }
+  }
+  if (cfg_.max_update_rot > 0.0 && std::abs(dx(2)) > cfg_.max_update_rot) {
+    dx(2) *= cfg_.max_update_rot / std::abs(dx(2));
+    out.diag.ekf_update_clamped = true;
+  }
+  last_pose_ = Pose2(pred.x + dx(0), pred.y + dx(1), wrap_angle(pred.theta + dx(2)));
+  const double max_b = std::max(0.0, cfg_.max_gyro_bias);
+  if (out.diag.imu_scale_anomaly) {
+    gyro_bias_ = 0.0;
+  } else {
+    const double raw_next_b = gyro_bias_ + dx(3);
+    out.diag.gyro_bias_saturated = (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9);
+    gyro_bias_ = std::clamp(raw_next_b, -max_b, max_b);
+  }
+  P4_ = 0.5 * (ieskf_res.posterior_P4 + ieskf_res.posterior_P4.transpose());
+  reject_streak_ = 0;
+  global_fail_streak_ = 0;
+  has_mahal_soft_cand_ = false;
+  ++stable_tracking_streak_;
+  if (state_ == LocState::TRACKING && !hypotheses_.empty() &&
+    stable_tracking_streak_ >= std::max(1, cfg_.hyp_confirm_frames))
+  {
+    clear_hypotheses();
+  }
+  out.pose = last_pose_;
+  out.covariance = last_cov();
+  out.state = state_;
+  out.accepted = true;
+  out.reject_streak = 0;
+  first_fix_ = true;
+  return out;
+}
+
 void LocalizerCore::check_imu_scale_anomaly(
   double prev_theta, double matched_theta, double raw_imu_dyaw,
   double dt_imu, double raw_odom_dyaw, double inlier_ratio,
@@ -869,49 +918,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   record_anomaly(is_anomaly);
 
   if (accept && used_ieskf) {
-    // ---------- IESKF 紧耦合后验直接落位（含步长与陀螺零偏安全限幅） ----------
-    Eigen::Vector4d dx(
-      mr.pose.x - pred.x,
-      mr.pose.y - pred.y,
-      wrap_angle(mr.pose.theta - pred.theta),
-      ieskf_res.gyro_bias_delta);
-    if (cfg_.max_update_trans > 0.0) {
-      const double tn = std::hypot(dx(0), dx(1));
-      if (tn > cfg_.max_update_trans) {
-        const double sc = cfg_.max_update_trans / tn;
-        dx(0) *= sc; dx(1) *= sc; out.diag.ekf_update_clamped = true;
-      }
-    }
-    if (cfg_.max_update_rot > 0.0 && std::abs(dx(2)) > cfg_.max_update_rot) {
-      dx(2) *= cfg_.max_update_rot / std::abs(dx(2));
-      out.diag.ekf_update_clamped = true;
-    }
-    last_pose_ = Pose2(pred.x + dx(0), pred.y + dx(1), wrap_angle(pred.theta + dx(2)));
-    const double max_b = std::max(0.0, cfg_.max_gyro_bias);
-    if (out.diag.imu_scale_anomaly) {
-      gyro_bias_ = 0.0;
-    } else {
-      const double raw_next_b = gyro_bias_ + dx(3);
-      out.diag.gyro_bias_saturated = (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9);
-      gyro_bias_ = std::clamp(raw_next_b, -max_b, max_b);
-    }
-    P4_ = 0.5 * (ieskf_res.posterior_P4 + ieskf_res.posterior_P4.transpose());
-    reject_streak_ = 0;
-    global_fail_streak_ = 0;
-    has_mahal_soft_cand_ = false;
-    ++stable_tracking_streak_;
-    if (state_ == LocState::TRACKING && !hypotheses_.empty() &&
-      stable_tracking_streak_ >= std::max(1, cfg_.hyp_confirm_frames))
-    {
-      clear_hypotheses();
-    }
-    out.pose = last_pose_;
-    out.covariance = last_cov();
-    out.state = state_;
-    out.accepted = true;
-    out.reject_streak = 0;
-    first_fix_ = true;
-    return out;
+    return apply_ieskf_posterior(pred, ieskf_res, out);
   }
 
   if (accept) {

@@ -245,6 +245,8 @@ private:
   MatchOptions build_adaptive_match_options(
     bool odom_jump, bool imu_used, double dt_imu,
     double raw_dtrans, double raw_drot, const Cov4 & P4_pred) const;
+  CoreOutput apply_ieskf_posterior(
+    const Pose2 & pred, const FieldGnMatcher::IeskfResult & ieskf_res, CoreOutput & out);
   void check_imu_scale_anomaly(
     double prev_theta, double matched_theta, double raw_imu_dyaw,
     double dt_imu, double raw_odom_dyaw, double inlier_ratio,
