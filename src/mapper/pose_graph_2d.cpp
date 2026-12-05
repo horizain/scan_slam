@@ -40,6 +40,9 @@ void PoseGraph2D::addEdge(const PoseEdge2D & edge)
     return;
   }
   edges_.push_back(edge);
+  if (edge.is_loop_closure) {
+    ++num_loop_edges_;
+  }
 }
 
 void PoseGraph2D::setNodePose(int node_id, const Pose2 & pose)
@@ -65,21 +68,11 @@ bool PoseGraph2D::isNodeFixed(int node_id) const
   return false;
 }
 
-std::size_t PoseGraph2D::numLoopEdges() const
-{
-  std::size_t count = 0;
-  for (const auto & e : edges_) {
-    if (e.is_loop_closure) {
-      ++count;
-    }
-  }
-  return count;
-}
-
 void PoseGraph2D::clear()
 {
   nodes_.clear();
   edges_.clear();
+  num_loop_edges_ = 0;
   calib_state_ = JointCalibState{};
 }
 

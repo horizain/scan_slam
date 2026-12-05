@@ -93,8 +93,8 @@ struct MapperConfig
   double prior_trans_var{2.5e-3};    // 单步预测平移基准方差 (m^2，σ≈5cm)
   double prior_rot_var{1.5e-3};      // 单步预测航向基准方差 (rad^2，σ≈2.2°)
   bool enable_frontend_ieskf{false};        // 2D Wheel-IMU-LiDAR 紧耦合 IESKF 前端（大残差自动回退粗搜）
-  double ieskf_fallback_min_score{0.45};    // IESKF 直通最低得分，低于此值回退 Correlative 粗搜
-  double ieskf_fallback_min_inlier{0.35};   // IESKF 直通最低内点率，低于此值回退 Correlative 粗搜
+  double ieskf_fallback_min_score{0.58};    // IESKF 直通最低得分，低于此值回退 Correlative 粗搜
+  double ieskf_fallback_min_inlier{0.55};   // IESKF 直通最低内点率，低于此值回退 Correlative 粗搜
   double ieskf_tsdf_obs_var{0.08};          // IESKF 激光 TSDF 观测方差 (m^2)
 
   // 闭环检测参数

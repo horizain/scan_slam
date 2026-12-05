@@ -100,7 +100,7 @@ public:
   std::size_t numNodes() const {return nodes_.size();}
   std::size_t numEdges() const {return edges_.size();}
   const std::vector<PoseEdge2D> & edges() const {return edges_;}
-  std::size_t numLoopEdges() const;
+  std::size_t numLoopEdges() const {return num_loop_edges_;}
   const JointCalibState & jointCalibState() const {return calib_state_;}
 
   // 计算当前所有边的总鲁棒代价
@@ -130,6 +130,7 @@ private:
 
   std::vector<Node> nodes_;
   std::vector<PoseEdge2D> edges_;
+  std::size_t num_loop_edges_{0};
   JointCalibState calib_state_{};
 };
 
