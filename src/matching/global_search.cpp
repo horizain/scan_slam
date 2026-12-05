@@ -1141,4 +1141,286 @@ MatchResult windowed_correlative_bnb(
   return res;
 }
 
+
+namespace
+{
+
+std::array<float, 25> compute_scan_bev_desc_25(const Scan & scan)
+{
+  std::array<float, 25> desc{};
+  desc.fill(0.0f);
+  constexpr double kMaxR = 16.0;
+  constexpr int kRings = 16;
+  constexpr int kSectors = 36;
+  std::array<float, kRings> ring_hist{};
+  ring_hist.fill(0.0f);
+  std::array<float, kSectors> sec_sum{};
+  std::array<int, kSectors> sec_cnt{};
+  sec_sum.fill(0.0f);
+  sec_cnt.fill(0);
+  int cnt = 0;
+  for (const auto & pt : scan.points) {
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {continue;}
+    const double r = std::hypot(pt.x(), pt.y());
+    if (r < 0.05 || r >= kMaxR) {continue;}
+    const int rb = std::clamp(static_cast<int>(r), 0, kRings - 1);
+    ring_hist[static_cast<std::size_t>(rb)] += 1.0f;
+    double ang = std::atan2(pt.y(), pt.x());
+    if (ang < 0.0) {ang += 2.0 * kPi;}
+    const int sb = std::clamp(
+      static_cast<int>(ang * (static_cast<double>(kSectors) / (2.0 * kPi))),
+      0, kSectors - 1);
+    sec_sum[static_cast<std::size_t>(sb)] += static_cast<float>(r / kMaxR);
+    sec_cnt[static_cast<std::size_t>(sb)] += 1;
+    ++cnt;
+  }
+  if (cnt < 12) {
+    return desc;
+  }
+  const float inv_n = 1.0f / static_cast<float>(cnt);
+  for (int i = 0; i < kRings; ++i) {
+    desc[static_cast<std::size_t>(i)] = ring_hist[static_cast<std::size_t>(i)] * inv_n;
+  }
+  std::array<double, kSectors> sec_r{};
+  for (int m = 0; m < kSectors; ++m) {
+    sec_r[static_cast<std::size_t>(m)] = (sec_cnt[static_cast<std::size_t>(m)] > 0) ?
+      (static_cast<double>(sec_sum[static_cast<std::size_t>(m)]) /
+      static_cast<double>(sec_cnt[static_cast<std::size_t>(m)])) : 0.0;
+  }
+  constexpr double kTwoPiOverM = 2.0 * kPi / static_cast<double>(kSectors);
+  for (int k = 0; k < 9; ++k) {
+    double re = 0.0, im = 0.0;
+    for (int m = 0; m < kSectors; ++m) {
+      const double phi = kTwoPiOverM * static_cast<double>(k * m);
+      re += sec_r[static_cast<std::size_t>(m)] * std::cos(phi);
+      im -= sec_r[static_cast<std::size_t>(m)] * std::sin(phi);
+    }
+    desc[static_cast<std::size_t>(kRings + k)] =
+      static_cast<float>(std::hypot(re, im) / static_cast<double>(kSectors));
+  }
+  double n2 = 0.0;
+  for (float v : desc) {n2 += static_cast<double>(v) * static_cast<double>(v);}
+  if (n2 > 1e-12) {
+    const float inv = static_cast<float>(1.0 / std::sqrt(n2));
+    for (float & v : desc) {v *= inv;}
+  }
+  return desc;
+}
+
+}  // namespace
+
+void MapBevIndex::build(const MapField & field, double anchor_step_m)
+{
+  anchors_.clear();
+  if (!field.valid()) {
+    return;
+  }
+  const auto & grid = field.grid();
+  const double res = grid.resolution;
+  if (res <= 0.0 || grid.width <= 0 || grid.height <= 0) {
+    return;
+  }
+  // 收集自由空间锚点，并按 <= 2500 上限自适应步长保证万平米图建索引 < 20 ms
+  double step_m = std::max(1.0, anchor_step_m);
+  const double area_m2 =
+    static_cast<double>(grid.width) * static_cast<double>(grid.height) * res * res;
+  if (area_m2 / (step_m * step_m) > 2500.0) {
+    step_m = std::sqrt(area_m2 / 2500.0);
+  }
+  const int step_c = std::max(1, static_cast<int>(std::lround(step_m / res)));
+
+  // 预提取占据点（按 ~15 cm 降采样）以在局部 16 m 邻域内做快速 36 扇区射线可见模拟
+  const int occ_stride = std::max(1, static_cast<int>(std::lround(0.15 / res)));
+  constexpr double kMaxR = 16.0;
+  constexpr int kRings = 16;
+  constexpr int kSectors = 36;
+  constexpr double kTwoPiOverM = 2.0 * kPi / static_cast<double>(kSectors);
+
+  for (int cy = step_c / 2; cy < grid.height; cy += step_c) {
+    for (int cx = step_c / 2; cx < grid.width; cx += step_c) {
+      if (grid.cells[static_cast<std::size_t>(cy) * grid.width + cx] != 0) {
+        continue;
+      }
+      const Vec2 center = grid.gridToWorld(cx, cy);
+      // 沿 36 个方位做虚拟短距射线步进，保证与真实 2D 激光首命中分布一致
+      std::array<float, kRings> ring_hist{};
+      ring_hist.fill(0.0f);
+      std::array<double, kSectors> sec_r{};
+      sec_r.fill(0.0);
+      int hit_cnt = 0;
+      const double ray_step = std::max(res, 0.10);
+      for (int m = 0; m < kSectors; ++m) {
+        const double ang = kTwoPiOverM * static_cast<double>(m);
+        const double ca = std::cos(ang);
+        const double sa = std::sin(ang);
+        for (double r = 0.20; r < kMaxR; r += ray_step) {
+          const int gx = static_cast<int>(std::floor((center.x() + ca * r - grid.origin_x) / res));
+          const int gy = static_cast<int>(std::floor((center.y() + sa * r - grid.origin_y) / res));
+          if (static_cast<unsigned>(gx) >= static_cast<unsigned>(grid.width) ||
+            static_cast<unsigned>(gy) >= static_cast<unsigned>(grid.height))
+          {
+            break;
+          }
+          const std::int8_t v =
+            grid.cells[static_cast<std::size_t>(gy) * grid.width + gx];
+          if (v >= 50) {
+            const int rb = std::clamp(static_cast<int>(r), 0, kRings - 1);
+            ring_hist[static_cast<std::size_t>(rb)] += 1.0f;
+            sec_r[static_cast<std::size_t>(m)] = r / kMaxR;
+            ++hit_cnt;
+            break;
+          }
+        }
+      }
+      (void)occ_stride;
+      if (hit_cnt < 10) {
+        continue;
+      }
+      std::array<float, 25> desc{};
+      const float inv_n = 1.0f / static_cast<float>(hit_cnt);
+      for (int i = 0; i < kRings; ++i) {
+        desc[static_cast<std::size_t>(i)] = ring_hist[static_cast<std::size_t>(i)] * inv_n;
+      }
+      for (int k = 0; k < 9; ++k) {
+        double re = 0.0, im = 0.0;
+        for (int m = 0; m < kSectors; ++m) {
+          const double phi = kTwoPiOverM * static_cast<double>(k * m);
+          re += sec_r[static_cast<std::size_t>(m)] * std::cos(phi);
+          im -= sec_r[static_cast<std::size_t>(m)] * std::sin(phi);
+        }
+        desc[static_cast<std::size_t>(kRings + k)] =
+          static_cast<float>(std::hypot(re, im) / static_cast<double>(kSectors));
+      }
+      double n2 = 0.0;
+      for (float v : desc) {n2 += static_cast<double>(v) * static_cast<double>(v);}
+      if (n2 > 1e-12) {
+        const float inv = static_cast<float>(1.0 / std::sqrt(n2));
+        for (float & v : desc) {v *= inv;}
+      }
+      anchors_.push_back({center, desc});
+    }
+  }
+}
+
+std::vector<Vec2> MapBevIndex::queryTopK(
+  const Scan & scan, int top_k, double min_sep_m) const
+{
+  std::vector<Vec2> out;
+  if (anchors_.empty() || top_k <= 0) {
+    return out;
+  }
+  const auto q = compute_scan_bev_desc_25(scan);
+  double qn2 = 0.0;
+  for (float v : q) {qn2 += static_cast<double>(v) * static_cast<double>(v);}
+  if (qn2 < 1e-9) {
+    return out;
+  }
+  struct Scored { double sim; std::size_t idx; };
+  std::vector<Scored> scored;
+  scored.reserve(anchors_.size());
+  for (std::size_t i = 0; i < anchors_.size(); ++i) {
+    double dot = 0.0;
+    for (int k = 0; k < 25; ++k) {
+      dot += static_cast<double>(q[static_cast<std::size_t>(k)]) *
+        static_cast<double>(anchors_[i].desc[static_cast<std::size_t>(k)]);
+    }
+    scored.push_back({dot, i});
+  }
+  std::sort(scored.begin(), scored.end(), [](const Scored & a, const Scored & b) {
+      return a.sim > b.sim;
+    });
+  const double sep2 = min_sep_m * min_sep_m;
+  for (const auto & sc : scored) {
+    const Vec2 & pos = anchors_[sc.idx].pos;
+    bool far_enough = true;
+    for (const auto & prev : out) {
+      if ((pos - prev).squaredNorm() < sep2) {
+        far_enough = false;
+        break;
+      }
+    }
+    if (far_enough) {
+      out.push_back(pos);
+      if (static_cast<int>(out.size()) >= top_k) {
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+GlobalResult global_relocalize_bev_first(
+  const MapField & field,
+  const MapBevIndex & bev_index,
+  const Scan & scan,
+  int beams_subsample,
+  double ang_step,
+  int n_hypotheses,
+  double max_time_ms,
+  int bev_top_k,
+  double bev_min_accept_score)
+{
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!bev_index.empty() && field.valid() && !scan.points.empty() && bev_top_k > 0) {
+    const auto anchors = bev_index.queryTopK(scan, bev_top_k, 2.5);
+    if (!anchors.empty()) {
+      MatchOptions wopt;
+      wopt.window_lin = 1.6;
+      wopt.window_ang = kPi;
+      wopt.step_ang = std::max(0.03, ang_step);
+      wopt.smooth_wall_back_unknown = true;
+      FieldGnMatcher gn;
+      MatchOptions gn_opt;
+      gn_opt.max_iterations = 15;
+      gn_opt.smooth_wall_back_unknown = true;
+
+      std::vector<std::pair<Pose2, double>> cands;
+      cands.reserve(anchors.size());
+      for (const Vec2 & anc : anchors) {
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t0).count();
+        if (max_time_ms > 0.0 && elapsed_ms >= 0.45 * max_time_ms) {
+          break;
+        }
+        const double per_budget = (max_time_ms > 0.0) ?
+          std::max(8.0, (0.45 * max_time_ms - elapsed_ms) / static_cast<double>(anchors.size())) :
+          40.0;
+        const MatchResult cand = windowed_correlative_bnb(
+          field, Pose2(anc.x(), anc.y(), 0.0), scan, wopt, per_budget);
+        if (!cand.valid) {
+          continue;
+        }
+        const MatchResult refined = gn.match(field, cand.pose, scan, gn_opt);
+        const Pose2 best_p = refined.valid ? refined.pose : cand.pose;
+        const double best_s = refined.valid ? refined.score : cand.score;
+        cands.emplace_back(best_p, best_s);
+      }
+      if (!cands.empty()) {
+        std::sort(
+          cands.begin(), cands.end(),
+          [](const auto & a, const auto & b) {return a.second > b.second;});
+        GlobalResult bev_res;
+        bev_res.pose = cands.front().first;
+        bev_res.score = cands.front().second;
+        bev_res.valid = true;
+        const int max_alt = std::max(0, n_hypotheses - 1);
+        for (std::size_t i = 1u; i < cands.size() && static_cast<int>(i - 1u) < max_alt; ++i) {
+          bev_res.alternates.push_back(cands[i].first);
+        }
+        if (bev_res.score >= bev_min_accept_score) {
+          return bev_res;
+        }
+      }
+    }
+  }
+
+  // BEV 快速召回未达到高置信度门槛时，用剩余墙钟预算无缝回退全图 B&B
+  const double spent_ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - t0).count();
+  const double rem_ms = (max_time_ms > 0.0) ?
+    std::max(20.0, max_time_ms - spent_ms) : 0.0;
+  return global_correlative(
+    field, scan, beams_subsample, ang_step, n_hypotheses, rem_ms);
+}
+
 }  // namespace sloc

@@ -228,12 +228,26 @@ void AsyncGlobalWorker::worker_loop()
       const double eff_max_time_ms =
         (std::isfinite(job.max_time_ms_override) && job.max_time_ms_override >= 0.0) ?
         job.max_time_ms_override : local_cfg.max_time_ms;
-      gres = global_correlative(
-        *job.field, job.scan,
-        local_cfg.beams_subsample,
-        ang_step,
-        local_cfg.n_hypotheses,
-        eff_max_time_ms);
+      if (local_cfg.enable_bev_recall) {
+        if (cached_bev_field_ != job.field.get()) {
+          cached_bev_index_.build(*job.field, 2.0);
+          cached_bev_field_ = job.field.get();
+        }
+        gres = global_relocalize_bev_first(
+          *job.field, cached_bev_index_, job.scan,
+          local_cfg.beams_subsample,
+          ang_step,
+          local_cfg.n_hypotheses,
+          eff_max_time_ms,
+          local_cfg.bev_top_k);
+      } else {
+        gres = global_correlative(
+          *job.field, job.scan,
+          local_cfg.beams_subsample,
+          ang_step,
+          local_cfg.n_hypotheses,
+          eff_max_time_ms);
+      }
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double elapsed_ms =

@@ -2257,3 +2257,52 @@ TEST(LocalizerCore, ImuScaleAnomalyTripsAndFallsBackToOdom)
     EXPECT_LT(std::abs(sloc::wrap_angle(out.pose.theta - gt.theta)), 0.05);
   }
 }
+
+TEST(LocalizerCoreTest, IeskfTrackingHitsDirectPathAndFallsBackOnOdomJump)
+{
+  using namespace sloc;
+  const auto grid = sim::make_warehouse(0.05);
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(grid, 0.20));
+
+  CoreConfig cfg;
+  cfg.enable_ieskf_tracking = true;
+  cfg.use_imu_yaw = false;
+  LocalizerCore loc(cfg);
+  loc.set_map(field);
+  loc.set_matcher(std::make_shared<ComposedMatcher>(
+    std::make_shared<CorrelativeMatcher>(), std::make_shared<FieldGnMatcher>()));
+
+  std::mt19937 rng(909);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  Pose2 gt(5.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  loc.set_initial_pose(gt);
+  loc.on_odom(odom);
+  Pose2 last_pose;
+  for (int i = 0; i < 15; ++i) {
+    if (i > 0) {
+      gt = gt * Pose2(0.15, 0.0, 0.0);
+      odom = odom * Pose2(0.15, 0.0, 0.0);
+      loc.on_odom(odom);
+    }
+    const auto out = loc.on_scan(sim::make_scan(grid, gt, scfg, rng));
+    EXPECT_TRUE(out.accepted);
+    last_pose = out.pose;
+  }
+  EXPECT_GE(loc.ieskf_direct_frames(), 10u);
+  EXPECT_LT(std::hypot(last_pose.x - gt.x, last_pose.y - gt.y), 0.08);
+
+  // 注入异常里程计大跳变，验证自动回退粗搜宽窗并保持跟踪
+  gt = gt * Pose2(0.10, 0.0, 0.0);
+  odom = odom * Pose2(0.10, 0.0, 0.80);
+  loc.on_odom(odom);
+  const auto res_jump = loc.on_scan(sim::make_scan(grid, gt, scfg, rng));
+  EXPECT_TRUE(res_jump.diag.odom_jump);
+  EXPECT_TRUE(res_jump.accepted);
+  EXPECT_LT(std::hypot(res_jump.pose.x - gt.x, res_jump.pose.y - gt.y), 0.12);
+}

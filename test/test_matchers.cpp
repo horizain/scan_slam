@@ -859,3 +859,72 @@ TEST(MatchersTest, WindowedCorrelativeBnbPrefersPriorInRepetitiveCorridor)
   EXPECT_LT(std::abs(bnb.pose.y - gt.y), 0.10);
   EXPECT_LT(std::abs(sloc::wrap_angle(bnb.pose.theta - gt.theta)), 0.05);
 }
+
+TEST(MatchersTest, FieldGnIeskfConvergesAndUpdatesGyroBias)
+{
+  using namespace sloc;
+  const auto grid = sim::make_warehouse(0.05);
+  MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+
+  std::mt19937 rng(707);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  const Pose2 gt(6.5, 5.2, 0.25);
+  const Scan scan = sim::make_scan(grid, gt, scfg, rng);
+  const Pose2 prior(6.46, 5.24, 0.29);
+  constexpr double kDt = 0.10;
+  constexpr double kBgVar = 0.01;
+  Eigen::Matrix4d P4 = Eigen::Matrix4d::Zero();
+  P4(0, 0) = 0.01;
+  P4(1, 1) = 0.01;
+  P4(2, 2) = 0.005 + kDt * kDt * kBgVar;
+  P4(3, 3) = kBgVar;
+  P4(2, 3) = -kDt * kBgVar;
+  P4(3, 2) = -kDt * kBgVar;
+
+  MatchOptions opt;
+  opt.max_iterations = 10;
+  const auto res = FieldGnMatcher{}.matchIeskf(field, prior, P4, scan, opt);
+  EXPECT_TRUE(res.match.valid);
+  EXPECT_TRUE(res.converged);
+  EXPECT_GT(res.match.score, 0.70);
+  EXPECT_GT(res.match.inlier_ratio, 0.75);
+  EXPECT_LT(std::hypot(res.match.pose.x - gt.x, res.match.pose.y - gt.y), 0.04);
+  EXPECT_LT(std::abs(wrap_angle(res.match.pose.theta - gt.theta)), 0.02);
+  EXPECT_GT(res.gyro_bias_delta, 0.0);
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> eig(res.posterior_P4);
+  ASSERT_EQ(eig.info(), Eigen::Success);
+  EXPECT_GT(eig.eigenvalues()(0), 0.0);
+  EXPECT_LT(res.posterior_P4(2, 2), P4(2, 2));
+}
+
+TEST(MatchersTest, MapBevIndexRelocalizesFastAndAccurately)
+{
+  using namespace sloc;
+  const auto grid = sim::make_warehouse(0.05);
+  MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+
+  MapBevIndex bev;
+  bev.build(field, 2.0);
+  ASSERT_GT(bev.size(), 10u);
+
+  std::mt19937 rng(808);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  const Pose2 gt(12.0, 7.0, 2.15);
+  const Scan scan = sim::make_scan(grid, gt, scfg, rng);
+  const GlobalResult gr = global_relocalize_bev_first(
+    field, bev, scan, 3, 0.05, 8, 500.0, 6, 0.68);
+  EXPECT_TRUE(gr.valid);
+  EXPECT_GT(gr.score, 0.68);
+  EXPECT_LT(std::hypot(gr.pose.x - gt.x, gr.pose.y - gt.y), 0.15);
+  EXPECT_LT(std::abs(wrap_angle(gr.pose.theta - gt.theta)), 0.08);
+}

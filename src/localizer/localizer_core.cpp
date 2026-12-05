@@ -625,7 +625,30 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     odom_jump, imu_used, dt_imu, raw_dtrans, raw_drot, P4_pred);
   const double base_wlin = cfg_.match_opt.window_lin;
   const double base_wang = cfg_.match_opt.window_ang;
-  MatchResult mr = matcher_->match(*field_, pred, *active_scan, active_opt);
+  MatchResult mr;
+  bool used_ieskf = false;
+  FieldGnMatcher::IeskfResult ieskf_res;
+  const bool try_ieskf =
+    cfg_.enable_ieskf_tracking && first_fix_ && !odom_jump &&
+    state_ == LocState::TRACKING && raw_drot <= 0.15;
+  if (try_ieskf) {
+    ieskf_res = FieldGnMatcher{}.matchIeskf(
+      *field_, pred, P4_pred, *active_scan, active_opt, cfg_.ieskf_sdf_obs_var);
+    if (ieskf_res.match.valid && ieskf_res.converged &&
+      ieskf_res.match.score >= std::max(cfg_.min_score, cfg_.ieskf_fallback_min_score) &&
+      ieskf_res.match.inlier_ratio >=
+        std::max(cfg_.min_inlier_ratio, cfg_.ieskf_fallback_min_inlier))
+    {
+      mr = ieskf_res.match;
+      used_ieskf = true;
+      ++ieskf_direct_frames_;
+    } else {
+      ++ieskf_fallback_frames_;
+    }
+  }
+  if (!used_ieskf) {
+    mr = matcher_->match(*field_, pred, *active_scan, active_opt);
+  }
   auto is_mr_finite = [](const MatchResult & r) {
       return r.valid &&
              is_finite_pose(r.pose) &&
@@ -844,6 +867,52 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     (!mr_finite || !gate_wall || track_score < cfg_.anomaly_low_score ||
     (!gate_inlier && !gate_score));
   record_anomaly(is_anomaly);
+
+  if (accept && used_ieskf) {
+    // ---------- IESKF 紧耦合后验直接落位（含步长与陀螺零偏安全限幅） ----------
+    Eigen::Vector4d dx(
+      mr.pose.x - pred.x,
+      mr.pose.y - pred.y,
+      wrap_angle(mr.pose.theta - pred.theta),
+      ieskf_res.gyro_bias_delta);
+    if (cfg_.max_update_trans > 0.0) {
+      const double tn = std::hypot(dx(0), dx(1));
+      if (tn > cfg_.max_update_trans) {
+        const double sc = cfg_.max_update_trans / tn;
+        dx(0) *= sc; dx(1) *= sc; out.diag.ekf_update_clamped = true;
+      }
+    }
+    if (cfg_.max_update_rot > 0.0 && std::abs(dx(2)) > cfg_.max_update_rot) {
+      dx(2) *= cfg_.max_update_rot / std::abs(dx(2));
+      out.diag.ekf_update_clamped = true;
+    }
+    last_pose_ = Pose2(pred.x + dx(0), pred.y + dx(1), wrap_angle(pred.theta + dx(2)));
+    const double max_b = std::max(0.0, cfg_.max_gyro_bias);
+    if (out.diag.imu_scale_anomaly) {
+      gyro_bias_ = 0.0;
+    } else {
+      const double raw_next_b = gyro_bias_ + dx(3);
+      out.diag.gyro_bias_saturated = (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9);
+      gyro_bias_ = std::clamp(raw_next_b, -max_b, max_b);
+    }
+    P4_ = 0.5 * (ieskf_res.posterior_P4 + ieskf_res.posterior_P4.transpose());
+    reject_streak_ = 0;
+    global_fail_streak_ = 0;
+    has_mahal_soft_cand_ = false;
+    ++stable_tracking_streak_;
+    if (state_ == LocState::TRACKING && !hypotheses_.empty() &&
+      stable_tracking_streak_ >= std::max(1, cfg_.hyp_confirm_frames))
+    {
+      clear_hypotheses();
+    }
+    out.pose = last_pose_;
+    out.covariance = last_cov();
+    out.state = state_;
+    out.accepted = true;
+    out.reject_streak = 0;
+    first_fix_ = true;
+    return out;
+  }
 
   if (accept) {
     // ---------- 各向异性 4D Joseph 形式 EKF 更新 ----------

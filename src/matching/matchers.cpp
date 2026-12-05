@@ -732,6 +732,187 @@ MatchResult FieldGnMatcher::match(
   return res;
 }
 
+FieldGnMatcher::IeskfResult FieldGnMatcher::matchIeskf(
+  const MapField & field,
+  const Pose2 & prior,
+  const Eigen::Matrix4d & P4_prior,
+  const Scan & scan,
+  const MatchOptions & opt,
+  double sdf_obs_var) const
+{
+  IeskfResult out;
+  out.posterior_P4 = P4_prior;
+  if (!field.valid() || !pose_is_finite(prior) || scan.points.size() < 5u) {
+    return out;
+  }
+
+  Eigen::Matrix4d P_sym = 0.5 * (P4_prior + P4_prior.transpose());
+  P_sym.diagonal().array() += 1e-9;
+  Eigen::LDLT<Eigen::Matrix4d> p_ldlt(P_sym);
+  if (p_ldlt.info() != Eigen::Success) {
+    return out;
+  }
+  const Eigen::Matrix4d P_inv = p_ldlt.solve(Eigen::Matrix4d::Identity());
+  if (!P_inv.allFinite()) {
+    return out;
+  }
+
+  const auto * grid = &field.grid();
+  struct PtObs
+  {
+    Eigen::Vector3d J_sdf;
+    Eigen::Vector3d J_geom;
+    double r;
+    double nu_w;
+    int bin;
+  };
+  struct FieldIeskfScratch
+  {
+    std::vector<double> arc_w;
+    std::vector<Vec2> contour_n;
+    std::vector<PtObs> obs_buf;
+  };
+  thread_local FieldIeskfScratch ws;
+  const double corr_len = std::max(2.0 * grid->resolution, field.sigma_m_);
+  double rms_arm = 2.0;
+  compute_scan_info_weights(scan, corr_len, ws.arc_w, rms_arm, &ws.contour_n);
+
+  const double inv_obs_var = 1.0 / std::max(1e-4, sdf_obs_var);
+  const int max_iters = std::clamp(opt.max_iterations, 4, 10);
+  Pose2 cur(prior.x, prior.y, wrap_angle(prior.theta));
+  double db = 0.0;
+  Eigen::Matrix3d last_H_info = Eigen::Matrix3d::Zero();
+  Eigen::Matrix4d last_A = P_inv;
+  double last_ravg = 1e-6;
+  int valid_iters = 0;
+
+  for (int it = 0; it < max_iters; ++it) {
+    constexpr int kNormalBins = 8;
+    constexpr double kMaxIndepPerAxis = 12.0;
+    const double c = std::cos(cur.theta);
+    const double s = std::sin(cur.theta);
+    ws.obs_buf.clear();
+    std::array<double, kNormalBins> bin_sum{};
+    int used = 0;
+
+    for (std::size_t i = 0; i < scan.points.size(); ++i) {
+      const auto & pt = scan.points[i];
+      if (!pt_is_finite(pt) || ws.arc_w[i] <= 0.0) {continue;}
+      const double lx = pt.x(), ly = pt.y();
+      const double wx = cur.x + c * lx - s * ly;
+      const double wy = cur.y + s * lx + c * ly;
+      const auto g = grid->worldToGridF(wx, wy);
+      Eigen::Vector2d grad;
+      const double r = field.sdf(g.x(), g.y(), &grad);
+      if (std::abs(r) > opt.trim_dist) {continue;}
+      const double ar = std::abs(r);
+      const double w_huber = (ar <= opt.huber_delta) ?
+        1.0 : (opt.huber_delta / std::max(ar, 1e-9));
+
+      Eigen::Vector2d n_world = grad;
+      const Vec2 & cn = ws.contour_n[i];
+      if (cn.squaredNorm() > 0.5) {
+        Eigen::Vector2d wn(c * cn.x() - s * cn.y(), s * cn.x() + c * cn.y());
+        if (wn.dot(grad) < 0.0) {wn = -wn;}
+        n_world = wn;
+      }
+      const double nnorm = n_world.norm();
+      int bin = 0;
+      if (nnorm > 1e-6) {
+        double ang = std::atan2(n_world.y(), n_world.x());
+        if (ang < 0.0) {ang += kPi;}
+        bin = std::clamp(
+          static_cast<int>(ang * (static_cast<double>(kNormalBins) / kPi)),
+          0, kNormalBins - 1);
+      }
+      const double nu_w = ws.arc_w[i] * w_huber;
+      bin_sum[static_cast<std::size_t>(bin)] += nu_w;
+      const double jth_sdf = grad.x() * (-(wy - cur.y)) + grad.y() * (wx - cur.x);
+      const double jth_geom = n_world.x() * (-(wy - cur.y)) + n_world.y() * (wx - cur.x);
+      ws.obs_buf.push_back({
+        Eigen::Vector3d(grad.x(), grad.y(), jth_sdf),
+        Eigen::Vector3d(n_world.x(), n_world.y(), jth_geom),
+        r, nu_w, bin});
+      ++used;
+    }
+    if (used < 8) {
+      return out;
+    }
+
+    std::array<double, kNormalBins> alpha{};
+    for (int bi = 0; bi < kNormalBins; ++bi) {
+      const double bs = bin_sum[static_cast<std::size_t>(bi)];
+      alpha[static_cast<std::size_t>(bi)] =
+        (bs > kMaxIndepPerAxis) ? (kMaxIndepPerAxis / bs) : 1.0;
+    }
+    Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+    Eigen::Matrix3d H_info = Eigen::Matrix3d::Zero();
+    Eigen::Vector3d b = Eigen::Vector3d::Zero();
+    double rsum = 0.0, rw = 0.0;
+    for (const auto & ob : ws.obs_buf) {
+      const double w = ob.nu_w * alpha[static_cast<std::size_t>(ob.bin)];
+      H.noalias() += w * (ob.J_sdf * ob.J_sdf.transpose());
+      H_info.noalias() += w * (ob.J_geom * ob.J_geom.transpose());
+      b.noalias() += w * ob.J_sdf * ob.r;
+      rsum += w * ob.r * ob.r;
+      rw += w;
+    }
+    ++valid_iters;
+    out.iterations = valid_iters;
+    last_H_info = H_info;
+    last_ravg = (rw > 0.0) ? std::max(rsum / rw, 1e-6) : 1e-6;
+
+    Eigen::Vector4d dx_prior;
+    dx_prior << cur.x - prior.x,
+      cur.y - prior.y,
+      wrap_angle(cur.theta - prior.theta),
+      db;
+    Eigen::Matrix4d A = P_inv;
+    A.topLeftCorner<3, 3>().noalias() += inv_obs_var * H;
+    Eigen::Vector4d rhs = P_inv * dx_prior;
+    rhs.head<3>().noalias() += inv_obs_var * b;
+    last_A = A;
+
+    const Eigen::Vector4d step = A.ldlt().solve(-rhs);
+    if (!step.allFinite()) {
+      return out;
+    }
+    if (std::hypot(step(0), step(1)) > 0.35 || std::abs(step(2)) > 0.30) {
+      return out;
+    }
+    cur.x += step(0);
+    cur.y += step(1);
+    cur.theta = wrap_angle(cur.theta + step(2));
+    db += step(3);
+    if (std::hypot(step(0), step(1)) < opt.converg_t && std::abs(step(2)) < opt.converg_r) {
+      out.converged = true;
+      break;
+    }
+  }
+  if (valid_iters == 0) {
+    return out;
+  }
+
+  out.match.pose = cur;
+  out.gyro_bias_delta = db;
+  const double quant_var = 0.25 * grid->resolution * grid->resolution;
+  out.match.covariance = cov_from_hessian(
+    last_H_info, std::max(last_ravg, quant_var), rms_arm);
+  eval_stats(
+    field, out.match.pose, scan, opt.inlier_gate, out.match.score,
+    out.match.inlier_ratio, opt.smooth_wall_back_unknown);
+
+  Eigen::LDLT<Eigen::Matrix4d> a_ldlt(0.5 * (last_A + last_A.transpose()));
+  if (a_ldlt.info() == Eigen::Success) {
+    const Eigen::Matrix4d P_post = a_ldlt.solve(Eigen::Matrix4d::Identity());
+    if (P_post.allFinite()) {
+      out.posterior_P4 = 0.5 * (P_post + P_post.transpose());
+    }
+  }
+  out.match.valid = pose_is_finite(out.match.pose) && std::isfinite(out.match.score);
+  return out;
+}
+
 // ============================================================================
 // IcpP2pMatcher —— 经典点到点 ICP（SDF 下降找对应）
 // ============================================================================
