@@ -294,8 +294,30 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
     const bool has_org = (filtered.origins.size() == filtered.points.size());
     const bool has_int = filtered.hasIntensities();
     const bool has_sid = (filtered.sensor_ids.size() == filtered.points.size());
-    std::unordered_map<std::int64_t, std::size_t> seen_voxels;
-    seen_voxels.reserve(filtered.points.size() / 2u);
+    // 复用 thread_local 开放寻址扁平哈希表 + 代际戳，彻底消除每帧 unordered_map 数百次堆分配
+    struct VoxelScratch
+    {
+      std::vector<std::int64_t> keys;
+      std::vector<std::uint32_t> stamps;
+      std::uint32_t gen{0};
+    };
+    thread_local VoxelScratch scratch;
+    std::size_t cap = 1024u;
+    const std::size_t min_cap = filtered.points.size() * 2u + 16u;
+    while (cap < min_cap) {
+      cap <<= 1u;
+    }
+    if (scratch.keys.size() < cap) {
+      scratch.keys.assign(cap, 0);
+      scratch.stamps.assign(cap, 0u);
+      scratch.gen = 0u;
+    }
+    if (++scratch.gen == 0u) {
+      std::fill(scratch.stamps.begin(), scratch.stamps.end(), 0u);
+      scratch.gen = 1u;
+    }
+    const std::size_t mask = scratch.keys.size() - 1u;
+    const std::uint32_t cur_gen = scratch.gen;
     Scan vox;
     vox.points.reserve(filtered.points.size() / 2u);
     if (has_org) {
@@ -315,7 +337,22 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
       const int vx_i = static_cast<int>(std::floor(pt.x() * inv_v));
       const int vy_i = static_cast<int>(std::floor(pt.y() * inv_v));
       const std::int64_t key = spatialBucketKey(vx_i, vy_i);
-      if (seen_voxels.emplace(key, i).second) {
+      std::uint64_t h = static_cast<std::uint64_t>(key) * 11400714819323198485ull;
+      std::size_t slot = static_cast<std::size_t>(h ^ (h >> 32)) & mask;
+      bool inserted = false;
+      while (true) {
+        if (scratch.stamps[slot] != cur_gen) {
+          scratch.stamps[slot] = cur_gen;
+          scratch.keys[slot] = key;
+          inserted = true;
+          break;
+        }
+        if (scratch.keys[slot] == key) {
+          break;
+        }
+        slot = (slot + 1u) & mask;
+      }
+      if (inserted) {
         vox.points.push_back(pt);
         if (has_org) {
           vox.origins.push_back(filtered.origins[i]);
@@ -734,7 +771,7 @@ MapperUpdate MapperCore::processScanWithDelta(
       (R4_w2sm * P4_pred * R4_w2sm.transpose()).transpose());
     ieskf_res = primary_sm.grid->matchScanIeskf(
       prior_in_sm, P4_pred_sm, scan, mopt, cfg_.ieskf_tsdf_obs_var);
-    if (ieskf_res.match.valid) {
+    if (ieskf_res.match.valid && ieskf_res.converged) {
       const double ieskf_ov = primary_sm.grid->computeKnownOverlapRatio(
         ieskf_res.match.pose, scan);
       if (ieskf_res.match.score >= std::max(cfg_.min_match_score, cfg_.ieskf_fallback_min_score) &&

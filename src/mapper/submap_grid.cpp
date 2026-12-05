@@ -118,10 +118,12 @@ void SubmapGrid::ensureBounds(
     return;
   }
 
-  const int new_min_ix = std::min(0, req_min_ix - pad);
-  const int new_min_iy = std::min(0, req_min_iy - pad);
-  const int new_max_ix = std::max(width_ - 1, req_max_ix + pad);
-  const int new_max_iy = std::max(height_ - 1, req_max_iy + pad);
+  // 仅在越界方向按 >=64 格（约 3.2m@5cm）一次性余量扩容，大幅减少子图前几帧反复重排拷贝
+  const int grow_pad = std::max(pad, 64);
+  const int new_min_ix = (req_min_ix < 0) ? (req_min_ix - grow_pad) : 0;
+  const int new_min_iy = (req_min_iy < 0) ? (req_min_iy - grow_pad) : 0;
+  const int new_max_ix = (req_max_ix >= width_) ? (req_max_ix + grow_pad) : (width_ - 1);
+  const int new_max_iy = (req_max_iy >= height_) ? (req_max_iy + grow_pad) : (height_ - 1);
 
   const int new_w = new_max_ix - new_min_ix + 1;
   const int new_h = new_max_iy - new_min_iy + 1;

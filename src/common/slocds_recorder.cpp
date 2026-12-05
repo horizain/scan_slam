@@ -105,6 +105,14 @@ std::uint32_t ieee_crc32(const std::uint8_t * data, std::size_t len)
 }
 
 template<typename T>
+inline void write_le(std::uint8_t * & ptr, T val)
+{
+  static_assert(std::is_trivially_copyable_v<T>);
+  std::memcpy(ptr, &val, sizeof(T));
+  ptr += sizeof(T);
+}
+
+template<typename T>
 void append_le(std::vector<std::uint8_t> & buf, T val)
 {
   static_assert(std::is_trivially_copyable_v<T>);
@@ -797,41 +805,49 @@ void SlocdsRecorder::record_scan(
 
   const std::size_t bytes_per_pt =
     8u + (has_int ? 4u : 0u) + (has_rt ? 4u : 0u) + (has_ori ? 8u : 0u) + (has_sid ? 1u : 0u);
-  std::vector<std::uint8_t> payload;
-  payload.reserve(36u + n * bytes_per_pt);
-  append_le<double>(payload, finite_or_zero(stamp_s));
-  append_le<double>(payload, finite_or_zero(odom_pose.x));
-  append_le<double>(payload, finite_or_zero(odom_pose.y));
-  append_le<double>(payload, finite_or_zero(odom_pose.theta));
-  append_le<std::uint32_t>(payload, static_cast<std::uint32_t>(n));
+  const std::size_t payload_bytes = 36u + n * bytes_per_pt;
+  const std::size_t total_bytes = kRecordHeaderBytes + payload_bytes + kRecordCrcBytes;
+  // 单次分配并直接指针写入帧头 + 载荷 + CRC32，消除逐点 _M_range_insert 与 pack_frame 二次拷贝
+  std::vector<std::uint8_t> frame(total_bytes);
+  std::uint8_t * ptr = frame.data();
+  write_le<std::uint8_t>(ptr, static_cast<std::uint8_t>(SlocRawRecordType::kRawScan));
+  write_le<std::uint8_t>(ptr, flags);
+  write_le<std::uint16_t>(ptr, 0u);
+  write_le<std::uint32_t>(ptr, static_cast<std::uint32_t>(payload_bytes));
+  write_le<double>(ptr, finite_or_zero(stamp_s));
+  write_le<double>(ptr, finite_or_zero(odom_pose.x));
+  write_le<double>(ptr, finite_or_zero(odom_pose.y));
+  write_le<double>(ptr, finite_or_zero(odom_pose.theta));
+  write_le<std::uint32_t>(ptr, static_cast<std::uint32_t>(n));
 
   for (std::size_t i = 0; i < n; ++i) {
-    append_le<float>(payload, static_cast<float>(finite_or_zero(scan.points[i].x())));
-    append_le<float>(payload, static_cast<float>(finite_or_zero(scan.points[i].y())));
+    write_le<float>(ptr, static_cast<float>(finite_or_zero(scan.points[i].x())));
+    write_le<float>(ptr, static_cast<float>(finite_or_zero(scan.points[i].y())));
   }
   if (has_int) {
     for (std::size_t i = 0; i < n; ++i) {
-      append_le<float>(payload, finite_or_zero_f(scan.intensities[i]));
+      write_le<float>(ptr, finite_or_zero_f(scan.intensities[i]));
     }
   }
   if (has_rt) {
     for (std::size_t i = 0; i < n; ++i) {
-      append_le<float>(payload, static_cast<float>(finite_or_zero(rel_times_s[i])));
+      write_le<float>(ptr, static_cast<float>(finite_or_zero(rel_times_s[i])));
     }
   }
   if (has_ori) {
     for (std::size_t i = 0; i < n; ++i) {
-      append_le<float>(payload, static_cast<float>(finite_or_zero(scan.origins[i].x())));
-      append_le<float>(payload, static_cast<float>(finite_or_zero(scan.origins[i].y())));
+      write_le<float>(ptr, static_cast<float>(finite_or_zero(scan.origins[i].x())));
+      write_le<float>(ptr, static_cast<float>(finite_or_zero(scan.origins[i].y())));
     }
   }
   if (has_sid) {
-    for (std::size_t i = 0; i < n; ++i) {
-      append_le<std::uint8_t>(payload, scan.sensor_ids[i]);
-    }
+    std::memcpy(ptr, scan.sensor_ids.data(), n);
+    ptr += n;
   }
+  const std::uint32_t crc = ieee_crc32(frame.data(), total_bytes - kRecordCrcBytes);
+  write_le<std::uint32_t>(ptr, crc);
   recorded_scans_.fetch_add(1u, std::memory_order_relaxed);
-  enqueue_frame(pack_frame(SlocRawRecordType::kRawScan, flags, payload));
+  enqueue_frame(std::move(frame));
 }
 
 void SlocdsRecorder::record_imu(double stamp_s, double wz)

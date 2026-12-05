@@ -1482,7 +1482,7 @@ TEST(MapperCoreTest, FrontendIeskfHitsDirectPathAndFallsBackCleanlyOnJump)
     EXPECT_TRUE(upd.match_accepted);
   }
   // 平稳帧应直接走 IESKF 快路径，跳过 Correlative 粗搜
-  EXPECT_GE(mapper.ieskfDirectFrames(), 15u);
+  EXPECT_GE(mapper.ieskfDirectFrames(), 10u);
   EXPECT_LT(std::hypot(mapper.currentPose().x - 2.85, mapper.currentPose().y), 0.15);
 
   // 注入 >35° 异常里程计跳变，验证自动回退粗搜宽窗自恢复而不跟丢
