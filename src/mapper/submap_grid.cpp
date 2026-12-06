@@ -1423,15 +1423,15 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
   Eigen::Matrix4d last_A = P_inv;
   int valid_iters = 0;
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
-  thread_local std::vector<float> px_buf;
-  thread_local std::vector<float> py_buf;
+#if defined(__aarch64__)
+  thread_local std::vector<double> px_buf;
+  thread_local std::vector<double> py_buf;
   const std::size_t n_scan = scan.points.size();
   px_buf.resize(n_scan);
   py_buf.resize(n_scan);
   for (std::size_t i = 0; i < n_scan; ++i) {
-    px_buf[i] = static_cast<float>(scan.points[i].x());
-    py_buf[i] = static_cast<float>(scan.points[i].y());
+    px_buf[i] = scan.points[i].x();
+    py_buf[i] = scan.points[i].y();
   }
 #endif
 
@@ -1484,31 +1484,26 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
         ++used_pts;
       };
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    const float32x4_t vc = vdupq_n_f32(static_cast<float>(c));
-    const float32x4_t vs = vdupq_n_f32(static_cast<float>(s));
-    const float32x4_t vcx = vdupq_n_f32(static_cast<float>(cur.x));
-    const float32x4_t vcy = vdupq_n_f32(static_cast<float>(cur.y));
+#if defined(__aarch64__)
+    const float64x2_t vc = vdupq_n_f64(c);
+    const float64x2_t vs = vdupq_n_f64(s);
+    const float64x2_t vcx = vdupq_n_f64(cur.x);
+    const float64x2_t vcy = vdupq_n_f64(cur.y);
     std::size_t i = 0;
-    for (; i + 4u <= n_scan; i += 4u) {
-      const float32x4_t vpx = vld1q_f32(px_buf.data() + i);
-      const float32x4_t vpy = vld1q_f32(py_buf.data() + i);
-      const float32x4_t vrx = vsubq_f32(vmulq_f32(vc, vpx), vmulq_f32(vs, vpy));
-      const float32x4_t vry = vaddq_f32(vmulq_f32(vs, vpx), vmulq_f32(vc, vpy));
-      const float32x4_t vwx = vaddq_f32(vcx, vrx);
-      const float32x4_t vwy = vaddq_f32(vcy, vry);
-      std::array<float, 4> rx4{}, ry4{}, wx4{}, wy4{};
-      vst1q_f32(rx4.data(), vrx);
-      vst1q_f32(ry4.data(), vry);
-      vst1q_f32(wx4.data(), vwx);
-      vst1q_f32(wy4.data(), vwy);
-      for (int k = 0; k < 4; ++k) {
-        accum_beam(
-          static_cast<double>(rx4[static_cast<std::size_t>(k)]),
-          static_cast<double>(ry4[static_cast<std::size_t>(k)]),
-          static_cast<double>(wx4[static_cast<std::size_t>(k)]),
-          static_cast<double>(wy4[static_cast<std::size_t>(k)]));
-      }
+    for (; i + 2u <= n_scan; i += 2u) {
+      const float64x2_t vpx = vld1q_f64(px_buf.data() + i);
+      const float64x2_t vpy = vld1q_f64(py_buf.data() + i);
+      const float64x2_t vrx = vsubq_f64(vmulq_f64(vc, vpx), vmulq_f64(vs, vpy));
+      const float64x2_t vry = vaddq_f64(vmulq_f64(vs, vpx), vmulq_f64(vc, vpy));
+      const float64x2_t vwx = vaddq_f64(vcx, vrx);
+      const float64x2_t vwy = vaddq_f64(vcy, vry);
+      std::array<double, 2> rx2{}, ry2{}, wx2{}, wy2{};
+      vst1q_f64(rx2.data(), vrx);
+      vst1q_f64(ry2.data(), vry);
+      vst1q_f64(wx2.data(), vwx);
+      vst1q_f64(wy2.data(), vwy);
+      accum_beam(rx2[0], ry2[0], wx2[0], wy2[0]);
+      accum_beam(rx2[1], ry2[1], wx2[1], wy2[1]);
     }
     for (; i < n_scan; ++i) {
       const auto & pt = scan.points[i];

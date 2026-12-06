@@ -813,10 +813,12 @@ int main(int argc, char ** argv)
   std::vector<int> frame_kf_id;
   std::vector<Pose2> kf_online_poses;
   std::vector<double> frame_ms;
+  std::vector<double> post_frame_ms;
   stamps.reserve(frames.size());
   online_poses.reserve(frames.size());
   frame_kf_id.reserve(frames.size());
   frame_ms.reserve(frames.size());
+  post_frame_ms.reserve(frames.size());
 
   const auto t_total_0 = std::chrono::steady_clock::now();
   std::size_t imu_idx = 0;
@@ -906,6 +908,8 @@ int main(int argc, char ** argv)
                  << (upd.match_accepted ? "True" : "False") << ","
                  << (upd.map_write_allowed ? "True" : "False") << "\n";
       }
+      const auto t2 = std::chrono::steady_clock::now();
+      post_frame_ms.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
       stamps.push_back(fr.stamp_s);
       online_poses.push_back(upd.pose);
       if (upd.keyframe_inserted && upd.keyframe_id >= 0) {
@@ -986,6 +990,8 @@ int main(int argc, char ** argv)
                  << (upd.match_accepted ? "True" : "False") << ","
                  << (upd.map_write_allowed ? "True" : "False") << "\n";
       }
+      const auto t2 = std::chrono::steady_clock::now();
+      post_frame_ms.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
       stamps.push_back(fr.stamp_s);
       online_poses.push_back(upd.pose);
       if (upd.keyframe_inserted && upd.keyframe_id >= 0) {
@@ -1037,6 +1043,9 @@ int main(int argc, char ** argv)
   const double ms_med = percentile_sorted(frame_ms, 0.50);
   const double ms_p90 = percentile_sorted(frame_ms, 0.90);
   const double ms_p99 = percentile_sorted(frame_ms, 0.99);
+  std::sort(post_frame_ms.begin(), post_frame_ms.end());
+  const double post_ms_p99 = percentile_sorted(post_frame_ms, 0.99);
+  const double post_ms_max = post_frame_ms.empty() ? 0.0 : post_frame_ms.back();
   const double rss_mb = read_peak_rss_mb();
 
   if (!args.traj_out_path.empty()) {
@@ -1096,6 +1105,8 @@ int main(int argc, char ** argv)
        << "  \"pacing_overruns\": " << pacer.stats().overruns << ",\n"
        << "  \"pacing_max_lag_ms\": " << pacer.stats().max_lag_ms << ",\n"
        << "  \"pacing_mean_lag_ms\": " << pacer.stats().mean_lag_ms() << ",\n"
+      << "  \"post_frame_p99_ms\": " << post_ms_p99 << ",\n"
+      << "  \"post_frame_max_ms\": " << post_ms_max << ",\n"
        << "  \"dropped_late_scans\": " << pacer.stats().dropped_late_scans << ",\n"
        << "  \"async_map_builds\": " << async_map_builds << ",\n"
        << "  \"async_map_coalesced\": " << async_map_coalesced << ",\n"

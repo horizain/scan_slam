@@ -18,9 +18,6 @@
 #include <array>
 #include <cmath>
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 #include <cstring>
 #include <utility>
 
@@ -217,7 +214,8 @@ void accumulate_item_into_region(
     return;
   }
 
-  // 预计算无分支加权 LUT（255 未知格映射为 0.0f，消除内层循环全部条件分支）
+  // 预计算加权 LUT，消除内层 lo_v >= lo_occ 分支与乘法；
+  // 保持 v != 255 跳过写回，避免旋转 AABB 空白区对大数组 sum_lo/sum_w 造成无效缓存写脏与带宽抖动
   std::array<float, 256> u8_to_wlo{};
   std::array<float, 256> u8_to_w{};
   for (std::size_t v = 0; v < 255u; ++v) {
@@ -227,8 +225,6 @@ void accumulate_item_into_region(
     u8_to_wlo[v] = lo_v * w_v;
     u8_to_w[v] = w_v;
   }
-  u8_to_wlo[255] = 0.0f;
-  u8_to_w[255] = 0.0f;
 
   const double c = std::cos(it.w2sm.theta);
   const double sn = std::sin(it.w2sm.theta);
@@ -237,63 +233,86 @@ void accumulate_item_into_region(
   const unsigned sw_u = static_cast<unsigned>(it.sw);
   const unsigned sh_u = static_cast<unsigned>(it.sh);
   const std::size_t sw_sz = static_cast<std::size_t>(it.sw);
+  const double sw_d = static_cast<double>(it.sw);
+  const double sh_d = static_cast<double>(it.sh);
+  const int n_cols = gx1 - gx0 + 1;
 
+  constexpr int kFpShift = 24;
+  constexpr double kFpScale = static_cast<double>(1LL << kFpShift);
+  const std::int64_t step_sx_fp = static_cast<std::int64_t>(std::llround(step_sx * kFpScale));
+  const std::int64_t step_sy_fp = static_cast<std::int64_t>(std::llround(step_sy * kFpScale));
+
+  auto clip_axis = [](double v0, double dv, double hi, double & t_lo, double & t_hi) -> bool {
+      if (std::abs(dv) < 1e-12) {
+        return v0 >= 0.0 && v0 < hi;
+      }
+      double a = (0.0 - v0) / dv;
+      double b = (hi - v0) / dv;
+      if (a > b) {
+        std::swap(a, b);
+      }
+      t_lo = std::max(t_lo, a);
+      t_hi = std::min(t_hi, b);
+      return t_lo <= t_hi;
+    };
+
+  const double wx0 = ox + (static_cast<double>(gx0) + 0.5) * res;
+  const int gx_base_off = gx0 - reg_x0;
   for (int gy = gy0; gy <= gy1; ++gy) {
     const double wy = oy + (static_cast<double>(gy) + 0.5) * res;
-    const double wx0 = ox + (static_cast<double>(gx0) + 0.5) * res;
-    double sx_f = (it.w2sm.x + c * wx0 - sn * wy - it.s_ox) * it.s_inv_res;
-    double sy_f = (it.w2sm.y + sn * wx0 + c * wy - it.s_oy) * it.s_inv_res;
+    const double sx0 = (it.w2sm.x + c * wx0 - sn * wy - it.s_ox) * it.s_inv_res;
+    const double sy0 = (it.w2sm.y + sn * wx0 + c * wy - it.s_oy) * it.s_inv_res;
+
+    // 逐行解析裁剪旋转子图有效列区间，跳过 AABB 越界角区并消除内层每像素越界判断
+    double t_lo = 0.0;
+    double t_hi = static_cast<double>(n_cols - 1);
+    if (!clip_axis(sx0, step_sx, sw_d, t_lo, t_hi) ||
+      !clip_axis(sy0, step_sy, sh_d, t_lo, t_hi)) {
+      continue;
+    }
+    int t_start = std::max(0, static_cast<int>(std::ceil(t_lo - 1e-9)));
+    int t_end = std::min(n_cols - 1, static_cast<int>(std::floor(t_hi + 1e-9)));
+    if (t_start > t_end) {
+      continue;
+    }
+
+    const std::int64_t sx0_fp = static_cast<std::int64_t>(std::floor(sx0 * kFpScale));
+    const std::int64_t sy0_fp = static_cast<std::int64_t>(std::floor(sy0 * kFpScale));
+    auto fp_in_bounds = [&](int t) -> bool {
+        const int sx = static_cast<int>((sx0_fp + static_cast<std::int64_t>(t) * step_sx_fp) >>
+          kFpShift);
+        const int sy = static_cast<int>((sy0_fp + static_cast<std::int64_t>(t) * step_sy_fp) >>
+          kFpShift);
+        return static_cast<unsigned>(sx) < sw_u && static_cast<unsigned>(sy) < sh_u;
+      };
+    while (t_start <= t_end && !fp_in_bounds(t_start)) {
+      ++t_start;
+    }
+    while (t_end >= t_start && !fp_in_bounds(t_end)) {
+      --t_end;
+    }
+    if (t_start > t_end) {
+      continue;
+    }
+
     const std::size_t local_row =
       static_cast<std::size_t>(gy - reg_y0) * static_cast<std::size_t>(reg_w);
-    int gx = gx0;
-#if defined(__aarch64__)
-    static constexpr std::array<float, 4> kIdx4{0.0f, 1.0f, 2.0f, 3.0f};
-    const float32x4_t v_idx = vld1q_f32(kIdx4.data());
-    const float32x4_t v_step_sx = vdupq_n_f32(static_cast<float>(step_sx));
-    const float32x4_t v_step_sy = vdupq_n_f32(static_cast<float>(step_sy));
-    const float32x4_t v_off_sx = vmulq_f32(v_idx, v_step_sx);
-    const float32x4_t v_off_sy = vmulq_f32(v_idx, v_step_sy);
-    for (; gx + 3 <= gx1; gx += 4) {
-      const float32x4_t vsx = vaddq_f32(vdupq_n_f32(static_cast<float>(sx_f)), v_off_sx);
-      const float32x4_t vsy = vaddq_f32(vdupq_n_f32(static_cast<float>(sy_f)), v_off_sy);
-      const int32x4_t isx = vcvtq_s32_f32(vrndmq_f32(vsx));
-      const int32x4_t isy = vcvtq_s32_f32(vrndmq_f32(vsy));
-      std::array<std::int32_t, 4> sx4{}, sy4{};
-      vst1q_s32(sx4.data(), isx);
-      vst1q_s32(sy4.data(), isy);
-      std::array<float, 4> wlo4{0.0f, 0.0f, 0.0f, 0.0f};
-      std::array<float, 4> w4{0.0f, 0.0f, 0.0f, 0.0f};
-      for (int k = 0; k < 4; ++k) {
-        const unsigned ux = static_cast<unsigned>(sx4[static_cast<std::size_t>(k)]);
-        const unsigned uy = static_cast<unsigned>(sy4[static_cast<std::size_t>(k)]);
-        if (ux < sw_u && uy < sh_u) {
-          const std::uint8_t v = it.p8[static_cast<std::size_t>(uy) * sw_sz + ux];
-          wlo4[static_cast<std::size_t>(k)] = u8_to_wlo[v];
-          w4[static_cast<std::size_t>(k)] = u8_to_w[v];
-        }
+    float * const lo_row = sum_lo.data() + local_row;
+    float * const w_row = sum_w.data() + local_row;
+    std::int64_t sx_fp = sx0_fp + static_cast<std::int64_t>(t_start) * step_sx_fp;
+    std::int64_t sy_fp = sy0_fp + static_cast<std::int64_t>(t_start) * step_sy_fp;
+    for (int t = t_start; t <= t_end; ++t) {
+      const int sx = static_cast<int>(sx_fp >> kFpShift);
+      const int sy = static_cast<int>(sy_fp >> kFpShift);
+      const std::uint8_t v =
+        it.p8[static_cast<std::size_t>(sy) * sw_sz + static_cast<std::size_t>(sx)];
+      if (v != 255u) {
+        const std::size_t col = static_cast<std::size_t>(gx_base_off + t);
+        lo_row[col] += u8_to_wlo[v];
+        w_row[col] += u8_to_w[v];
       }
-      const std::size_t local_idx = local_row + static_cast<std::size_t>(gx - reg_x0);
-      vst1q_f32(
-        sum_lo.data() + local_idx,
-        vaddq_f32(vld1q_f32(sum_lo.data() + local_idx), vld1q_f32(wlo4.data())));
-      vst1q_f32(
-        sum_w.data() + local_idx,
-        vaddq_f32(vld1q_f32(sum_w.data() + local_idx), vld1q_f32(w4.data())));
-      sx_f += 4.0 * step_sx;
-      sy_f += 4.0 * step_sy;
-    }
-#endif
-    for (; gx <= gx1; ++gx) {
-      const int sx = static_cast<int>(std::floor(sx_f));
-      const int sy = static_cast<int>(std::floor(sy_f));
-      if (static_cast<unsigned>(sx) < sw_u && static_cast<unsigned>(sy) < sh_u) {
-        const std::uint8_t v = it.p8[static_cast<std::size_t>(sy) * sw_sz + sx];
-        const std::size_t local_idx = local_row + static_cast<std::size_t>(gx - reg_x0);
-        sum_lo[local_idx] += u8_to_wlo[v];
-        sum_w[local_idx] += u8_to_w[v];
-      }
-      sx_f += step_sx;
-      sy_f += step_sy;
+      sx_fp += step_sx_fp;
+      sy_fp += step_sy_fp;
     }
   }
 }

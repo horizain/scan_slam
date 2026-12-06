@@ -628,9 +628,9 @@ OccupancyGrid MapperPipeline::build_global_map() const
     bool cache_hit = false;
     grid = MapperCore::buildGlobalMapFromSnapshot(snap, &frozen_map_cache_, &cache_hit);
     if (cache_hit) {
-      ++frozen_map_cache_hits_;
+      frozen_map_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
     } else {
-      ++frozen_map_cache_misses_;
+      frozen_map_cache_misses_.fetch_add(1u, std::memory_order_relaxed);
     }
   }
   last_mapbuild_cpu_us_.store(
@@ -963,11 +963,9 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
     d.async_map_builds = async_map_builds_;
     d.async_map_coalesced = async_map_coalesced_;
   }
-  {
-    std::lock_guard<std::mutex> flk(frozen_map_cache_mtx_);
-    d.frozen_map_cache_hits = frozen_map_cache_hits_;
-    d.frozen_map_cache_misses = frozen_map_cache_misses_;
-  }
+  // 无锁读取缓存命中计数，避免 diagnostics() 在后台拼图持有 frozen_map_cache_mtx_ 时阻塞主线程
+  d.frozen_map_cache_hits = frozen_map_cache_hits_.load(std::memory_order_acquire);
+  d.frozen_map_cache_misses = frozen_map_cache_misses_.load(std::memory_order_acquire);
   d.ieskf_direct_frames = core_.ieskfDirectFrames();
   d.ieskf_fallback_frames = core_.ieskfFallbackFrames();
   d.num_pruned_submaps = core_.numPrunedSubmaps();
