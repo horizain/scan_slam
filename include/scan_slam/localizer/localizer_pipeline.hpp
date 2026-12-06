@@ -168,6 +168,13 @@ public:
   bool load_ssmap(
     const std::string & ssmap_path, bool keep_pose = true,
     const std::string & zones_json_path = "");
+  // Lifelong 定位-建图闭环：导出会话子图快照并将半静态变化增量合并回 .ssmap
+  std::shared_ptr<const SubmapGrid> export_lifelong_session_submap() const;
+  bool commit_lifelong_updates_to_ssmap(
+    const std::string & in_ssmap_path,
+    const std::string & out_ssmap_path,
+    std::string & err,
+    double blend_alpha = 0.65) const;
 
   void set_initial_pose(const Pose2 & pose, const Cov3 & cov = Cov3::Zero());
   void add_hypotheses(const std::vector<Pose2> & poses);

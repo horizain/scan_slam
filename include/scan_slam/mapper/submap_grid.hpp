@@ -168,6 +168,13 @@ public:
   // 无副作用后台压缩拷贝：只读消费当前活跃栅格并生成等价已冻结压缩副本（零数据竞争）
   std::shared_ptr<SubmapGrid> createCompressedCopy() const;
 
+  // Lifelong 闭环增量融合：将世界系局部会话子图（含变化障碍/扫空）融合进当前先验子图并输出新压缩副本
+  std::shared_ptr<SubmapGrid> mergeWorldGridAndCompress(
+    const Pose2 & sm_to_world,
+    const SubmapGrid & world_grid,
+    double blend_alpha = 0.65,
+    bool * changed_out = nullptr) const;
+
   // 冻结子图并构建完整 MapField（target_res <= 0 时沿用建图分辨率）
   std::shared_ptr<MapField> freezeToMapField(
     double sigma_m = 0.20, double target_res = 0.0);

@@ -482,6 +482,11 @@ public:
     const Pose2 & resume_pose_hint = Pose2{},
     bool has_resume_hint = false);
 
+  // Lifelong 闭环更新：将定位端导出的世界系会话子图增量融合进重叠的历史先验子图
+  int mergeSessionSubmap(
+    const SubmapGrid & world_session_grid,
+    double blend_alpha = 0.65);
+
   const Pose2 & currentPose() const {return current_pose_;}
   double gyroBias() const {return gyro_bias_;}
   bool imuScaleAnomalyDetected() const {return imu_scale_guard_.tripped();}

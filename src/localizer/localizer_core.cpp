@@ -587,6 +587,17 @@ bool LocalizerCore::try_ieskf_fast_path(
   return false;
 }
 
+std::shared_ptr<const SubmapGrid> LocalizerCore::session_submap_snapshot() const
+{
+  if (session_submap_ && session_submap_->numInserts() >= 2) {
+    return session_submap_->createCompressedCopy();
+  }
+  if (prev_session_submap_ && prev_session_submap_->numInserts() >= 2) {
+    return prev_session_submap_->createCompressedCopy();
+  }
+  return nullptr;
+}
+
 void LocalizerCore::update_session_submap(const Pose2 & pose, const Scan & scan)
 {
   if (!cfg_.enable_lifelong_session_submap || state_ != LocState::TRACKING || scan.points.empty()) {

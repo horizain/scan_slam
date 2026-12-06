@@ -1976,6 +1976,85 @@ std::shared_ptr<SubmapGrid> SubmapGrid::createCompressedCopy() const
   return copy;
 }
 
+std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
+  const Pose2 & sm_to_world,
+  const SubmapGrid & world_grid,
+  double blend_alpha,
+  bool * changed_out) const
+{
+  if (changed_out != nullptr) {
+    *changed_out = false;
+  }
+  auto copy = createCompressedCopy();
+  if (!copy || copy->empty() || world_grid.empty()) {
+    return copy;
+  }
+  const double alpha = std::clamp(blend_alpha, 0.05, 1.0);
+  const double res = cfg_.resolution;
+  const double w_inv_res = 1.0 / world_grid.resolution();
+  const auto & w_p8 = world_grid.quantizedProbData();
+  if (w_p8.empty()) {
+    return copy;
+  }
+  const int w_w = world_grid.width();
+  const int w_h = world_grid.height();
+  const double w_ox = world_grid.originX();
+  const double w_oy = world_grid.originY();
+  const double cs = std::cos(sm_to_world.theta);
+  const double sn = std::sin(sm_to_world.theta);
+  const float tau = copy->tsdf_trunc_;
+  const bool has_w_tsdf = !world_grid.quantizedTsdfData().empty();
+  if (copy->tsdf_i8_.empty() && has_w_tsdf) {
+    copy->tsdf_i8_.assign(copy->prob_u8_.size(), static_cast<std::int8_t>(-128));
+  }
+
+  bool any_changed = false;
+  for (int cy = 0; cy < copy->height_; ++cy) {
+    const double ly = copy->origin_y_ + (static_cast<double>(cy) + 0.5) * res;
+    for (int cx = 0; cx < copy->width_; ++cx) {
+      const double lx = copy->origin_x_ + (static_cast<double>(cx) + 0.5) * res;
+      const double wx = sm_to_world.x + cs * lx - sn * ly;
+      const double wy = sm_to_world.y + sn * lx + cs * ly;
+      const int wcx = static_cast<int>(std::floor((wx - w_ox) * w_inv_res));
+      const int wcy = static_cast<int>(std::floor((wy - w_oy) * w_inv_res));
+      if (static_cast<unsigned>(wcx) >= static_cast<unsigned>(w_w) ||
+        static_cast<unsigned>(wcy) >= static_cast<unsigned>(w_h))
+      {
+        continue;
+      }
+      const std::uint8_t wu = w_p8[static_cast<std::size_t>(wcy) * w_w + wcx];
+      if (wu == 255u) {
+        continue;
+      }
+      const std::size_t idx = static_cast<std::size_t>(cy) * copy->width_ + cx;
+      const std::uint8_t ou = copy->prob_u8_[idx];
+      const double wp = static_cast<double>(wu) * (1.0 / 254.0);
+      const double np = (ou == 255u) ? wp :
+        ((1.0 - alpha) * (static_cast<double>(ou) * (1.0 / 254.0)) + alpha * wp);
+      const std::uint8_t nu = static_cast<std::uint8_t>(
+        std::clamp(std::lround(np * 254.0), 0L, 254L));
+      if (nu != ou) {
+        copy->prob_u8_[idx] = nu;
+        any_changed = true;
+      }
+      if (!copy->tsdf_i8_.empty() && has_w_tsdf && tau > 1e-6f) {
+        double wd = 0.0;
+        if (world_grid.tsdfAtWorld(wx, wy, wd, nullptr)) {
+          const int q = static_cast<int>(std::lround((wd * 127.0) / static_cast<double>(tau)));
+          copy->tsdf_i8_[idx] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
+        } else if (nu != ou && np < cfg_.free_thresh) {
+          // 已被扫空的旧障碍清除过期 TSDF，避免残留零距离误导后续定位
+          copy->tsdf_i8_[idx] = static_cast<std::int8_t>(-128);
+        }
+      }
+    }
+  }
+  if (changed_out != nullptr) {
+    *changed_out = any_changed;
+  }
+  return copy;
+}
+
 std::shared_ptr<MapField> SubmapGrid::freezeToMapField(
   double sigma_m, double target_res)
 {

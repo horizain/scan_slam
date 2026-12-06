@@ -232,6 +232,7 @@ public:
   std::uint64_t ieskf_fallback_frames() const {return ieskf_fallback_frames_;}
   std::uint64_t submap_ieskf_frames() const {return submap_ieskf_frames_;}
   std::uint64_t lifelong_session_frames() const {return lifelong_session_frames_;}
+  std::shared_ptr<const SubmapGrid> session_submap_snapshot() const;
   // map→odom TF（供 ROS 层发布；基于上一帧扫描时刻锚定的 odom，不受帧间 odom 抖动影响）
   Pose2 map_to_odom() const;
 
