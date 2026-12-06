@@ -1279,18 +1279,24 @@ void MapperCore::commitKeyframeAndSubmaps(
     flushSecondarySubmapWriter();
     SubmapRecord done = std::move(active_submaps_.front());
     active_submaps_.pop_front();
-    done.grid->compressOnFreeze();
-    done.bev_descriptor = done.grid->computeBevDescriptor(done.grid->centerWorld());
-    done.has_bev_descriptor = true;
-    bev_index_.addSubmap(done.id, *done.grid);
-    if (cfg_.use_intensity_loop && !cfg_.async_loop_closure) {
-      intensity_loop_index_.addSubmap(done.id, *done.grid);
-    }
-    if (!cfg_.async_loop_closure) {
-      done.field = done.grid->freezeToMapField(
-        cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
-      if (done.field && done.field->valid()) {
-        field_lru_order_.push_back(done.id);
+    // 异步闭环模式下将耗时的冻结压缩、BEV 特征提取与 MapField 构建全部卸载至后台线程，
+    // 主线程保持原 SubmapGrid 只读不可变，待后台返回压缩副本后再原子替换以回收内存
+    if (cfg_.async_loop_closure && cfg_.enable_loop_closure) {
+      done.freeze_pending = true;
+    } else {
+      done.grid->compressOnFreeze();
+      done.bev_descriptor = done.grid->computeBevDescriptor(done.grid->centerWorld());
+      done.has_bev_descriptor = true;
+      bev_index_.addSubmap(done.id, *done.grid);
+      if (cfg_.use_intensity_loop && !cfg_.async_loop_closure) {
+        intensity_loop_index_.addSubmap(done.id, *done.grid);
+      }
+      if (!cfg_.async_loop_closure) {
+        done.field = done.grid->freezeToMapField(
+          cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
+        if (done.field && done.field->valid()) {
+          field_lru_order_.push_back(done.id);
+        }
       }
     }
     const int frozen_id = done.id;
