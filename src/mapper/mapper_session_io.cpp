@@ -37,7 +37,7 @@ namespace
 {
 
 constexpr char kSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
-constexpr std::uint32_t kSsmapVersion = 1u;
+constexpr std::uint32_t kSsmapVersion = 2u;
 
 std::uint32_t fnv1a_update(std::uint32_t hash, const void * data, std::size_t n)
 {
@@ -245,6 +245,27 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
         ofs.write(reinterpret_cast<const char *>(p8.data()),
           static_cast<std::streamsize>(p8.size())));
     }
+    if (ok) {
+      std::vector<std::int8_t> tsdf_buf;
+      const auto & qtsdf = sg.quantizedTsdfData();
+      const std::vector<std::int8_t> * tsdf_ptr = &qtsdf;
+      if (qtsdf.empty() && !sg.empty()) {
+        auto comp = sg.createCompressedCopy();
+        if (comp && !comp->quantizedTsdfData().empty()) {
+          tsdf_buf = comp->quantizedTsdfData();
+          tsdf_ptr = &tsdf_buf;
+        }
+      }
+      const double trunc_m = sg.tsdfTruncM();
+      const std::uint32_t tsdf_len = static_cast<std::uint32_t>(tsdf_ptr->size());
+      ok = write_pod(ofs, trunc_m, crc) && write_pod(ofs, tsdf_len, crc);
+      if (ok && tsdf_len > 0u) {
+        crc = fnv1a_update(crc, tsdf_ptr->data(), tsdf_ptr->size());
+        ok = static_cast<bool>(
+          ofs.write(reinterpret_cast<const char *>(tsdf_ptr->data()),
+            static_cast<std::streamsize>(tsdf_ptr->size())));
+      }
+    }
   }
 
   ok = ok && static_cast<bool>(ofs.write(reinterpret_cast<const char *>(&crc), sizeof(crc)));
@@ -280,7 +301,7 @@ bool MapperCore::loadSession(
   std::uint32_t n_nodes = 0u;
   std::uint32_t n_edges = 0u;
   std::uint32_t n_sms = 0u;
-  if (!read_pod(ifs, ver, crc) || ver != kSsmapVersion ||
+  if (!read_pod(ifs, ver, crc) || (ver != 1u && ver != kSsmapVersion) ||
     !read_pod(ifs, res, crc) || res <= 0.0 ||
     !read_pod(ifs, next_sm_id, crc) ||
     !read_pod(ifs, n_nodes, crc) || n_nodes == 0u ||
@@ -361,13 +382,39 @@ bool MapperCore::loadSession(
     }
     crc = fnv1a_update(crc, p8.data(), p8.size());
 
+    double tsdf_trunc_m = cfg_.submap.tsdf_trunc_m;
+    std::vector<std::int8_t> tsdf_i8;
+    if (ver >= 2u) {
+      std::uint32_t tsdf_len = 0u;
+      if (!read_pod(ifs, tsdf_trunc_m, crc) || !read_pod(ifs, tsdf_len, crc) ||
+        (tsdf_len != 0u && tsdf_len != n_bytes))
+      {
+        err = "MapperCore::loadSession: invalid v2 tsdf header";
+        return false;
+      }
+      if (tsdf_len > 0u) {
+        tsdf_i8.resize(tsdf_len);
+        if (!ifs.read(
+            reinterpret_cast<char *>(tsdf_i8.data()),
+            static_cast<std::streamsize>(tsdf_len)))
+        {
+          err = "MapperCore::loadSession: truncated v2 tsdf payload";
+          return false;
+        }
+        crc = fnv1a_update(crc, tsdf_i8.data(), tsdf_i8.size());
+      }
+    }
+
     SubmapConfig sc = cfg_.submap;
     sc.resolution = sres;
+    sc.tsdf_trunc_m = tsdf_trunc_m;
     SubmapRecord rec;
     rec.id = sid;
     rec.anchor_kf_id = akf;
     rec.anchor_pose_at_creation = ap;
-    rec.grid = SubmapGrid::fromCompressed(sid, ap, sc, w, h, ox, oy, ni, std::move(p8));
+    rec.grid = SubmapGrid::fromCompressed(
+      sid, ap, sc, w, h, ox, oy, ni,
+      std::move(p8), std::move(tsdf_i8), static_cast<float>(tsdf_trunc_m));
     if (!cfg_.async_loop_closure) {
       rec.field = rec.grid->freezeToMapField(
         cfg_.map_field_sigma, cfg_.loop_map_resolution_m);

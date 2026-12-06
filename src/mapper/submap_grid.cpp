@@ -59,12 +59,15 @@ std::shared_ptr<SubmapGrid> SubmapGrid::fromCompressed(
   double origin_x,
   double origin_y,
   int num_inserts,
-  std::vector<std::uint8_t> prob_u8)
+  std::vector<std::uint8_t> prob_u8,
+  std::vector<std::int8_t> tsdf_i8,
+  float tsdf_trunc_m)
 {
   auto sm = std::make_shared<SubmapGrid>(id, anchor_pose, cfg);
-  if (width <= 0 || height <= 0 ||
-    prob_u8.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height))
-  {
+  const std::size_t expected =
+    (width > 0 && height > 0) ?
+    static_cast<std::size_t>(width) * static_cast<std::size_t>(height) : 0u;
+  if (expected == 0u || prob_u8.size() != expected) {
     return sm;
   }
   sm->width_ = width;
@@ -73,6 +76,12 @@ std::shared_ptr<SubmapGrid> SubmapGrid::fromCompressed(
   sm->origin_y_ = origin_y;
   sm->num_inserts_ = std::max(0, num_inserts);
   sm->prob_u8_ = std::move(prob_u8);
+  if (tsdf_i8.size() == expected) {
+    sm->tsdf_i8_ = std::move(tsdf_i8);
+  }
+  if (tsdf_trunc_m > 1e-6f) {
+    sm->tsdf_trunc_ = tsdf_trunc_m;
+  }
   sm->finished_ = true;
   sm->compressed_ = true;
   return sm;
@@ -639,7 +648,9 @@ double SubmapGrid::computeKnownOverlapRatio(
 bool SubmapGrid::tsdfAtWorld(
   double wx, double wy, double & dist_m, Eigen::Vector2d * grad) const
 {
-  if (tsdf_.empty() || width_ < 2 || height_ < 2) {
+  const bool use_f32 = !tsdf_.empty() && tsdf_.size() == tsdf_w_.size();
+  const bool use_i8 = !use_f32 && !tsdf_i8_.empty();
+  if ((!use_f32 && !use_i8) || width_ < 2 || height_ < 2) {
     return false;
   }
   const double inv_res = 1.0 / cfg_.resolution;
@@ -654,17 +665,33 @@ bool SubmapGrid::tsdfAtWorld(
   const std::size_t i10 = i00 + 1u;
   const std::size_t i01 = i00 + static_cast<std::size_t>(width_);
   const std::size_t i11 = i01 + 1u;
-  if (tsdf_w_[i00] <= 0.0f || tsdf_w_[i10] <= 0.0f ||
-    tsdf_w_[i01] <= 0.0f || tsdf_w_[i11] <= 0.0f)
-  {
-    return false;
+  double d00 = 0.0, d10 = 0.0, d01 = 0.0, d11 = 0.0;
+  if (use_f32) {
+    if (tsdf_w_[i00] <= 0.0f || tsdf_w_[i10] <= 0.0f ||
+      tsdf_w_[i01] <= 0.0f || tsdf_w_[i11] <= 0.0f)
+    {
+      return false;
+    }
+    d00 = static_cast<double>(tsdf_[i00]);
+    d10 = static_cast<double>(tsdf_[i10]);
+    d01 = static_cast<double>(tsdf_[i01]);
+    d11 = static_cast<double>(tsdf_[i11]);
+  } else {
+    const std::int8_t q00 = tsdf_i8_[i00];
+    const std::int8_t q10 = tsdf_i8_[i10];
+    const std::int8_t q01 = tsdf_i8_[i01];
+    const std::int8_t q11 = tsdf_i8_[i11];
+    if (q00 == -128 || q10 == -128 || q01 == -128 || q11 == -128) {
+      return false;
+    }
+    const double scale = static_cast<double>(tsdf_trunc_) / 127.0;
+    d00 = static_cast<double>(q00) * scale;
+    d10 = static_cast<double>(q10) * scale;
+    d01 = static_cast<double>(q01) * scale;
+    d11 = static_cast<double>(q11) * scale;
   }
   const double fx = gx - ix;
   const double fy = gy - iy;
-  const double d00 = static_cast<double>(tsdf_[i00]);
-  const double d10 = static_cast<double>(tsdf_[i10]);
-  const double d01 = static_cast<double>(tsdf_[i01]);
-  const double d11 = static_cast<double>(tsdf_[i11]);
   dist_m = (1.0 - fx) * (1.0 - fy) * d00 + fx * (1.0 - fy) * d10 +
     (1.0 - fx) * fy * d01 + fx * fy * d11;
   if (grad) {
@@ -1394,7 +1421,8 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
 {
   IeskfMatchResult out;
   out.posterior_P4 = P4_prior_sm;
-  if (empty() || scan.points.empty() || tsdf_.empty() || width_ < 2 || height_ < 2) {
+  if (empty() || scan.points.empty() || (tsdf_.empty() && tsdf_i8_.empty()) ||
+    width_ < 2 || height_ < 2) {
     return out;
   }
 
