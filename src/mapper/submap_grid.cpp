@@ -2042,6 +2042,9 @@ std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
         if (world_grid.tsdfAtWorld(wx, wy, wd, nullptr)) {
           const int q = static_cast<int>(std::lround((wd * 127.0) / static_cast<double>(tau)));
           copy->tsdf_i8_[idx] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
+        } else if (nu != ou && np < cfg_.free_thresh) {
+          // 已被扫空的旧障碍清除过期 TSDF，避免残留零距离误导后续定位
+          copy->tsdf_i8_[idx] = static_cast<std::int8_t>(-128);
         }
       }
     }

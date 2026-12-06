@@ -522,7 +522,9 @@ int MapperCore::mergeSessionSubmap(
 
   int updated_count = 0;
   for (auto & sm : finished_submaps_) {
-    if (!sm.grid || sm.grid->empty()) {
+    if (!sm.grid || sm.grid->empty() || sm.anchor_kf_id < 0 ||
+      static_cast<std::size_t>(sm.anchor_kf_id) >= graph_.numNodes())
+    {
       continue;
     }
     const Pose2 sm_to_w = graph_.nodePose(sm.anchor_kf_id) * sm.anchor_pose_at_creation.inverse();
