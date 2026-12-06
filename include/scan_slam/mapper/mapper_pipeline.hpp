@@ -263,8 +263,8 @@ private:
   mutable std::thread map_worker_thread_;
   mutable std::mutex frozen_map_cache_mtx_;
   mutable FrozenGlobalMapCache frozen_map_cache_{};
-  mutable std::uint64_t frozen_map_cache_hits_{0};
-  mutable std::uint64_t frozen_map_cache_misses_{0};
+  mutable std::atomic<std::uint64_t> frozen_map_cache_hits_{0};
+  mutable std::atomic<std::uint64_t> frozen_map_cache_misses_{0};
   void emit_fault(
     const FaultEvent & ev,
     bool trigger_blackbox_bundle = false,
