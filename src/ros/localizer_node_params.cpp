@@ -577,10 +577,15 @@ bool applyLifelongParam(
       err_reason = name + " must be > 0";
       return false;
     }
-    if (name == "odom_trans_var_per_m") {next_cfg.odom_trans_var_per_m = v;}
-    else if (name == "odom_rot_var_per_rad") {next_cfg.odom_rot_var_per_rad = v;}
-    else if (name == "odom_rot_var_per_m") {next_cfg.odom_rot_var_per_m = v;}
-    else {next_cfg.imu_rot_var_per_rad = v;}
+    if (name == "odom_trans_var_per_m") {
+      next_cfg.odom_trans_var_per_m = v;
+    } else if (name == "odom_rot_var_per_rad") {
+      next_cfg.odom_rot_var_per_rad = v;
+    } else if (name == "odom_rot_var_per_m") {
+      next_cfg.odom_rot_var_per_m = v;
+    } else {
+      next_cfg.imu_rot_var_per_rad = v;
+    }
     core_changed = true;
     return true;
   }
@@ -720,9 +725,8 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       }
       next_cfg.max_pred_rot_var = v;
       core_changed = true;
-    } else if (name == "odom_trans_var_per_m" || name == "odom_rot_var_per_rad" ||
-      name == "odom_rot_var_per_m" || name == "imu_rot_var_per_rad")
-    {
+    } else if (name == "odom_trans_var_per_m" || name == "odom_rot_var_per_rad" ||  // NOLINT
+      name == "odom_rot_var_per_m" || name == "imu_rot_var_per_rad") {
       std::string err_reason;
       if (!applyLifelongParam(p, next_cfg, core_changed, err_reason)) {
         return reject(err_reason);
@@ -736,8 +740,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       core_changed = true;
     } else if (name == "enable_lifelong_session_submap" ||
       name == "lifelong_submap_max_scans" || name == "lifelong_keyframe_dist_m" ||
-      name == "lifelong_keyframe_ang_rad" || name == "lifelong_fallback_min_score")
-    {
+      name == "lifelong_keyframe_ang_rad" || name == "lifelong_fallback_min_score") {
       std::string err_reason;
       if (!applyLifelongParam(p, next_cfg, core_changed, err_reason)) {
         return reject(err_reason);
