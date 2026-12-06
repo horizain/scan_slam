@@ -781,8 +781,7 @@ void AsyncLoopWorker::worker_loop()
       } else if (!worker_graph_valid ||
         delta.graph_epoch != worker_graph_epoch ||
         worker_graph.numNodes() != delta.base_node_count ||
-        worker_graph.numEdges() != delta.base_edge_count)
-      {
+        worker_graph.numEdges() != delta.base_edge_count) {
         worker_graph.clear();
         worker_graph_valid = false;
         continue;
