@@ -81,6 +81,22 @@ struct LoopCandidateSnapshot
   std::shared_ptr<const MapField> field;
 };
 
+struct GraphNodeDelta
+{
+  Pose2 pose{};
+  bool fixed{false};
+};
+
+struct GraphSyncDelta
+{
+  std::uint64_t graph_epoch{0};
+  bool full_reset{false};
+  std::size_t base_node_count{0};
+  std::size_t base_edge_count{0};
+  std::vector<GraphNodeDelta> added_nodes;
+  std::vector<PoseEdge2D> added_edges;
+};
+
 struct PendingSubmapBuild
 {
   int submap_id{0};
@@ -132,6 +148,8 @@ struct LoopJob
   double async_opt_immediate_trans_m{0.10};
   double async_opt_immediate_rot_rad{0.026};
   PoseGraph2D graph_snapshot{};
+  bool has_graph_delta{false};
+  GraphSyncDelta graph_delta{};
   PoseGraphOptions graph_opt{};
 };
 
@@ -172,7 +190,8 @@ public:
   static LoopWorkerResult evaluateJob(
     const LoopJob & job,
     const Matcher & local_matcher,
-    const Matcher & fine_matcher);
+    const Matcher & fine_matcher,
+    const PoseGraph2D * external_graph = nullptr);
 
   // 前端线程提交异步闭环检测任务（Latest-Only 单槽覆盖）
   std::uint64_t submit(LoopJob job);
@@ -217,6 +236,8 @@ private:
   bool has_pending_{false};
   bool running_{false};
   LoopJob pending_job_{};
+  std::deque<GraphSyncDelta> pending_graph_deltas_;
+  bool worker_graph_reset_pending_{false};
   std::deque<PendingSubmapBuild> pending_builds_;
   std::deque<LoopWorkerResult> results_;
   std::uint64_t next_id_{1};

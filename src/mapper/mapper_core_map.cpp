@@ -52,6 +52,7 @@ GlobalMapSnapshot MapperCore::captureGlobalMapSnapshot() const
     sl.sm_to_world = anchor_now * sm.anchor_pose_at_creation.inverse();
     snap.slices.push_back(std::move(sl));
   }
+  flushSecondarySubmapWriter();
   for (const auto & sm : active_submaps_) {
     if (!sm.grid || sm.grid->empty()) {
       continue;
@@ -658,6 +659,7 @@ double MapperCore::alignToDominantWallAxis()
     const int nid = static_cast<int>(i);
     graph_.setNodePose(nid, rot * graph_.nodePose(nid));
   }
+  invalidateLoopGraphSync();
   current_pose_ = rot * current_pose_;
   last_kf_pose_ = rot * last_kf_pose_;
   ++map_version_;

@@ -390,8 +390,14 @@ public:
   using ScanDescriptor = std::array<float, kDescriptorDim>;
 
   explicit MapperCore(const MapperConfig & cfg = {});
+  ~MapperCore();
+  MapperCore(const MapperCore &) = delete;
+  MapperCore & operator=(const MapperCore &) = delete;
+  MapperCore(MapperCore &&) noexcept;
+  MapperCore & operator=(MapperCore &&) noexcept;
 
   void reset();
+  void invalidateLoopGraphSync();
 
   // 喂入 IMU 陀螺角速度 wz (rad/s) 与步长 dt_s (s)，供下一帧扫描预测与零偏估计
   void onImuGyro(double wz, double dt_s);
@@ -413,7 +419,11 @@ public:
     const Pose2 & odom_pose);
 
   // 为指定关键帧生成不可变闭环搜索快照（供 AsyncLoopWorker 无锁后台消费）
-  bool buildLoopJob(int kf_id, LoopJob & out, bool allow_global_fallback = false) const;
+  bool buildLoopJob(
+    int kf_id,
+    LoopJob & out,
+    bool allow_global_fallback = false,
+    bool incremental_graph_sync = false) const;
 
   // 应用后台异步闭环线程返回的闭环约束并触发位姿图优化
   int applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges);
@@ -512,6 +522,7 @@ private:
     int anchor_kf_id{0};
     Pose2 anchor_pose_at_creation{};
     std::shared_ptr<SubmapGrid> grid;
+    int scheduled_inserts{0};  // 主线程维护的已派发插入帧数（含副活跃子图后台队列）
     std::shared_ptr<MapField> field;  // 冻结后填充
     bool build_dispatched{false};
     std::vector<ScanDescriptor> descriptors;  // 子图起/中/末代表关键帧的旋转不变几何描述子
@@ -605,8 +616,19 @@ private:
   std::deque<int> field_lru_order_;
   double spatial_cell_size_m_{8.0};
   std::unordered_map<std::int64_t, std::vector<std::size_t>> submap_spatial_hash_;
+  struct SecondarySubmapWriter;
+  void enqueueSecondarySubmapInsert(
+    const std::shared_ptr<SubmapGrid> & grid, const Pose2 & pose_in_sm, const Scan & scan);
+  void flushSecondarySubmapWriter() const;
+
   std::vector<Keyframe> keyframes_;
   PoseGraph2D graph_;
+  std::uint64_t graph_epoch_{1};
+  mutable bool has_synced_graph_{false};
+  mutable std::uint64_t synced_graph_epoch_{0};
+  mutable std::size_t synced_node_count_{0};
+  mutable std::size_t synced_edge_count_{0};
+  mutable std::unique_ptr<SecondarySubmapWriter> secondary_writer_;
 
   std::shared_ptr<Matcher> loop_fine_matcher_;
   std::shared_ptr<Matcher> loop_matcher_;

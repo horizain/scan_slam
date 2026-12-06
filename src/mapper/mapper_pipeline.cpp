@@ -541,7 +541,7 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     LoopJob job;
     const bool allow_global = upd.global_loop_check_due &&
       !(cfg_.enable_active_shedding && governor_shed_level_.load(std::memory_order_acquire) >= 2);
-    if (core_.buildLoopJob(upd.keyframe_id, job, allow_global)) {
+    if (core_.buildLoopJob(upd.keyframe_id, job, allow_global, true)) {
       loop_worker_.submit(std::move(job));
     }
   }
@@ -868,6 +868,7 @@ bool MapperPipeline::load_session(
   last_scan_odom_ = Pose2{};
   last_match_cpu_ms_ = 0.0;
   last_mapbuild_cpu_us_.store(0u, std::memory_order_release);
+  core_.invalidateLoopGraphSync();
   if (!core_.loadSession(ssmap_path, err, resume_pose_hint, has_resume_hint)) {
     map_to_odom_ = Pose2{};
     emit_fault(make_fault(

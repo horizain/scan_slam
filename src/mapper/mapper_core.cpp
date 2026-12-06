@@ -17,8 +17,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
@@ -124,6 +127,121 @@ MapperCore::ScanDescriptor MapperCore::computeScanDescriptor(const Scan & scan)
 }
 
 
+struct MapperCore::SecondarySubmapWriter
+{
+  struct Task
+  {
+    std::shared_ptr<SubmapGrid> grid;
+    Pose2 pose_in_sm{};
+    Scan scan;
+  };
+
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::condition_variable idle_cv;
+  std::deque<Task> queue;
+  bool stop{false};
+  bool running{false};
+  std::thread worker;
+
+  SecondarySubmapWriter()
+  {
+    worker = std::thread(&SecondarySubmapWriter::loop, this);
+  }
+
+  ~SecondarySubmapWriter()
+  {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      stop = true;
+    }
+    cv.notify_all();
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+
+  void enqueue(std::shared_ptr<SubmapGrid> grid, const Pose2 & pose_in_sm, const Scan & scan)
+  {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      queue.push_back(Task{std::move(grid), pose_in_sm, scan});
+    }
+    cv.notify_one();
+  }
+
+  void flush()
+  {
+    std::unique_lock<std::mutex> lk(mtx);
+    idle_cv.wait(lk, [&]() {return queue.empty() && !running;});
+  }
+
+  void loop()
+  {
+    (void)set_current_thread_name("smap_submap");
+    while (true) {
+      Task task;
+      {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&]() {return stop || !queue.empty();});
+        if (stop && queue.empty()) {
+          break;
+        }
+        task = std::move(queue.front());
+        queue.pop_front();
+        running = true;
+      }
+      if (task.grid) {
+        task.grid->insertScan(task.pose_in_sm, task.scan);
+      }
+      {
+        std::lock_guard<std::mutex> lk(mtx);
+        running = false;
+        if (queue.empty()) {
+          idle_cv.notify_all();
+        }
+      }
+    }
+  }
+};
+
+void MapperCore::enqueueSecondarySubmapInsert(
+  const std::shared_ptr<SubmapGrid> & grid, const Pose2 & pose_in_sm, const Scan & scan)
+{
+  if (!grid) {
+    return;
+  }
+  if (!secondary_writer_) {
+    secondary_writer_ = std::make_unique<SecondarySubmapWriter>();
+  }
+  secondary_writer_->enqueue(grid, pose_in_sm, scan);
+}
+
+void MapperCore::flushSecondarySubmapWriter() const
+{
+  if (secondary_writer_) {
+    secondary_writer_->flush();
+  }
+}
+
+void MapperCore::invalidateLoopGraphSync()
+{
+  ++graph_epoch_;
+  has_synced_graph_ = false;
+  synced_graph_epoch_ = 0u;
+  synced_node_count_ = 0u;
+  synced_edge_count_ = 0u;
+}
+
+MapperCore::MapperCore(MapperCore &&) noexcept = default;
+MapperCore & MapperCore::operator=(MapperCore &&) noexcept = default;
+
+MapperCore::~MapperCore()
+{
+  flushSecondarySubmapWriter();
+  secondary_writer_.reset();
+}
+
 MapperCore::MapperCore(const MapperConfig & cfg)
 : cfg_(cfg), online_calib_(cfg.online_calib)
 {
@@ -201,6 +319,7 @@ void MapperCore::reset()
   ct_window_.clear();
   ct_odom_window_.clear();
   calib_odom_accum_ = Pose2{};
+  flushSecondarySubmapWriter();
   pending_global_loops_.clear();
   pending_local_loops_.clear();
   active_submaps_.clear();
@@ -209,6 +328,7 @@ void MapperCore::reset()
   submap_spatial_hash_.clear();
   keyframes_.clear();
   graph_.clear();
+  invalidateLoopGraphSync();
   ++map_version_;
 }
 
@@ -595,6 +715,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     sm.anchor_pose_at_creation = current_pose_;
     sm.grid = std::make_shared<SubmapGrid>(sm.id, current_pose_, cfg_.submap);
     sm.grid->insertScan(current_pose_, scan);
+    sm.scheduled_inserts = sm.grid->numInserts();
     sm.descriptors.push_back(computeScanDescriptor(scan));
     sm.member_kfs = std::make_shared<std::vector<SubmapMemberKf>>();
     sm.member_kfs->push_back({kf_id, current_pose_});
@@ -630,6 +751,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     sm.anchor_pose_at_creation = current_pose_;
     sm.grid = std::make_shared<SubmapGrid>(sm.id, current_pose_, cfg_.submap);
     sm.grid->insertScan(current_pose_, scan);
+    sm.scheduled_inserts = sm.grid->numInserts();
     sm.descriptors.push_back(computeScanDescriptor(scan));
     sm.member_kfs = std::make_shared<std::vector<SubmapMemberKf>>();
     sm.member_kfs->push_back({kf_id, current_pose_});
@@ -1101,18 +1223,24 @@ void MapperCore::commitKeyframeAndSubmaps(
   kf_raw_odom_fwd_m_ = 0.0;
   kf_has_raw_odom_ = false;
 
-  // 4. 更新全部活跃子图（双活跃交叠机制）
+  // 4. 更新全部活跃子图（主活跃子图同步写入供下帧配准，副活跃子图异步卸载至后台线程）
   const ScanDescriptor kf_desc = computeScanDescriptor(scan);
-  for (auto & sm : active_submaps_) {
+  for (std::size_t sm_i = 0; sm_i < active_submaps_.size(); ++sm_i) {
+    auto & sm = active_submaps_[sm_i];
     const Pose2 sm_anchor_now = graph_.nodePose(sm.anchor_kf_id);
     const Pose2 pose_in_sm =
       sm.anchor_pose_at_creation * (sm_anchor_now.inverse() * current_pose_);
-    sm.grid->insertScan(pose_in_sm, scan);
+    if (sm_i == 0u || !cfg_.async_loop_closure) {
+      sm.grid->insertScan(pose_in_sm, scan);
+    } else {
+      enqueueSecondarySubmapInsert(sm.grid, pose_in_sm, scan);
+    }
+    ++sm.scheduled_inserts;
     if (!sm.member_kfs) {
       sm.member_kfs = std::make_shared<std::vector<SubmapMemberKf>>();
     }
     sm.member_kfs->push_back({kf_id, pose_in_sm});
-    const int n_ins = sm.grid->numInserts();
+    const int n_ins = sm.scheduled_inserts;
     if (sm.descriptors.size() < 2u && n_ins >= cfg_.submap_num_scans / 2) {
       sm.descriptors.push_back(kf_desc);
     } else if (sm.descriptors.size() < 3u && n_ins >= cfg_.submap_num_scans) {
@@ -1126,23 +1254,29 @@ void MapperCore::commitKeyframeAndSubmaps(
 
   // 当最新活跃子图过半时，派生下一个交叠活跃子图
   if (active_submaps_.size() < 2 &&
-    active_submaps_.back().grid->numInserts() >= cfg_.submap_num_scans / 2)
+    active_submaps_.back().scheduled_inserts >= cfg_.submap_num_scans / 2)
   {
     SubmapRecord next_sm;
     next_sm.id = next_submap_id_++;
     next_sm.anchor_kf_id = kf_id;
     next_sm.anchor_pose_at_creation = current_pose_;
     next_sm.grid = std::make_shared<SubmapGrid>(next_sm.id, current_pose_, cfg_.submap);
-    next_sm.grid->insertScan(current_pose_, scan);
-    next_sm.descriptors.push_back(computeScanDescriptor(scan));
+    if (cfg_.async_loop_closure) {
+      enqueueSecondarySubmapInsert(next_sm.grid, current_pose_, scan);
+    } else {
+      next_sm.grid->insertScan(current_pose_, scan);
+    }
+    next_sm.scheduled_inserts = 1;
+    next_sm.descriptors.push_back(kf_desc);
     next_sm.member_kfs = std::make_shared<std::vector<SubmapMemberKf>>();
     next_sm.member_kfs->push_back({kf_id, current_pose_});
     active_submaps_.push_back(std::move(next_sm));
   }
 
-  // 当最老活跃子图满帧时冻结；异步模式下将耗时的 MapField 构建推迟至后台线程
+  // 当最老活跃子图满帧时冻结；升格副活跃子图前先 flush 后台写队列，确保零数据竞争
   bool submap_just_frozen = false;
-  if (active_submaps_.front().grid->numInserts() >= cfg_.submap_num_scans) {
+  if (active_submaps_.front().scheduled_inserts >= cfg_.submap_num_scans) {
+    flushSecondarySubmapWriter();
     SubmapRecord done = std::move(active_submaps_.front());
     active_submaps_.pop_front();
     done.grid->compressOnFreeze();
@@ -1210,6 +1344,7 @@ void MapperCore::commitKeyframeAndSubmaps(
       out.fault_flags |= last_loop_fault_flags_;
       if (new_loops > 0) {
         const PoseGraphStats pgo_stats = graph_.optimize(cfg_.graph_opt);
+        invalidateLoopGraphSync();
         if (!pgo_stats.converged) {
           out.fault_flags |= MapFaultFlag::kPoseGraphNotConverged;
         }

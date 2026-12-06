@@ -136,7 +136,10 @@ void MapperCore::rebuildSubmapSpatialHash()
 }
 
 bool MapperCore::buildLoopJob(
-  int kf_id, LoopJob & out, bool allow_global_fallback) const
+  int kf_id,
+  LoopJob & out,
+  bool allow_global_fallback,
+  bool incremental_graph_sync) const
 {
   if (!cfg_.enable_loop_closure ||
     finished_submaps_.empty() ||
@@ -200,13 +203,17 @@ bool MapperCore::buildLoopJob(
       out.coarse_scan = std::move(coarse);
     }
   }
-  const ScanDescriptor query_desc = computeScanDescriptor(out.scan);
+  const bool enable_global_pass = allow_global_fallback && cfg_.enable_global_loop_fallback;
+  ScanDescriptor query_desc{};
+  if (enable_global_pass) {
+    query_desc = computeScanDescriptor(out.scan);
+  }
   ScanDescriptor query_bev_desc{};
   bool has_query_bev = false;
   std::unordered_map<int, BevMatchResult> bev_hints;
   std::unordered_map<int, IntensityLoopMatch> intensity_hints;
   Pose2 q_in_active_sm{};
-  if (!active_submaps_.empty() && active_submaps_.front().grid &&
+  if (enable_global_pass && !active_submaps_.empty() && active_submaps_.front().grid &&
     active_submaps_.front().grid->numInserts() >= 8)
   {
     const auto & psm = active_submaps_.front();
@@ -214,9 +221,7 @@ bool MapperCore::buildLoopJob(
     q_in_active_sm = psm.anchor_pose_at_creation * (psm_anchor_now.inverse() * cur_pose);
     query_bev_desc = psm.grid->computeBevDescriptor(q_in_active_sm.trans());
     has_query_bev = true;
-    if (allow_global_fallback && cfg_.enable_global_loop_fallback &&
-      bev_index_.numIndexedSubmaps() > 0u)
-    {
+    if (bev_index_.numIndexedSubmaps() > 0u) {
       const int max_cand_sm_id = psm.id - std::max(1, cfg_.loop_min_submap_gap);
       if (max_cand_sm_id >= 0) {
         const auto q_kps = bev_index_.extract(*psm.grid, psm.id);
@@ -225,10 +230,7 @@ bool MapperCore::buildLoopJob(
         }
       }
     }
-    if (cfg_.use_intensity_loop && allow_global_fallback &&
-      cfg_.enable_global_loop_fallback &&
-      intensity_loop_index_.numIndexedSubmaps() > 0u)
-    {
+    if (cfg_.use_intensity_loop && intensity_loop_index_.numIndexedSubmaps() > 0u) {
       const int max_cand_sm_id = psm.id - std::max(1, cfg_.loop_min_submap_gap);
       if (max_cand_sm_id >= 0) {
         const auto q_int_feats = IntensityLoopIndex::extract(
@@ -278,13 +280,12 @@ bool MapperCore::buildLoopJob(
   };
   std::vector<DistCand> scored;
 
-  if (cfg_.async_loop_closure || cfg_.loop_max_edges_per_check > 1) {
-    out.run_async_opt = cfg_.async_loop_closure;
+  if (cfg_.async_loop_closure) {
+    out.run_async_opt = true;
     out.pending_unoptimized_loop_edges = pending_unoptimized_loop_edges_;
     out.async_opt_batch_edges = cfg_.async_opt_batch_edges;
     out.async_opt_immediate_trans_m = cfg_.async_opt_immediate_trans_m;
     out.async_opt_immediate_rot_rad = cfg_.async_opt_immediate_rot_rad;
-    out.graph_snapshot = graph_;
     out.graph_opt = cfg_.graph_opt;
   }
 
@@ -346,14 +347,16 @@ bool MapperCore::buildLoopJob(
     snap.local_window_eligible = local_ok;
     snap.dist_to_prior = dist;
     snap.submap_gap = cur_sm_id - sm.id;
-    double best_dsim = 0.0;
-    for (const auto & sd : sm.descriptors) {
-      best_dsim = std::max(best_dsim, descriptorCosineSim(query_desc, sd));
+    if (enable_global_pass) {
+      double best_dsim = 0.0;
+      for (const auto & sd : sm.descriptors) {
+        best_dsim = std::max(best_dsim, descriptorCosineSim(query_desc, sd));
+      }
+      if (has_query_bev && sm.has_bev_descriptor) {
+        best_dsim = std::max(best_dsim, descriptorCosineSim(query_bev_desc, sm.bev_descriptor));
+      }
+      snap.descriptor_sim = best_dsim;
     }
-    if (has_query_bev && sm.has_bev_descriptor) {
-      best_dsim = std::max(best_dsim, descriptorCosineSim(query_bev_desc, sm.bev_descriptor));
-    }
-    snap.descriptor_sim = best_dsim;
     for (const auto & pg : pending_global_loops_) {
       if (((pg.submap_id >= 0 && pg.submap_id == sm.id) || pg.from_id == sm.anchor_kf_id) &&
         std::abs(kf_id - pg.to_id) <= 25) {
@@ -410,7 +413,45 @@ bool MapperCore::buildLoopJob(
     }
     out.candidates.push_back(std::move(item.snap));
   }
-  return !out.candidates.empty();
+  if (out.candidates.empty()) {
+    return false;
+  }
+  if (cfg_.async_loop_closure) {
+    if (incremental_graph_sync) {
+      const std::size_t n_nodes = graph_.numNodes();
+      const std::size_t n_edges = graph_.numEdges();
+      const bool need_full =
+        !has_synced_graph_ ||
+        synced_graph_epoch_ != graph_epoch_ ||
+        synced_node_count_ > n_nodes ||
+        synced_edge_count_ > n_edges;
+      const std::size_t start_node = need_full ? 0u : synced_node_count_;
+      const std::size_t start_edge = need_full ? 0u : synced_edge_count_;
+      out.has_graph_delta = true;
+      out.graph_delta.graph_epoch = graph_epoch_;
+      out.graph_delta.full_reset = need_full;
+      out.graph_delta.base_node_count = start_node;
+      out.graph_delta.base_edge_count = start_edge;
+      out.graph_delta.added_nodes.reserve(n_nodes - start_node);
+      for (std::size_t i = start_node; i < n_nodes; ++i) {
+        const int nid = static_cast<int>(i);
+        out.graph_delta.added_nodes.push_back(
+          GraphNodeDelta{graph_.nodePose(nid), graph_.isNodeFixed(nid)});
+      }
+      const auto & all_edges = graph_.edges();
+      out.graph_delta.added_edges.reserve(n_edges - start_edge);
+      for (std::size_t i = start_edge; i < n_edges; ++i) {
+        out.graph_delta.added_edges.push_back(all_edges[i]);
+      }
+      has_synced_graph_ = true;
+      synced_graph_epoch_ = graph_epoch_;
+      synced_node_count_ = n_nodes;
+      synced_edge_count_ = n_edges;
+    } else {
+      out.graph_snapshot = graph_;
+    }
+  }
+  return true;
 }
 
 int MapperCore::applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges)
@@ -700,6 +741,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       resetPoseCovarianceKeepBias();
     }
     pending_unoptimized_loop_edges_ = 0;
+    invalidateLoopGraphSync();
     rebuildSubmapSpatialHash();
     ++map_version_;
   } else if (any_deferred_opt) {
@@ -806,6 +848,7 @@ PoseGraphStats MapperCore::optimizeGraph()
   }
   online_calib_.break_continuity();
   pending_unoptimized_loop_edges_ = 0;
+  invalidateLoopGraphSync();
   rebuildSubmapSpatialHash();
   ++map_version_;
   return stats;
