@@ -922,11 +922,17 @@ PoseGraphStats PoseGraph2D::optimizeSubmapCondensed(
     ce.multi_frame_confirmed = e.multi_frame_confirmed;
     ce.kind = PoseEdgeKind::kGeneric;
 
-    const double c = std::cos(tj_inv.theta);
-    const double s = std::sin(tj_inv.theta);
-    Eigen::Matrix3d adj_inv;
-    adj_inv << c, -s, tj_inv.y,
-      s, c, -tj_inv.x,
+    // 精确一阶误差雅可比 J = d(e_orig) / d(e_cond)（严格匹配 PoseGraph2D::edgeError 定义）
+    const double ci = std::cos(ti_rel.theta);
+    const double si_r = std::sin(ti_rel.theta);
+    const double phi = e.measurement.theta - tj_rel.theta;
+    const double cp = std::cos(phi);
+    const double sp = std::sin(phi);
+    const double px = cp * tj_rel.x - sp * tj_rel.y;
+    const double py = sp * tj_rel.x + cp * tj_rel.y;
+    Eigen::Matrix3d jac;
+    jac << ci, si_r, -py,
+      -si_r, ci, px,
       0.0, 0.0, 1.0;
     double span_scale = 1.0;
     if (!e.is_loop_closure && std::abs(sj - si) == 1) {
@@ -936,7 +942,7 @@ PoseGraphStats PoseGraph2D::optimizeSubmapCondensed(
       span_scale = 1.0 / static_cast<double>(span_kfs);
     }
     const Eigen::Matrix3d info_c =
-      span_scale * (adj_inv.transpose() * e.information * adj_inv);
+      span_scale * (jac.transpose() * e.information * jac);
     ce.information = 0.5 * (info_c + info_c.transpose());
     condensed.addEdge(ce);
   }

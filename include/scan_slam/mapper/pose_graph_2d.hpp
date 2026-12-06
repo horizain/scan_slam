@@ -78,7 +78,7 @@ struct PoseGraphOptions
   double calib_wheel_yaw_prior_std{0.05};   // 弱正则先验 rad/m，避免压制真实偏航观测量
   double calib_imu_bias_prior_std{0.10};    // 弱正则先验 rad/s
   bool enable_submap_level_opt{false};      // 强制启用子图锚点级凝聚优化
-  int submap_opt_min_keyframes{200};        // 后台在线优化自动切换子图级求解的最小关键帧数
+  int submap_opt_min_keyframes{400};        // 后台在线优化自动切换子图级求解的最小关键帧数
 };
 
 struct PoseGraphStats
