@@ -520,6 +520,59 @@ bool LocalizerNode::readAndValidateParameters()
   return true;
 }
 
+namespace
+{
+bool applyLifelongParam(
+  const rclcpp::Parameter & p, sloc::CoreConfig & next_cfg,
+  bool & core_changed, std::string & err_reason)
+{
+  const auto & name = p.get_name();
+  if (name == "enable_lifelong_session_submap") {
+    next_cfg.enable_lifelong_session_submap = p.as_bool();
+    core_changed = true;
+    return true;
+  }
+  if (name == "lifelong_submap_max_scans") {
+    const int v = static_cast<int>(p.as_int());
+    if (v < 5) {err_reason = "lifelong_submap_max_scans must be >= 5"; return false;}
+    next_cfg.lifelong_submap_max_scans = v;
+    core_changed = true;
+    return true;
+  }
+  if (name == "lifelong_keyframe_dist_m") {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0) {
+      err_reason = "lifelong_keyframe_dist_m must be > 0";
+      return false;
+    }
+    next_cfg.lifelong_keyframe_dist_m = v;
+    core_changed = true;
+    return true;
+  }
+  if (name == "lifelong_keyframe_ang_rad") {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0) {
+      err_reason = "lifelong_keyframe_ang_rad must be > 0";
+      return false;
+    }
+    next_cfg.lifelong_keyframe_ang_rad = v;
+    core_changed = true;
+    return true;
+  }
+  if (name == "lifelong_fallback_min_score") {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0 || v > 1.0) {
+      err_reason = "lifelong_fallback_min_score must be in (0, 1]";
+      return false;
+    }
+    next_cfg.lifelong_fallback_min_score = v;
+    core_changed = true;
+    return true;
+  }
+  return true;
+}
+}  // namespace
+
 rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   const std::vector<rclcpp::Parameter> & params)
 {
@@ -687,31 +740,14 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
     } else if (name == "enable_ieskf_tracking") {
       next_cfg.enable_ieskf_tracking = p.as_bool();
       core_changed = true;
-    } else if (name == "enable_lifelong_session_submap") {
-      next_cfg.enable_lifelong_session_submap = p.as_bool();
-      core_changed = true;
-    } else if (name == "lifelong_submap_max_scans") {
-      const int v = static_cast<int>(p.as_int());
-      if (v < 5) {return reject("lifelong_submap_max_scans must be >= 5");}
-      next_cfg.lifelong_submap_max_scans = v;
-      core_changed = true;
-    } else if (name == "lifelong_keyframe_dist_m") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {return reject("lifelong_keyframe_dist_m must be > 0");}
-      next_cfg.lifelong_keyframe_dist_m = v;
-      core_changed = true;
-    } else if (name == "lifelong_keyframe_ang_rad") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {return reject("lifelong_keyframe_ang_rad must be > 0");}
-      next_cfg.lifelong_keyframe_ang_rad = v;
-      core_changed = true;
-    } else if (name == "lifelong_fallback_min_score") {
-      const double v = p.as_double();
-      if (!std::isfinite(v) || v <= 0.0 || v > 1.0) {
-        return reject("lifelong_fallback_min_score must be in (0, 1]");
+    } else if (name == "enable_lifelong_session_submap" ||
+      name == "lifelong_submap_max_scans" || name == "lifelong_keyframe_dist_m" ||
+      name == "lifelong_keyframe_ang_rad" || name == "lifelong_fallback_min_score")
+    {
+      std::string err_reason;
+      if (!applyLifelongParam(p, next_cfg, core_changed, err_reason)) {
+        return reject(err_reason);
       }
-      next_cfg.lifelong_fallback_min_score = v;
-      core_changed = true;
     } else if (name == "match_window_lin") {
       const double v = p.as_double();
       if (!isFinitePositive(v)) {
