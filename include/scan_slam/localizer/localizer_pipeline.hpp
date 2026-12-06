@@ -106,6 +106,8 @@ struct PipelineDiagnostics
   double match_cpu_ms{0.0};
   double global_cpu_ms{0.0};
   double mapbuild_cpu_ms{0.0};
+  std::uint64_t ieskf_direct_frames{0};
+  std::uint64_t ieskf_fallback_frames{0};
 };
 
 class LocalizerPipeline {

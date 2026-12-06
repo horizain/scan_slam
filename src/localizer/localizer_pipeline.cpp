@@ -1320,6 +1320,8 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
   }
   diag.fine_on = fine_on_;
   diag.gyro_bias = core_->gyro_bias();
+  diag.ieskf_direct_frames = core_->ieskf_direct_frames();
+  diag.ieskf_fallback_frames = core_->ieskf_fallback_frames();
   if (global_worker_) {
     diag.worker_busy = global_worker_->is_busy();
     diag.worker_completed = global_worker_->completed_count();
