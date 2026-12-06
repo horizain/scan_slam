@@ -280,6 +280,28 @@ bool eval_correlative_strip16_u8_neon(
 }
 #endif
 
+inline int normal_to_octant_bin(double nx, double ny)
+{
+  // 无分支/三比较精确 8 扇区法向分桶（[0, pi) 等分 8 份，与 atan2 数学完全等价，零 libm 调用）
+  if (ny < 0.0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  constexpr double kTan225 = 0.41421356237309505;
+  constexpr double kTan675 = 2.41421356237309505;
+  if (nx >= 0.0) {
+    if (ny < nx * kTan225) {return 0;}
+    if (ny < nx) {return 1;}
+    if (ny < nx * kTan675) {return 2;}
+    return 3;
+  }
+  const double ax = -nx;
+  if (ny >= ax * kTan675) {return 4;}
+  if (ny >= ax) {return 5;}
+  if (ny >= ax * kTan225) {return 6;}
+  return 7;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -838,11 +860,7 @@ MatchResult FieldGnMatcher::match(
         const double nnorm = n_world.norm();
         int bin = 0;
         if (nnorm > 1e-6) {
-          double ang = std::atan2(n_world.y(), n_world.x());
-          if (ang < 0.0) {ang += kPi;}
-          bin = std::clamp(
-            static_cast<int>(ang * (static_cast<double>(kNormalBins) / kPi)),
-            0, kNormalBins - 1);
+          bin = normal_to_octant_bin(n_world.x(), n_world.y());
         }
         const double nu_w = arc_w[i] * w_huber;
         bin_sum[static_cast<std::size_t>(bin)] += nu_w;
@@ -1022,7 +1040,6 @@ FieldGnMatcher::IeskfResult FieldGnMatcher::matchIeskf(
   Pose2 cur(prior.x, prior.y, wrap_angle(prior.theta));
   double db = 0.0;
   Eigen::Matrix3d last_H_info = Eigen::Matrix3d::Zero();
-  Eigen::Matrix4d last_A = P_inv;
   double last_ravg = 1e-6;
   int valid_iters = 0;
 
@@ -1059,11 +1076,7 @@ FieldGnMatcher::IeskfResult FieldGnMatcher::matchIeskf(
       const double nnorm = n_world.norm();
       int bin = 0;
       if (nnorm > 1e-6) {
-        double ang = std::atan2(n_world.y(), n_world.x());
-        if (ang < 0.0) {ang += kPi;}
-        bin = std::clamp(
-          static_cast<int>(ang * (static_cast<double>(kNormalBins) / kPi)),
-          0, kNormalBins - 1);
+        bin = normal_to_octant_bin(n_world.x(), n_world.y());
       }
       const double nu_w = ws.arc_w[i] * w_huber;
       bin_sum[static_cast<std::size_t>(bin)] += nu_w;
@@ -1132,7 +1145,6 @@ FieldGnMatcher::IeskfResult FieldGnMatcher::matchIeskf(
     A.topLeftCorner<3, 3>().noalias() += inv_obs_var * H;
     Eigen::Vector4d rhs = P_inv * dx_prior;
     rhs.head<3>().noalias() += inv_obs_var * b;
-    last_A = A;
 
     const Eigen::Vector4d step = A.ldlt().solve(-rhs);
     if (!step.allFinite()) {
@@ -1163,11 +1175,21 @@ FieldGnMatcher::IeskfResult FieldGnMatcher::matchIeskf(
     field, out.match.pose, scan, opt.inlier_gate, out.match.score,
     out.match.inlier_ratio, opt.smooth_wall_back_unknown);
 
-  Eigen::LDLT<Eigen::Matrix4d> a_ldlt(0.5 * (last_A + last_A.transpose()));
+  // 采用轮廓法向几何信息矩阵 last_H_info 与实际残差方差构建诚实后验协方差，
+  // 防止杂波/走廊退化区协方差过度收缩导致后续帧马氏门限误触发绑架
+  const double eff_obs_var = std::max(
+    std::max(1e-4, sdf_obs_var), 2.0 * std::max(last_ravg, quant_var));
+  Eigen::Matrix4d A_cov = P_inv;
+  A_cov.topLeftCorner<3, 3>().noalias() += (1.0 / eff_obs_var) * last_H_info;
+  Eigen::LDLT<Eigen::Matrix4d> a_ldlt(0.5 * (A_cov + A_cov.transpose()));
   if (a_ldlt.info() == Eigen::Success) {
-    const Eigen::Matrix4d P_post = a_ldlt.solve(Eigen::Matrix4d::Identity());
+    Eigen::Matrix4d P_post = a_ldlt.solve(Eigen::Matrix4d::Identity());
     if (P_post.allFinite()) {
-      out.posterior_P4 = 0.5 * (P_post + P_post.transpose());
+      P_post = 0.5 * (P_post + P_post.transpose());
+      P_post(0, 0) = std::max(P_post(0, 0), 1.0e-3);
+      P_post(1, 1) = std::max(P_post(1, 1), 1.0e-3);
+      P_post(2, 2) = std::max(P_post(2, 2), 2.0e-4);
+      out.posterior_P4 = P_post;
     }
   }
   out.match.valid = pose_is_finite(out.match.pose) && std::isfinite(out.match.score);
