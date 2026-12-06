@@ -340,6 +340,37 @@ const AtlasSubmap * SubmapAtlas::findById(int submap_id) const
   return &submaps_[it->second];
 }
 
+std::vector<Pose2> SubmapAtlas::queryGlobalCandidates(
+  const Scan & scan, int max_results) const
+{
+  std::vector<Pose2> out;
+  if (submaps_.empty() || scan.points.size() < 16u ||
+    bev_index_.numIndexedSubmaps() == 0u || max_results <= 0)
+  {
+    return out;
+  }
+  SubmapConfig scfg;
+  scfg.resolution = resolution_;
+  scfg.use_tsdf_matching = false;
+  scfg.enable_dynamic_filter = false;
+  SubmapGrid tmp_grid(-1, Pose2{}, scfg);
+  tmp_grid.insertScan(Pose2{}, scan);
+  const auto q_kps = bev_index_.extract(tmp_grid, -1);
+  if (q_kps.empty()) {
+    return out;
+  }
+  const auto matches = bev_index_.query(
+    q_kps, std::numeric_limits<int>::max(), max_results);
+  out.reserve(matches.size());
+  for (const auto & m : matches) {
+    const AtlasSubmap * sm = findById(m.submap_id);
+    if (sm != nullptr) {
+      out.push_back(sm->sm_to_world * m.T_cand_from_query);
+    }
+  }
+  return out;
+}
+
 OccupancyGrid SubmapAtlas::buildGlobalOccupancyGrid() const
 {
   GlobalMapSnapshot snap;

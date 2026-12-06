@@ -24,6 +24,7 @@
 
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
+#include "scan_slam/localizer/submap_atlas.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -35,6 +36,94 @@
 
 namespace sloc
 {
+
+GlobalResult try_atlas_bev_relocalize(
+  const SubmapAtlas & atlas,
+  const MapField & field,
+  const Scan & scan,
+  double max_time_ms,
+  int top_k)
+{
+  GlobalResult out;
+  if (atlas.empty() || !field.valid() || scan.points.size() < 16u || top_k <= 0) {
+    return out;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto cands_pose = atlas.queryGlobalCandidates(scan, top_k);
+  if (cands_pose.empty()) {
+    return out;
+  }
+
+  ComposedMatcher matcher(
+    std::make_shared<CorrelativeMatcher>(), std::make_shared<FieldGnMatcher>());
+  MatchOptions wopt;
+  wopt.window_lin = 0.80;
+  wopt.window_ang = 0.45;
+  wopt.step_lin = 0.05;
+  wopt.step_ang = 0.05;
+  wopt.max_iterations = 15;
+  wopt.smooth_wall_back_unknown = true;
+
+  struct VerifiedCand
+  {
+    Pose2 pose{};
+    double score{0.0};
+    double inlier{0.0};
+    double wall_vis{0.0};
+  };
+  std::vector<VerifiedCand> verified;
+  verified.reserve(cands_pose.size());
+  for (const Pose2 & p0 : cands_pose) {
+    const double elapsed = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+    if (max_time_ms > 0.0 && elapsed >= max_time_ms) {
+      break;
+    }
+    const MatchResult r = matcher.match(field, p0, scan, wopt);
+    ++out.expanded_nodes;
+    if (!r.valid || !std::isfinite(r.score)) {
+      continue;
+    }
+    const double wvis = beam_visibility_consistency(field, r.pose, scan, true);
+    if (r.score >= 0.78 && r.inlier_ratio >= 0.62 && wvis >= 0.72) {
+      verified.push_back(VerifiedCand{r.pose, r.score, r.inlier_ratio, wvis});
+    }
+  }
+  if (verified.empty()) {
+    return out;
+  }
+  std::sort(verified.begin(), verified.end(), [](const VerifiedCand & a, const VerifiedCand & b) {
+    return (a.score * a.wall_vis) > (b.score * b.wall_vis);
+  });
+
+  const auto & top = verified[0];
+  // 180° 对称孪生探针与次优峰裕度校验，防止对称走廊过早收敛
+  const Pose2 flip_prior(top.pose.x, top.pose.y, wrap_angle(top.pose.theta + kPi));
+  const MatchResult flip_r = matcher.match(field, flip_prior, scan, wopt);
+  const double top_eff = top.score * top.wall_vis;
+  if (flip_r.valid && std::isfinite(flip_r.score)) {
+    const double flip_vis = beam_visibility_consistency(field, flip_r.pose, scan, true);
+    if (flip_r.score * flip_vis >= top_eff - 0.04) {
+      return out;
+    }
+  }
+  if (verified.size() >= 2u) {
+    const auto & second = verified[1];
+    const double dxy = std::hypot(top.pose.x - second.pose.x, top.pose.y - second.pose.y);
+    const double dth = std::abs(wrap_angle(top.pose.theta - second.pose.theta));
+    if ((dxy > 0.50 || dth > 0.35) && (second.score * second.wall_vis >= top_eff - 0.04)) {
+      return out;
+    }
+  }
+
+  out.valid = true;
+  out.pose = top.pose;
+  out.score = top.score;
+  for (std::size_t i = 1; i < verified.size(); ++i) {
+    out.alternates.push_back(verified[i].pose);
+  }
+  return out;
+}
 AsyncGlobalWorker::AsyncGlobalWorker(GlobalWorkerConfig cfg)
 : cfg_(std::move(cfg))
 {
@@ -87,7 +176,8 @@ void AsyncGlobalWorker::invalidate()
 
 std::uint64_t AsyncGlobalWorker::submit(
   double stamp_s, std::shared_ptr<const MapField> field, Scan scan,
-  double max_time_ms_override)
+  double max_time_ms_override,
+  std::shared_ptr<const SubmapAtlas> atlas)
 {
   std::uint64_t id = 0;
   {
@@ -101,6 +191,7 @@ std::uint64_t AsyncGlobalWorker::submit(
     pending_job_.stamp_s = stamp_s;
     pending_job_.max_time_ms_override = max_time_ms_override;
     pending_job_.field = std::move(field);
+    pending_job_.atlas = std::move(atlas);
     pending_job_.scan = std::move(scan);
     has_pending_ = true;
     busy_.store(true, std::memory_order_release);
@@ -230,7 +321,13 @@ void AsyncGlobalWorker::worker_loop()
         job.max_time_ms_override : local_cfg.max_time_ms;
       const bool allow_bev = local_cfg.enable_bev_recall &&
         (eff_max_time_ms <= 0.0 || eff_max_time_ms >= 60.0);
-      if (allow_bev) {
+      if (allow_bev && job.atlas && !job.atlas->empty()) {
+        const double atlas_budget = (eff_max_time_ms > 0.0) ?
+          std::min(80.0, 0.35 * eff_max_time_ms) : 80.0;
+        gres = try_atlas_bev_relocalize(
+          *job.atlas, *job.field, job.scan, atlas_budget, local_cfg.bev_top_k);
+      }
+      if (!gres.valid && allow_bev) {
         if (cached_bev_field_ != job.field.get()) {
           cached_bev_index_.build(*job.field, 2.0);
           cached_bev_field_ = job.field.get();
@@ -242,7 +339,7 @@ void AsyncGlobalWorker::worker_loop()
           local_cfg.n_hypotheses,
           eff_max_time_ms,
           local_cfg.bev_top_k);
-      } else {
+      } else if (!gres.valid) {
         gres = global_correlative(
           *job.field, job.scan,
           local_cfg.beams_subsample,

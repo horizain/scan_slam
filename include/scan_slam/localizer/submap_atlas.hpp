@@ -79,6 +79,10 @@ public:
   // 按 ID 查找先验子图
   const AtlasSubmap * findById(int submap_id) const;
 
+  // 利用子图级 BevFeatureIndex（HBST + RANSAC）从单帧激光直接召回世界系全局候选位姿
+  std::vector<Pose2> queryGlobalCandidates(
+    const Scan & scan, int max_results = 5) const;
+
   // 合成全局 OccupancyGrid 与 MapField（用于射线物理校验、语义区与 B&B 全局重定位兜底）
   OccupancyGrid buildGlobalOccupancyGrid() const;
   std::shared_ptr<MapField> buildGlobalMapField(double sigma_m = 0.20) const;

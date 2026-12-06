@@ -390,7 +390,8 @@ TEST(LocalizerPipelineTest, SubmapAtlasNativeIeskfAndLifelongSessionTracking)
 
   // 2) 定位端直接加载 .ssmap v2，开启子图原生 TSDF IESKF + 终身滑动会话子图
   sloc::PipelineConfig pcfg;
-  pcfg.use_global_search = false;
+  pcfg.use_global_search = true;
+  pcfg.global_async = false;
   pcfg.core.enable_ieskf_tracking = true;
   pcfg.core.enable_lifelong_session_submap = true;
   pcfg.core.lifelong_submap_max_scans = 8;
@@ -414,6 +415,16 @@ TEST(LocalizerPipelineTest, SubmapAtlasNativeIeskfAndLifelongSessionTracking)
   const auto diag = pipe.diagnostics_snapshot();
   EXPECT_GE(diag.atlas_submap_count, 1u);
   EXPECT_GT(diag.submap_ieskf_frames, 0u);
+
+  // 3) 触发 .ssmap 全局重定位，验证 SubmapAtlas BEV + 物理门控能正常恢复跟踪
+  pipe.request_global(true, 15.0);
+  const sloc::Pose2 gt_reloc(4.0 + 0.25 * 4, 5.0 + 0.08 * std::sin(0.3 * 4), 0.05 * 4);
+  const sloc::Pose2 exp_reloc = gt0.inverse() * gt_reloc;
+  const auto scan_reloc = sloc::sim::make_scan(world, gt_reloc, scfg, rng);
+  const auto out_reloc = pipe.process_scan_with_odom(15.2, scan_reloc, true, gt_reloc);
+  EXPECT_EQ(out_reloc.state, sloc::LocState::TRACKING);
+  EXPECT_NEAR(out_reloc.pose.x, exp_reloc.x, 0.25);
+  EXPECT_NEAR(out_reloc.pose.y, exp_reloc.y, 0.25);
   std::error_code ec;
   fs::remove(ssmap_path, ec);
 }

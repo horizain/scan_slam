@@ -37,6 +37,16 @@
 namespace sloc
 {
 
+class SubmapAtlas;
+
+// 使用 SubmapAtlas 的子图级 HBST BEV 索引执行 O(log M) 全局候选召回与物理门控验证
+GlobalResult try_atlas_bev_relocalize(
+  const SubmapAtlas & atlas,
+  const MapField & field,
+  const Scan & scan,
+  double max_time_ms = 80.0,
+  int top_k = 5);
+
 struct GlobalWorkerConfig
 {
   int beams_subsample{3};
@@ -71,7 +81,8 @@ public:
   // max_time_ms_override >= 0 时仅对本次任务覆写墙钟预算，用于超时退避重试）
   std::uint64_t submit(
     double stamp_s, std::shared_ptr<const MapField> field, Scan scan,
-    double max_time_ms_override = -1.0);
+    double max_time_ms_override = -1.0,
+    std::shared_ptr<const SubmapAtlas> atlas = nullptr);
 
   // 实时线程调用：非阻塞拉取最新完成的重定位结果
   bool poll_result(GlobalWorkerResult & out);
@@ -101,6 +112,7 @@ private:
     double stamp_s{0.0};
     double max_time_ms_override{-1.0};
     std::shared_ptr<const MapField> field;
+    std::shared_ptr<const SubmapAtlas> atlas;
     Scan scan;
   };
 

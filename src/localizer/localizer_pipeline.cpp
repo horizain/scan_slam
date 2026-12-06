@@ -1198,17 +1198,24 @@ GlobalResult LocalizerPipeline::run_global_locked(
           cfg_.global_retry_cooldown_s, cfg_.global_retry_move_m))
       {
         global_worker_->submit(
-          cur_stamp_s, field_, scan, effective_global_budget_ms_locked());
+          cur_stamp_s, field_, scan, effective_global_budget_ms_locked(), atlas_);
         retry_gate_.mark_submitted(cur_stamp_s, has_cur, cur_odom);
       }
       return out;
     }
   } else {
     const ThreadCpuTimer global_cpu;
-    const double ang_step = compute_adaptive_ang_step(*field_, scan);
-    g = global_correlative(
-      *field_, scan, std::max(1, cfg_.global_worker.beams_subsample),
-      ang_step, 8, effective_global_budget_ms_locked());
+    const double budget_ms = effective_global_budget_ms_locked();
+    if (atlas_ && !atlas_->empty() && cfg_.global_worker.enable_bev_recall) {
+      g = try_atlas_bev_relocalize(
+        *atlas_, *field_, scan, std::min(80.0, budget_ms), cfg_.global_worker.bev_top_k);
+    }
+    if (!g.valid) {
+      const double ang_step = compute_adaptive_ang_step(*field_, scan);
+      g = global_correlative(
+        *field_, scan, std::max(1, cfg_.global_worker.beams_subsample),
+        ang_step, 8, budget_ms);
+    }
     last_sync_global_cpu_ms_ = global_cpu.elapsed_ms();
     global_timeout_streak_ = detail::timeout_streak_after_result(global_timeout_streak_, g);
     if (g.timed_out) {
