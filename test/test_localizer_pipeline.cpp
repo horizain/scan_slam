@@ -364,4 +364,57 @@ TEST(LocalizerPipelineTest, SemanticZoneSeamlessFinePatchSwitching)
   EXPECT_TRUE(pipe.diagnostics_snapshot().active_patch_zone.empty());
 }
 
+TEST(LocalizerPipelineTest, SubmapAtlasNativeIeskfAndLifelongSessionTracking)
+{
+  const auto world = sloc::sim::make_warehouse(0.05);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 240;
+  scfg.noise_std = 0.005;
+  std::mt19937 rng(20261206);
+
+  // 1) 建图端采集轨迹并导出统一 .ssmap v2（含 1B/格量化 TSDF）
+  sloc::MapperConfig mcfg;
+  mcfg.submap.resolution = 0.05;
+  mcfg.submap.use_tsdf_matching = true;
+  mcfg.submap_num_scans = 10;
+  mcfg.enable_loop_closure = false;
+  sloc::MapperCore mapper(mcfg);
+  for (int i = 0; i < 16; ++i) {
+    const sloc::Pose2 gt(4.0 + 0.25 * i, 5.0 + 0.08 * std::sin(0.3 * i), 0.05 * i);
+    const auto scan = sloc::sim::make_scan(world, gt, scfg, rng);
+    mapper.processScan(1.0 + 0.2 * i, scan, gt);
+  }
+  const std::string ssmap_path = "/tmp/test_unified_submap_native_loc.ssmap";
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(ssmap_path, err)) << err;
+
+  // 2) 定位端直接加载 .ssmap v2，开启子图原生 TSDF IESKF + 终身滑动会话子图
+  sloc::PipelineConfig pcfg;
+  pcfg.use_global_search = false;
+  pcfg.core.enable_ieskf_tracking = true;
+  pcfg.core.enable_lifelong_session_submap = true;
+  pcfg.core.lifelong_submap_max_scans = 8;
+  sloc::LocalizerPipeline pipe(pcfg);
+  ASSERT_TRUE(pipe.load_ssmap(ssmap_path, false));
+
+  // MapperCore 以首帧位姿为建图原点 (0,0,0)，故图内真值为 gt0^{-1} * gt
+  const sloc::Pose2 gt0(4.0, 5.0, 0.0);
+  pipe.set_initial_pose(sloc::Pose2(0.0, 0.0, 0.0));
+  for (int i = 0; i < 12; ++i) {
+    const sloc::Pose2 gt(4.0 + 0.25 * i, 5.0 + 0.08 * std::sin(0.3 * i), 0.05 * i);
+    const sloc::Pose2 expected = gt0.inverse() * gt;
+    const auto scan = sloc::sim::make_scan(world, gt, scfg, rng);
+    const auto out = pipe.process_scan_with_odom(10.0 + 0.2 * i, scan, true, gt);
+    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+    EXPECT_TRUE(out.accepted);
+    EXPECT_NEAR(out.pose.x, expected.x, 0.15);
+    EXPECT_NEAR(out.pose.y, expected.y, 0.15);
+  }
+  const auto diag = pipe.diagnostics_snapshot();
+  EXPECT_GE(diag.atlas_submap_count, 1u);
+  EXPECT_GT(diag.submap_ieskf_frames, 0u);
+  std::error_code ec;
+  fs::remove(ssmap_path, ec);
+}
+
 }  // namespace

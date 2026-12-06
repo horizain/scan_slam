@@ -238,6 +238,8 @@ bool LocalizerPipeline::load_map(
   const bool first = (field_ == nullptr);
   grid_ = std::move(grid);
   field_ = std::move(field);
+  atlas_.reset();
+  core_->set_submap_atlas(nullptr);
   matcher_ = std::move(matcher);
   pending_hypotheses_.clear();
   global_alternates_.clear();
@@ -360,6 +362,35 @@ bool LocalizerPipeline::load_map_yaml(
     return false;
   }
   return load_map(std::move(grid), keep_pose, zones_json_path, yaml_path);
+}
+
+bool LocalizerPipeline::load_ssmap(
+  const std::string & ssmap_path, bool keep_pose,
+  const std::string & zones_json_path)
+{
+  std::string err;
+  auto atlas = SubmapAtlas::loadFromSsmap(ssmap_path, err, true);
+  if (!atlas || atlas->empty()) {
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      last_map_load_ok_ = false;
+      last_map_load_error_ = err.empty() ? "empty ssmap atlas" : err;
+    }
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocMapLoadFailed, 0.0, 0.0, "load_ssmap failed: " + err), true);
+    return false;
+  }
+  auto grid = std::make_shared<OccupancyGrid>(atlas->buildGlobalOccupancyGrid());
+  if (!load_map(std::move(grid), keep_pose, zones_json_path, ssmap_path)) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    atlas_ = std::move(atlas);
+    core_->set_submap_atlas(atlas_);
+  }
+  return true;
 }
 
 void LocalizerPipeline::set_initial_pose(const Pose2 & pose, const Cov3 & cov)
@@ -1322,6 +1353,9 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
   diag.gyro_bias = core_->gyro_bias();
   diag.ieskf_direct_frames = core_->ieskf_direct_frames();
   diag.ieskf_fallback_frames = core_->ieskf_fallback_frames();
+  diag.submap_ieskf_frames = core_->submap_ieskf_frames();
+  diag.lifelong_session_frames = core_->lifelong_session_frames();
+  diag.atlas_submap_count = atlas_ ? atlas_->numSubmaps() : 0u;
   if (global_worker_) {
     diag.worker_busy = global_worker_->is_busy();
     diag.worker_completed = global_worker_->completed_count();

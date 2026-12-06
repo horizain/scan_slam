@@ -96,6 +96,7 @@ struct EvalArgs
   std::string gt_tum_path;
   std::string json_out_path;
   std::string map_out_base;
+  std::string save_ssmap_path;
   std::string traj_out_path;
   std::string algo_csv_path;
   std::string profile{"pro"};
@@ -701,6 +702,8 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.json_out_path = need_val(arg);
     } else if (arg == "--map-out") {
       a.map_out_base = need_val(arg);
+    } else if (arg == "--save-ssmap") {
+      a.save_ssmap_path = need_val(arg);
     } else if (arg == "--traj-out") {
       a.traj_out_path = need_val(arg);
     } else if (arg == "--algo-csv") {
@@ -942,6 +945,12 @@ int main(int argc, char ** argv)
     } else {
       (void)core.buildGlobalMap();
     }
+    if (!args.save_ssmap_path.empty()) {
+      std::string ss_err;
+      if (!core.saveSession(args.save_ssmap_path, ss_err)) {
+        std::cerr << "Warning: saveSession failed: " << ss_err << "\n";
+      }
+    }
     mapbuild_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - mb0).count();
   } else {
@@ -1027,6 +1036,12 @@ int main(int argc, char ** argv)
       }
     } else {
       (void)pipeline.build_global_map();
+    }
+    if (!args.save_ssmap_path.empty()) {
+      std::string ss_err;
+      if (!pipeline.save_session(args.save_ssmap_path, ss_err, 10000)) {
+        std::cerr << "Warning: save_session failed: " << ss_err << "\n";
+      }
     }
     mapbuild_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - mb0).count();

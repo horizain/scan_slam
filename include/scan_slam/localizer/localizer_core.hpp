@@ -36,6 +36,7 @@
 #include "scan_slam/common/intensity_layer.hpp"
 #include "scan_slam/common/imu_scale_guard.hpp"
 #include "scan_slam/common/se2.hpp"
+#include "scan_slam/localizer/submap_atlas.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
 namespace sloc
@@ -117,6 +118,12 @@ struct CoreConfig
   double ieskf_fallback_min_score{0.62};
   double ieskf_fallback_min_inlier{0.58};
   double ieskf_sdf_obs_var{0.04};
+  // 终身定位（Lifelong）：在静态先验子图之上叠加轻量滑动局部会话子图，吸收货架/托盘半静态变化
+  bool enable_lifelong_session_submap{false};
+  int lifelong_submap_max_scans{40};
+  double lifelong_keyframe_dist_m{0.25};
+  double lifelong_keyframe_ang_rad{0.15};
+  double lifelong_fallback_min_score{0.58};
   // 匹配器选项（跟踪窗口基准）
   MatchOptions match_opt{};
 };
@@ -169,6 +176,7 @@ public:
   explicit LocalizerCore(CoreConfig cfg = {});
 
   void set_map(std::shared_ptr<const MapField> field);
+  void set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas);
   void set_intensity_layer(std::shared_ptr<const IntensityLayer2D> layer);
   void set_matcher(std::shared_ptr<const Matcher> m);
   void set_initial_pose(const Pose2 & p);
@@ -222,6 +230,8 @@ public:
   double last_imu_scale_ratio() const {return imu_scale_guard_.last_scale_ratio();}
   std::uint64_t ieskf_direct_frames() const {return ieskf_direct_frames_;}
   std::uint64_t ieskf_fallback_frames() const {return ieskf_fallback_frames_;}
+  std::uint64_t submap_ieskf_frames() const {return submap_ieskf_frames_;}
+  std::uint64_t lifelong_session_frames() const {return lifelong_session_frames_;}
   // map→odom TF（供 ROS 层发布；基于上一帧扫描时刻锚定的 odom，不受帧间 odom 抖动影响）
   Pose2 map_to_odom() const;
 
@@ -247,6 +257,13 @@ private:
     double raw_dtrans, double raw_drot, const Cov4 & P4_pred) const;
   CoreOutput apply_ieskf_posterior(
     const Pose2 & pred, const FieldGnMatcher::IeskfResult & ieskf_res, CoreOutput & out);
+  bool try_submap_native_ieskf(
+    const Pose2 & pred, const Cov4 & P4_pred, const Scan & scan, const MatchOptions & opt,
+    FieldGnMatcher::IeskfResult & out_res, bool & used_session_submap) const;
+  bool try_ieskf_fast_path(
+    const Pose2 & pred, const Cov4 & P4_pred, const Scan & scan, const MatchOptions & opt,
+    FieldGnMatcher::IeskfResult & out_res);
+  void update_session_submap(const Pose2 & pose, const Scan & scan);
   void check_imu_scale_anomaly(
     double prev_theta, double matched_theta, double raw_imu_dyaw,
     double dt_imu, double raw_odom_dyaw, double inlier_ratio,
@@ -260,6 +277,7 @@ private:
 
   CoreConfig cfg_;
   std::shared_ptr<const MapField> field_;
+  std::shared_ptr<const SubmapAtlas> atlas_;
   std::shared_ptr<const IntensityLayer2D> intensity_layer_;
   std::shared_ptr<const Matcher> matcher_;
   GlobalFn global_fn_;
@@ -284,6 +302,11 @@ private:
   ImuScaleGuard imu_scale_guard_{};
   std::uint64_t ieskf_direct_frames_{0};
   std::uint64_t ieskf_fallback_frames_{0};
+  std::uint64_t submap_ieskf_frames_{0};
+  std::uint64_t lifelong_session_frames_{0};
+  std::shared_ptr<SubmapGrid> session_submap_;
+  Pose2 last_session_kf_pose_{};
+  bool has_session_kf_{false};
   bool has_imu_{false};
   bool imu_consumed_{true};    // true=上一帧已消费，新帧需重新积累
   int reject_streak_{0};

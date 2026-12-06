@@ -44,6 +44,7 @@
 #include "scan_slam/localizer/online_calib_monitor.hpp"
 #include "scan_slam/localizer/pose_persistence.hpp"
 #include "scan_slam/localizer/semantic_zone.hpp"
+#include "scan_slam/localizer/submap_atlas.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
 namespace sloc
@@ -108,6 +109,9 @@ struct PipelineDiagnostics
   double mapbuild_cpu_ms{0.0};
   std::uint64_t ieskf_direct_frames{0};
   std::uint64_t ieskf_fallback_frames{0};
+  std::uint64_t submap_ieskf_frames{0};
+  std::uint64_t lifelong_session_frames{0};
+  std::size_t atlas_submap_count{0};
 };
 
 class LocalizerPipeline {
@@ -159,6 +163,10 @@ public:
 
   bool load_map_yaml(
     const std::string & yaml_path, bool keep_pose = true,
+    const std::string & zones_json_path = "");
+  // 直接加载建图器导出的 .ssmap 会话文件（子图原生 TSDF IESKF + 统一全局场）
+  bool load_ssmap(
+    const std::string & ssmap_path, bool keep_pose = true,
     const std::string & zones_json_path = "");
 
   void set_initial_pose(const Pose2 & pose, const Cov3 & cov = Cov3::Zero());
@@ -234,6 +242,7 @@ private:
 
   std::shared_ptr<OccupancyGrid> grid_;
   std::shared_ptr<MapField> field_;
+  std::shared_ptr<SubmapAtlas> atlas_;
   std::shared_ptr<Matcher> matcher_;
   std::unique_ptr<LocalizerCore> core_;
   std::unique_ptr<AsyncGlobalWorker> global_worker_;
