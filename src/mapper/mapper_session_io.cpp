@@ -14,7 +14,6 @@
 
 #include "scan_slam/mapper/mapper_core.hpp"
 
-#include "scan_slam/common/ssmap_rle.hpp"
 
 #ifdef __unix__
 #include <fcntl.h>
@@ -31,6 +30,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "scan_slam/common/ssmap_rle.hpp"
 
 namespace sloc
 {

@@ -14,7 +14,6 @@
 
 #include "scan_slam/localizer/submap_atlas.hpp"
 
-#include "scan_slam/common/ssmap_rle.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +24,7 @@
 #include <utility>
 
 #include "scan_slam/mapper/mapper_core.hpp"
+#include "scan_slam/common/ssmap_rle.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 
 namespace sloc
