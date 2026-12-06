@@ -425,8 +425,30 @@ TEST(LocalizerPipelineTest, SubmapAtlasNativeIeskfAndLifelongSessionTracking)
   EXPECT_EQ(out_reloc.state, sloc::LocState::TRACKING);
   EXPECT_NEAR(out_reloc.pose.x, exp_reloc.x, 0.25);
   EXPECT_NEAR(out_reloc.pose.y, exp_reloc.y, 0.25);
+  // 4) Lifelong 定位-建图闭环：将新障碍物变更回写 .ssmap（同时验证 v3 RLE 落盘与重加载）
+  auto modified_world = world;
+  for (int y = 96; y <= 104; ++y) {
+    for (int x = 140; x <= 148; ++x) {
+      if (x >= 0 && x < modified_world.width && y >= 0 && y < modified_world.height) {
+        modified_world.cells[static_cast<std::size_t>(y) * modified_world.width + x] = 100;
+      }
+    }
+  }
+  for (int i = 5; i < 15; ++i) {
+    const sloc::Pose2 gt(4.0 + 0.25 * i, 5.0 + 0.08 * std::sin(0.3 * i), 0.05 * i);
+    const auto scan = sloc::sim::make_scan(modified_world, gt, scfg, rng);
+    const auto out = pipe.process_scan_with_odom(16.0 + 0.2 * i, scan, true, gt);
+    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+  }
+  const std::string updated_ssmap = "/tmp/test_unified_updated_v3.ssmap";
+  ASSERT_TRUE(pipe.commit_lifelong_updates_to_ssmap(ssmap_path, updated_ssmap, err)) << err;
+  auto updated_atlas = sloc::SubmapAtlas::loadFromSsmap(updated_ssmap, err, false);
+  ASSERT_TRUE(updated_atlas != nullptr) << err;
+  EXPECT_GE(updated_atlas->numSubmaps(), 1u);
+
   std::error_code ec;
   fs::remove(ssmap_path, ec);
+  fs::remove(updated_ssmap, ec);
 }
 
 }  // namespace

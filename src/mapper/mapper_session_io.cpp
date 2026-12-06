@@ -14,6 +14,8 @@
 
 #include "scan_slam/mapper/mapper_core.hpp"
 
+#include "scan_slam/common/ssmap_rle.hpp"
+
 #ifdef __unix__
 #include <fcntl.h>
 #include <unistd.h>
@@ -37,7 +39,7 @@ namespace
 {
 
 constexpr char kSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
-constexpr std::uint32_t kSsmapVersion = 2u;
+constexpr std::uint32_t kSsmapVersion = 3u;
 
 std::uint32_t fnv1a_update(std::uint32_t hash, const void * data, std::size_t n)
 {
@@ -240,10 +242,15 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
       write_pod(ofs, oy, crc) &&
       write_pod(ofs, sres, crc);
     if (ok && !p8.empty()) {
-      crc = fnv1a_update(crc, p8.data(), p8.size());
-      ok = static_cast<bool>(
-        ofs.write(reinterpret_cast<const char *>(p8.data()),
-          static_cast<std::streamsize>(p8.size())));
+      const auto p8_enc = rle_encode_bytes(p8.data(), p8.size());
+      const std::uint32_t p8_enc_len = static_cast<std::uint32_t>(p8_enc.size());
+      ok = write_pod(ofs, p8_enc_len, crc);
+      if (ok && p8_enc_len > 0u) {
+        crc = fnv1a_update(crc, p8_enc.data(), p8_enc.size());
+        ok = static_cast<bool>(
+          ofs.write(reinterpret_cast<const char *>(p8_enc.data()),
+            static_cast<std::streamsize>(p8_enc.size())));
+      }
     }
     if (ok) {
       std::vector<std::int8_t> tsdf_buf;
@@ -260,10 +267,16 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
       const std::uint32_t tsdf_len = static_cast<std::uint32_t>(tsdf_ptr->size());
       ok = write_pod(ofs, trunc_m, crc) && write_pod(ofs, tsdf_len, crc);
       if (ok && tsdf_len > 0u) {
-        crc = fnv1a_update(crc, tsdf_ptr->data(), tsdf_ptr->size());
-        ok = static_cast<bool>(
-          ofs.write(reinterpret_cast<const char *>(tsdf_ptr->data()),
-            static_cast<std::streamsize>(tsdf_ptr->size())));
+        const auto tsdf_enc = rle_encode_bytes(
+          reinterpret_cast<const std::uint8_t *>(tsdf_ptr->data()), tsdf_ptr->size());
+        const std::uint32_t tsdf_enc_len = static_cast<std::uint32_t>(tsdf_enc.size());
+        ok = write_pod(ofs, tsdf_enc_len, crc);
+        if (ok && tsdf_enc_len > 0u) {
+          crc = fnv1a_update(crc, tsdf_enc.data(), tsdf_enc.size());
+          ok = static_cast<bool>(
+            ofs.write(reinterpret_cast<const char *>(tsdf_enc.data()),
+              static_cast<std::streamsize>(tsdf_enc.size())));
+        }
       }
     }
   }
@@ -301,7 +314,7 @@ bool MapperCore::loadSession(
   std::uint32_t n_nodes = 0u;
   std::uint32_t n_edges = 0u;
   std::uint32_t n_sms = 0u;
-  if (!read_pod(ifs, ver, crc) || (ver != 1u && ver != kSsmapVersion) ||
+  if (!read_pod(ifs, ver, crc) || ver < 1u || ver > kSsmapVersion ||
     !read_pod(ifs, res, crc) || res <= 0.0 ||
     !read_pod(ifs, next_sm_id, crc) ||
     !read_pod(ifs, n_nodes, crc) || n_nodes == 0u ||
@@ -376,11 +389,29 @@ bool MapperCore::loadSession(
     }
     const std::size_t n_bytes = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
     std::vector<std::uint8_t> p8(n_bytes);
-    if (!ifs.read(reinterpret_cast<char *>(p8.data()), static_cast<std::streamsize>(n_bytes))) {
-      err = "MapperCore::loadSession: truncated submap payload";
-      return false;
+    if (ver >= 3u) {
+      std::uint32_t p8_enc_len = 0u;
+      if (!read_pod(ifs, p8_enc_len, crc) || p8_enc_len == 0u) {
+        err = "MapperCore::loadSession: invalid v3 rle header";
+        return false;
+      }
+      std::vector<std::uint8_t> p8_enc(p8_enc_len);
+      if (!ifs.read(reinterpret_cast<char *>(p8_enc.data()), p8_enc_len)) {
+        err = "MapperCore::loadSession: truncated v3 rle payload";
+        return false;
+      }
+      crc = fnv1a_update(crc, p8_enc.data(), p8_enc.size());
+      if (!rle_decode_bytes(p8_enc.data(), p8_enc.size(), n_bytes, p8)) {
+        err = "MapperCore::loadSession: corrupt v3 rle payload";
+        return false;
+      }
+    } else {
+      if (!ifs.read(reinterpret_cast<char *>(p8.data()), static_cast<std::streamsize>(n_bytes))) {
+        err = "MapperCore::loadSession: truncated submap payload";
+        return false;
+      }
+      crc = fnv1a_update(crc, p8.data(), p8.size());
     }
-    crc = fnv1a_update(crc, p8.data(), p8.size());
 
     double tsdf_trunc_m = cfg_.submap.tsdf_trunc_m;
     std::vector<std::int8_t> tsdf_i8;
@@ -389,19 +420,40 @@ bool MapperCore::loadSession(
       if (!read_pod(ifs, tsdf_trunc_m, crc) || !read_pod(ifs, tsdf_len, crc) ||
         (tsdf_len != 0u && tsdf_len != n_bytes))
       {
-        err = "MapperCore::loadSession: invalid v2 tsdf header";
+        err = "MapperCore::loadSession: invalid tsdf header";
         return false;
       }
       if (tsdf_len > 0u) {
-        tsdf_i8.resize(tsdf_len);
-        if (!ifs.read(
-            reinterpret_cast<char *>(tsdf_i8.data()),
-            static_cast<std::streamsize>(tsdf_len)))
-        {
-          err = "MapperCore::loadSession: truncated v2 tsdf payload";
-          return false;
+        if (ver >= 3u) {
+          std::uint32_t tsdf_enc_len = 0u;
+          if (!read_pod(ifs, tsdf_enc_len, crc) || tsdf_enc_len == 0u) {
+            err = "MapperCore::loadSession: invalid v3 tsdf rle header";
+            return false;
+          }
+          std::vector<std::uint8_t> tsdf_enc(tsdf_enc_len);
+          if (!ifs.read(reinterpret_cast<char *>(tsdf_enc.data()), tsdf_enc_len)) {
+            err = "MapperCore::loadSession: truncated v3 tsdf rle payload";
+            return false;
+          }
+          crc = fnv1a_update(crc, tsdf_enc.data(), tsdf_enc.size());
+          std::vector<std::uint8_t> tsdf_u8;
+          if (!rle_decode_bytes(tsdf_enc.data(), tsdf_enc.size(), tsdf_len, tsdf_u8)) {
+            err = "MapperCore::loadSession: corrupt v3 tsdf rle payload";
+            return false;
+          }
+          tsdf_i8.resize(tsdf_len);
+          std::memcpy(tsdf_i8.data(), tsdf_u8.data(), tsdf_len);
+        } else {
+          tsdf_i8.resize(tsdf_len);
+          if (!ifs.read(
+              reinterpret_cast<char *>(tsdf_i8.data()),
+              static_cast<std::streamsize>(tsdf_len)))
+          {
+            err = "MapperCore::loadSession: truncated v2 tsdf payload";
+            return false;
+          }
+          crc = fnv1a_update(crc, tsdf_i8.data(), tsdf_i8.size());
         }
-        crc = fnv1a_update(crc, tsdf_i8.data(), tsdf_i8.size());
       }
     }
 
@@ -451,6 +503,53 @@ bool MapperCore::loadSession(
   resuming_session_ = true;
   ++map_version_;
   return true;
+}
+
+int MapperCore::mergeSessionSubmap(
+  const SubmapGrid & world_session_grid,
+  double blend_alpha)
+{
+  if (world_session_grid.empty()) {
+    return 0;
+  }
+  const double wx_min = world_session_grid.originX();
+  const double wy_min = world_session_grid.originY();
+  const double wx_max = wx_min + world_session_grid.width() * world_session_grid.resolution();
+  const double wy_max = wy_min + world_session_grid.height() * world_session_grid.resolution();
+  const double wcx = 0.5 * (wx_min + wx_max);
+  const double wcy = 0.5 * (wy_min + wy_max);
+  const double wr = 0.5 * std::hypot(wx_max - wx_min, wy_max - wy_min);
+
+  int updated_count = 0;
+  for (auto & sm : finished_submaps_) {
+    if (!sm.grid || sm.grid->empty()) {
+      continue;
+    }
+    const Pose2 sm_to_w = graph_.nodePose(sm.anchor_kf_id) * sm.anchor_pose_at_creation.inverse();
+    const Vec2 c_local = sm.grid->centerWorld();
+    const double cs = std::cos(sm_to_w.theta);
+    const double sn = std::sin(sm_to_w.theta);
+    const double scx = sm_to_w.x + cs * c_local.x() - sn * c_local.y();
+    const double scy = sm_to_w.y + sn * c_local.x() + cs * c_local.y();
+    const double sr = 0.5 * std::hypot(
+      sm.grid->width() * sm.grid->resolution(),
+      sm.grid->height() * sm.grid->resolution());
+    if (std::hypot(scx - wcx, scy - wcy) > sr + wr + 0.5) {
+      continue;
+    }
+    bool changed = false;
+    auto merged = sm.grid->mergeWorldGridAndCompress(
+      sm_to_w, world_session_grid, blend_alpha, &changed);
+    if (changed && merged) {
+      sm.grid = std::move(merged);
+      sm.field.reset();
+      ++updated_count;
+    }
+  }
+  if (updated_count > 0) {
+    ++map_version_;
+  }
+  return updated_count;
 }
 
 }  // namespace sloc

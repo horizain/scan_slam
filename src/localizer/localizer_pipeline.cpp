@@ -14,6 +14,8 @@
 
 #include "scan_slam/localizer/localizer_pipeline.hpp"
 
+#include "scan_slam/mapper/mapper_core.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -391,6 +393,33 @@ bool LocalizerPipeline::load_ssmap(
     core_->set_submap_atlas(atlas_);
   }
   return true;
+}
+
+std::shared_ptr<const SubmapGrid> LocalizerPipeline::export_lifelong_session_submap() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return core_ ? core_->session_submap_snapshot() : nullptr;
+}
+
+bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
+  const std::string & in_ssmap_path,
+  const std::string & out_ssmap_path,
+  std::string & err,
+  double blend_alpha) const
+{
+  auto sess = export_lifelong_session_submap();
+  if (!sess || sess->empty()) {
+    err = "commit_lifelong_updates_to_ssmap: no lifelong session submap available";
+    return false;
+  }
+  MapperConfig mcfg;
+  mcfg.async_loop_closure = false;
+  MapperCore mapper(mcfg);
+  if (!mapper.loadSession(in_ssmap_path, err)) {
+    return false;
+  }
+  (void)mapper.mergeSessionSubmap(*sess, blend_alpha);
+  return mapper.saveSession(out_ssmap_path, err);
 }
 
 void LocalizerPipeline::set_initial_pose(const Pose2 & pose, const Cov3 & cov)

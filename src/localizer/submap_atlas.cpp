@@ -14,6 +14,8 @@
 
 #include "scan_slam/localizer/submap_atlas.hpp"
 
+#include "scan_slam/common/ssmap_rle.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -33,7 +35,7 @@ namespace
 
 constexpr char kAtlasSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
 constexpr std::uint32_t kAtlasSsmapMinVer = 1u;
-constexpr std::uint32_t kAtlasSsmapMaxVer = 2u;
+constexpr std::uint32_t kAtlasSsmapMaxVer = 3u;
 
 std::uint32_t atlas_fnv1a(std::uint32_t hash, const void * data, std::size_t n)
 {
@@ -174,11 +176,29 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
     }
     const std::size_t n_bytes = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
     std::vector<std::uint8_t> p8(n_bytes);
-    if (!ifs.read(reinterpret_cast<char *>(p8.data()), static_cast<std::streamsize>(n_bytes))) {
-      err = "SubmapAtlas::loadFromSsmap: truncated submap payload";
-      return nullptr;
+    if (ver >= 3u) {
+      std::uint32_t p8_enc_len = 0u;
+      if (!atlas_read_pod(ifs, p8_enc_len, crc) || p8_enc_len == 0u) {
+        err = "SubmapAtlas::loadFromSsmap: invalid v3 rle header";
+        return nullptr;
+      }
+      std::vector<std::uint8_t> p8_enc(p8_enc_len);
+      if (!ifs.read(reinterpret_cast<char *>(p8_enc.data()), p8_enc_len)) {
+        err = "SubmapAtlas::loadFromSsmap: truncated v3 rle payload";
+        return nullptr;
+      }
+      crc = atlas_fnv1a(crc, p8_enc.data(), p8_enc.size());
+      if (!rle_decode_bytes(p8_enc.data(), p8_enc.size(), n_bytes, p8)) {
+        err = "SubmapAtlas::loadFromSsmap: corrupt v3 rle payload";
+        return nullptr;
+      }
+    } else {
+      if (!ifs.read(reinterpret_cast<char *>(p8.data()), static_cast<std::streamsize>(n_bytes))) {
+        err = "SubmapAtlas::loadFromSsmap: truncated submap payload";
+        return nullptr;
+      }
+      crc = atlas_fnv1a(crc, p8.data(), p8.size());
     }
-    crc = atlas_fnv1a(crc, p8.data(), p8.size());
 
     double tsdf_trunc_m = 0.15;
     std::vector<std::int8_t> tsdf_i8;
@@ -188,19 +208,40 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
         !atlas_read_pod(ifs, tsdf_len, crc) ||
         (tsdf_len != 0u && tsdf_len != n_bytes))
       {
-        err = "SubmapAtlas::loadFromSsmap: invalid v2 tsdf header";
+        err = "SubmapAtlas::loadFromSsmap: invalid tsdf header";
         return nullptr;
       }
       if (tsdf_len > 0u) {
-        tsdf_i8.resize(tsdf_len);
-        if (!ifs.read(
-            reinterpret_cast<char *>(tsdf_i8.data()),
-            static_cast<std::streamsize>(tsdf_len)))
-        {
-          err = "SubmapAtlas::loadFromSsmap: truncated v2 tsdf payload";
-          return nullptr;
+        if (ver >= 3u) {
+          std::uint32_t tsdf_enc_len = 0u;
+          if (!atlas_read_pod(ifs, tsdf_enc_len, crc) || tsdf_enc_len == 0u) {
+            err = "SubmapAtlas::loadFromSsmap: invalid v3 tsdf rle header";
+            return nullptr;
+          }
+          std::vector<std::uint8_t> tsdf_enc(tsdf_enc_len);
+          if (!ifs.read(reinterpret_cast<char *>(tsdf_enc.data()), tsdf_enc_len)) {
+            err = "SubmapAtlas::loadFromSsmap: truncated v3 tsdf rle payload";
+            return nullptr;
+          }
+          crc = atlas_fnv1a(crc, tsdf_enc.data(), tsdf_enc.size());
+          std::vector<std::uint8_t> tsdf_u8;
+          if (!rle_decode_bytes(tsdf_enc.data(), tsdf_enc.size(), tsdf_len, tsdf_u8)) {
+            err = "SubmapAtlas::loadFromSsmap: corrupt v3 tsdf rle payload";
+            return nullptr;
+          }
+          tsdf_i8.resize(tsdf_len);
+          std::memcpy(tsdf_i8.data(), tsdf_u8.data(), tsdf_len);
+        } else {
+          tsdf_i8.resize(tsdf_len);
+          if (!ifs.read(
+              reinterpret_cast<char *>(tsdf_i8.data()),
+              static_cast<std::streamsize>(tsdf_len)))
+          {
+            err = "SubmapAtlas::loadFromSsmap: truncated v2 tsdf payload";
+            return nullptr;
+          }
+          crc = atlas_fnv1a(crc, tsdf_i8.data(), tsdf_i8.size());
         }
-        crc = atlas_fnv1a(crc, tsdf_i8.data(), tsdf_i8.size());
       }
     }
 
