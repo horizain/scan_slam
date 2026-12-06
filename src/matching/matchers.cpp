@@ -21,6 +21,10 @@
 #include <array>
 #include <cmath>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -248,6 +252,11 @@ MatchResult CorrelativeMatcher::match(
     std::vector<double> inner_xs;
     std::vector<const float *> edge_rows;
     std::vector<double> edge_xs;
+    std::vector<const std::uint8_t *> inner_rows_u8;
+    std::vector<const std::uint8_t *> inner_ptrs_u8;
+    std::vector<const std::uint8_t *> edge_rows_u8;
+    std::vector<int> ai_order;
+    std::vector<int> yi_order;
     std::vector<const float *> fine_row0;
     std::vector<const float *> fine_row1;
     std::vector<double> fine_xs;
@@ -288,6 +297,7 @@ MatchResult CorrelativeMatcher::match(
   fine_row1.reserve(valid_pts.size());
   fine_xs.reserve(valid_pts.size());
   fine_fy.reserve(valid_pts.size());
+  const std::uint8_t * const like_u8 = field.likeDataU8();
   const float * const like_ptr = field.likeData();
   const float * const sdf_ptr = field.sdfData();
   const int grid_w = grid->width;
@@ -299,10 +309,30 @@ MatchResult CorrelativeMatcher::match(
     0.5 / std::max(field.sigma_m_ * field.sigma_m_, 1e-6);
   const double max_gx = static_cast<double>(grid->width - 1);
   const double max_gy = static_cast<double>(grid->height - 1);
+  const double n255_d = 255.0 * static_cast<double>(n);
+  const double inv_n255 = 1.0 / n255_d;
 
   const double prior_th = wrap_angle(prior.theta);
   const double prior_sig_lin2 = std::max(0.04, 4.0 * opt.window_lin * opt.window_lin);
   const double prior_sig_ang2 = std::max(0.01, 4.0 * opt.window_ang * opt.window_ang);
+
+  auto fill_center_out = [](int count, std::vector<int> & order) {
+      order.clear();
+      order.reserve(static_cast<std::size_t>(count));
+      const int mid = count / 2;
+      order.push_back(mid);
+      for (int d = 1; mid - d >= 0 || mid + d < count; ++d) {
+        if (mid + d < count) {order.push_back(mid + d);}
+        if (mid - d >= 0) {order.push_back(mid - d);}
+      }
+    };
+
+  auto & inner_rows_u8 = ws.inner_rows_u8;
+  auto & inner_ptrs_u8 = ws.inner_ptrs_u8;
+  auto & edge_rows_u8 = ws.edge_rows_u8;
+  inner_rows_u8.reserve(valid_pts.size());
+  inner_ptrs_u8.reserve(valid_pts.size());
+  edge_rows_u8.reserve(valid_pts.size());
 
   const int max_rounds = opt.correlative_two_stage ? 2 : 1;
   for (int round = 0; round < max_rounds; ++round) {
@@ -329,14 +359,20 @@ MatchResult CorrelativeMatcher::match(
       (cx + 0.5 * (n_x - 1) * lin_step - prior.x) * inv_res;
     const double offx_lo = std::min(offx_0, offx_last);
     const double offx_hi = std::max(offx_0, offx_last);
+    const double step_g_d = lin_step * inv_res;
+    const int step_g_i = static_cast<int>(std::lround(step_g_d));
+    const bool int_step = (step_g_i >= 1) && (std::abs(step_g_d - step_g_i) < 1e-6);
     if (round == 0) {
       coarse_poses.reserve(
         static_cast<std::size_t>(n_a) *
         static_cast<std::size_t>(n_x) *
         static_cast<std::size_t>(n_y));
     }
+    // 中心向外展开角度与平移切片，首片即命中先验近邻高分，大幅提升上界早停剪枝率
+    fill_center_out(n_a, ws.ai_order);
+    fill_center_out(n_y, ws.yi_order);
 
-    for (int ai = 0; ai < n_a; ++ai) {
+    for (int ai : ws.ai_order) {
       const double th =
         wrap_angle(cth - 0.5 * (n_a - 1) * ang_step + ai * ang_step);
       const double dth = wrap_angle(th - prior_th);
@@ -347,12 +383,44 @@ MatchResult CorrelativeMatcher::match(
         const double wy = prior.y + s * p.x() + c * p.y();
         cells.push_back(grid->worldToGridF(wx, wy));
       }
-      for (int yi = 0; yi < n_y; ++yi) {
+      for (int yi : ws.yi_order) {
         const double local_dy = (yi - 0.5 * (n_y - 1)) * lin_step;
         const double cand_y = cy + local_dy;
         const double dy = cand_y - prior.y;
         const double offy = dy * inv_res;
-        if (round == 0 && like_ptr != nullptr) {
+        if (round == 0 && like_u8 != nullptr) {
+          inner_rows_u8.clear();
+          inner_ptrs_u8.clear();
+          inner_xs.clear();
+          edge_rows_u8.clear();
+          edge_xs.clear();
+          constexpr double kSafeEps = 1e-6;
+          for (const auto & cel : cells) {
+            const int iy = static_cast<int>(std::lround(cel.y() + offy));
+            if (iy < 0 || iy >= grid_h) {continue;}
+            const std::uint8_t * const row = like_u8 +
+              static_cast<std::size_t>(iy) * static_cast<std::size_t>(grid_w);
+            const double cx_f = cel.x();
+            const bool is_inner =
+              cx_f + offx_lo > -0.5 + kSafeEps &&
+              cx_f + offx_hi < max_x_bound - kSafeEps;
+            const bool is_edge =
+              !is_inner &&
+              cx_f + offx_hi > -0.5 - kSafeEps &&
+              cx_f + offx_lo < max_x_bound + kSafeEps;
+            if (is_inner) {
+              inner_rows_u8.push_back(row);
+              inner_xs.push_back(cx_f);
+              if (int_step) {
+                const int ix0 = static_cast<int>(cx_f + offx_0 + 0.5);
+                inner_ptrs_u8.push_back(row + ix0);
+              }
+            } else if (is_edge) {
+              edge_rows_u8.push_back(row);
+              edge_xs.push_back(cx_f);
+            }
+          }
+        } else if (round == 0 && like_ptr != nullptr) {
           inner_rows.clear();
           inner_xs.clear();
           edge_rows.clear();
@@ -398,16 +466,172 @@ MatchResult CorrelativeMatcher::match(
             fine_fy.push_back(gy - static_cast<double>(y0));
           }
         }
-        const std::size_t n_in = inner_rows.size();
-        const std::size_t n_ed = edge_rows.size();
+        const std::size_t n_in = (round == 0 && like_u8 != nullptr) ?
+          inner_rows_u8.size() : inner_rows.size();
+        const std::size_t n_ed = (round == 0 && like_u8 != nullptr) ?
+          edge_rows_u8.size() : edge_rows.size();
         const std::size_t n_fine = fine_xs.size();
+        const std::size_t n_tot_u8 = n_in + n_ed;
+
+        // 保留全部 softmax 协方差有效贡献项（beta>=80 时低于 best_s-0.28 的权重 < 1e-9）
+        const auto calc_min_keep_sum = [&]() -> std::uint32_t {
+            const double min_sc = best_s - 0.28;
+            return (min_sc > 0.0) ?
+              static_cast<std::uint32_t>(std::floor(min_sc * n255_d)) : 0u;
+          };
+
         for (int xi = 0; xi < n_x; ++xi) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+          // ARM64 NEON 16 路水平连续扫窗：step_g_i==1 用 vld1q_u8，step_g_i==2 用 vld2q_u8 硬件解交织
+          const bool neon_strip_ok =
+            (step_g_i == 1 && xi + 15 < n_x) || (step_g_i == 2 && xi + 16 < n_x);
+          if (round == 0 && like_u8 != nullptr && int_step && neon_strip_ok && n_in > 0u) {
+            const std::uint32_t min_keep_sum = calc_min_keep_sum();
+            if (static_cast<std::uint32_t>(n_tot_u8) * 255u > min_keep_sum) {
+              const std::uint8_t * const * const ptrs = inner_ptrs_u8.data();
+              const int col_off = xi * step_g_i;
+              uint32x4_t s0 = vdupq_n_u32(0u);
+              uint32x4_t s1 = vdupq_n_u32(0u);
+              uint32x4_t s2 = vdupq_n_u32(0u);
+              uint32x4_t s3 = vdupq_n_u32(0u);
+              bool strip_pruned = false;
+              for (std::size_t blk = 0; blk < n_in; blk += 64u) {
+                const std::size_t blk_end = std::min(n_in, blk + 64u);
+                uint16x8_t acc_lo = vdupq_n_u16(0u);
+                uint16x8_t acc_hi = vdupq_n_u16(0u);
+                if (step_g_i == 1) {
+                  for (std::size_t k = blk; k < blk_end; ++k) {
+                    const uint8x16_t v = vld1q_u8(ptrs[k] + col_off);
+                    acc_lo = vaddw_u8(acc_lo, vget_low_u8(v));
+                    acc_hi = vaddw_u8(acc_hi, vget_high_u8(v));
+                  }
+                } else {
+                  for (std::size_t k = blk; k < blk_end; ++k) {
+                    const uint8x16_t v = vld2q_u8(ptrs[k] + col_off).val[0];
+                    acc_lo = vaddw_u8(acc_lo, vget_low_u8(v));
+                    acc_hi = vaddw_u8(acc_hi, vget_high_u8(v));
+                  }
+                }
+                s0 = vaddw_u16(s0, vget_low_u16(acc_lo));
+                s1 = vaddw_u16(s1, vget_high_u16(acc_lo));
+                s2 = vaddw_u16(s2, vget_low_u16(acc_hi));
+                s3 = vaddw_u16(s3, vget_high_u16(acc_hi));
+                if (min_keep_sum > 0u && blk_end < n_in) {
+                  const uint32x4_t vm4 = vmaxq_u32(vmaxq_u32(s0, s1), vmaxq_u32(s2, s3));
+#if defined(__aarch64__)
+                  const std::uint32_t max_lane = vmaxvq_u32(vm4);
+#else
+                  uint32x2_t vm2 = vmax_u32(vget_low_u32(vm4), vget_high_u32(vm4));
+                  vm2 = vpmax_u32(vm2, vm2);
+                  const std::uint32_t max_lane = vget_lane_u32(vm2, 0);
+#endif
+                  const std::uint32_t rem =
+                    static_cast<std::uint32_t>((n_in - blk_end) + n_ed) * 255u;
+                  if (max_lane + rem <= min_keep_sum) {
+                    strip_pruned = true;
+                    break;
+                  }
+                }
+              }
+              if (!strip_pruned) {
+                std::array<std::uint32_t, 16> sums{};
+                vst1q_u32(sums.data(), s0);
+                vst1q_u32(sums.data() + 4, s1);
+                vst1q_u32(sums.data() + 8, s2);
+                vst1q_u32(sums.data() + 12, s3);
+                for (int lane = 0; lane < 16; ++lane) {
+                  const int xk = xi + lane;
+                  const double local_dx_k = (xk - 0.5 * (n_x - 1)) * lin_step;
+                  const double cand_x_k = cx + local_dx_k;
+                  const double dx_k = cand_x_k - prior.x;
+                  std::uint32_t su = sums[static_cast<std::size_t>(lane)];
+                  if (n_ed > 0u) {
+                    const double offx_k = dx_k * inv_res;
+                    for (std::size_t k = 0; k < n_ed; ++k) {
+                      const int ix = static_cast<int>(std::lround(edge_xs[k] + offx_k));
+                      if (ix >= 0 && ix < grid_w) {
+                        su += static_cast<std::uint32_t>(edge_rows_u8[k][ix]);
+                      }
+                    }
+                  }
+                  const double sc_k = static_cast<double>(su) * inv_n255;
+                  coarse_poses.push_back({sc_k, cand_x_k, cand_y, th});
+                  const double map_sc_k = sc_k - 0.002 * (
+                    (dx_k * dx_k + dy * dy) / prior_sig_lin2 + (dth * dth) / prior_sig_ang2);
+                  if (map_sc_k > best_s) {
+                    best_s = map_sc_k;
+                    best_x = cand_x_k;
+                    best_y = cand_y;
+                    best_th = th;
+                  }
+                }
+              }
+            }
+            xi += 15;
+            continue;
+          }
+#endif
           const double local_dx = (xi - 0.5 * (n_x - 1)) * lin_step;
           const double cand_x = cx + local_dx;
           const double dx = cand_x - prior.x;
           const double offx = dx * inv_res;
           double sc = 0.0;
-          if (round == 0 && like_ptr != nullptr) {
+          bool pruned = false;
+          if (round == 0 && like_u8 != nullptr) {
+            const std::uint32_t min_keep_sum = calc_min_keep_sum();
+            if (static_cast<std::uint32_t>(n_tot_u8) * 255u <= min_keep_sum) {
+              continue;
+            }
+            std::uint32_t sum_u8 = 0u;
+            if (int_step) {
+              const int col_off = xi * step_g_i;
+              const std::uint8_t * const * const ptrs = inner_ptrs_u8.data();
+              std::size_t k = 0;
+              for (; k + 4u <= n_in; k += 4u) {
+                sum_u8 += static_cast<std::uint32_t>(ptrs[k][col_off]) +
+                  static_cast<std::uint32_t>(ptrs[k + 1u][col_off]) +
+                  static_cast<std::uint32_t>(ptrs[k + 2u][col_off]) +
+                  static_cast<std::uint32_t>(ptrs[k + 3u][col_off]);
+                if (((k + 4u) & 31u) == 0u && min_keep_sum > 0u) {
+                  const std::uint32_t rem =
+                    static_cast<std::uint32_t>((n_in - (k + 4u)) + n_ed) * 255u;
+                  if (sum_u8 + rem <= min_keep_sum) {
+                    pruned = true;
+                    break;
+                  }
+                }
+              }
+              if (!pruned) {
+                for (; k < n_in; ++k) {
+                  sum_u8 += static_cast<std::uint32_t>(ptrs[k][col_off]);
+                }
+              }
+            } else {
+              const double offx_half = offx + 0.5;
+              for (std::size_t k = 0; k < n_in; ++k) {
+                sum_u8 += static_cast<std::uint32_t>(
+                  inner_rows_u8[k][static_cast<int>(inner_xs[k] + offx_half)]);
+                if (((k + 1u) & 31u) == 0u && min_keep_sum > 0u) {
+                  const std::uint32_t rem =
+                    static_cast<std::uint32_t>((n_in - 1u - k) + n_ed) * 255u;
+                  if (sum_u8 + rem <= min_keep_sum) {
+                    pruned = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (pruned) {
+              continue;
+            }
+            for (std::size_t k = 0; k < n_ed; ++k) {
+              const int ix = static_cast<int>(std::lround(edge_xs[k] + offx));
+              if (ix >= 0 && ix < grid_w) {
+                sum_u8 += static_cast<std::uint32_t>(edge_rows_u8[k][ix]);
+              }
+            }
+            sc = static_cast<double>(sum_u8) * inv_n255;
+          } else if (round == 0 && like_ptr != nullptr) {
             const double offx_half = offx + 0.5;
             for (std::size_t k = 0; k < n_in; ++k) {
               sc += inner_rows[k][static_cast<int>(inner_xs[k] + offx_half)];
@@ -418,12 +642,14 @@ MatchResult CorrelativeMatcher::match(
                 sc += edge_rows[k][ix];
               }
             }
+            sc /= n;
           } else if (round == 0) {
             for (const auto & cel : cells) {
               sc += field.likelihood(
                 static_cast<int>(std::lround(cel.x() + offx)),
                 static_cast<int>(std::lround(cel.y() + offy)));
             }
+            sc /= n;
           } else if (fast_fine_ok) {
             for (std::size_t k = 0; k < n_fine; ++k) {
               const double gx = fine_xs[k] + offx;
@@ -440,6 +666,7 @@ MatchResult CorrelativeMatcher::match(
               const double r = top + fy * (bot - top);
               sc += fast_neg_exp(r * r * inv_2sig2);
             }
+            sc /= n;
           } else {
             for (const auto & cel : cells) {
               const double gx = cel.x() + offx;
@@ -450,8 +677,8 @@ MatchResult CorrelativeMatcher::match(
               const double r = field.sdf(gx, gy);
               sc += std::exp(-r * r * inv_2sig2);
             }
+            sc /= n;
           }
-          sc /= n;
           if (round == 0) {
             coarse_poses.push_back({sc, cand_x, cand_y, th});
           }
