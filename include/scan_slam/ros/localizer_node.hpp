@@ -121,6 +121,7 @@ private:
     std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
     const std::string & map_yaml_hint = "");
   bool loadMapFromYaml(const std::string & yaml_path);
+  bool loadMapFromSsmap(const std::string & ssmap_path);
 
   // Odom 查询：优先 TF2，回退 LocalizerPipeline 插值缓冲
   bool lookupOdomAt(const rclcpp::Time & stamp, Pose2 & out, bool & stale);
@@ -240,6 +241,7 @@ private:
   int map_max_pool_levels_{8};
   int map_max_memory_mb_{0};
   std::string map_yaml_{};
+  std::string map_ssmap_{};
 
   // ---------- 核心编排与少量 ROS 侧状态 ----------
   CoreConfig core_cfg_{};

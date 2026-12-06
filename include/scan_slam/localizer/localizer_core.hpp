@@ -305,6 +305,7 @@ private:
   std::uint64_t submap_ieskf_frames_{0};
   std::uint64_t lifelong_session_frames_{0};
   std::shared_ptr<SubmapGrid> session_submap_;
+  std::shared_ptr<SubmapGrid> prev_session_submap_;
   Pose2 last_session_kf_pose_{};
   bool has_session_kf_{false};
   bool has_imu_{false};

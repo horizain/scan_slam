@@ -398,9 +398,10 @@ TEST(LocalizerPipelineTest, SubmapAtlasNativeIeskfAndLifelongSessionTracking)
   ASSERT_TRUE(pipe.load_ssmap(ssmap_path, false));
 
   // MapperCore 以首帧位姿为建图原点 (0,0,0)，故图内真值为 gt0^{-1} * gt
+  // 连续跑 15 帧跨越 lifelong_submap_max_scans=8 双缓冲轮转，验证零失锁与高精度跟踪
   const sloc::Pose2 gt0(4.0, 5.0, 0.0);
   pipe.set_initial_pose(sloc::Pose2(0.0, 0.0, 0.0));
-  for (int i = 0; i < 12; ++i) {
+  for (int i = 0; i < 15; ++i) {
     const sloc::Pose2 gt(4.0 + 0.25 * i, 5.0 + 0.08 * std::sin(0.3 * i), 0.05 * i);
     const sloc::Pose2 expected = gt0.inverse() * gt;
     const auto scan = sloc::sim::make_scan(world, gt, scfg, rng);

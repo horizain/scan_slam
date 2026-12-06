@@ -384,7 +384,9 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
         res->result = nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
         return;
       }
-      const bool ok = loadMapFromYaml(req->map_url);
+      const bool is_ssmap = req->map_url.size() >= 6 &&
+        req->map_url.compare(req->map_url.size() - 6, 6, ".ssmap") == 0;
+      const bool ok = is_ssmap ? loadMapFromSsmap(req->map_url) : loadMapFromYaml(req->map_url);
       res->result = ok ?
       nav2_msgs::srv::LoadMap::Response::RESULT_SUCCESS :
       nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
@@ -410,8 +412,16 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       return onSetParameters(params);
     });
 
-  // 若配置了 map_yaml，直接加载；失败则返回 FAILURE 并回滚资源
-  if (!map_yaml_.empty()) {
+  // 若配置了 map_ssmap 或 map_yaml，直接加载（优先 .ssmap）；失败则返回 FAILURE 并回滚资源
+  if (!map_ssmap_.empty()) {
+    if (!loadMapFromSsmap(map_ssmap_)) {
+      RCLCPP_ERROR(
+        get_logger(), "map_ssmap load FAILED: %s", map_ssmap_.c_str());
+      resetResources();
+      return CallbackReturn::FAILURE;
+    }
+    RCLCPP_INFO(get_logger(), "atlas loaded from ssmap: %s", map_ssmap_.c_str());
+  } else if (!map_yaml_.empty()) {
     if (!loadMapFromYaml(map_yaml_)) {
       RCLCPP_ERROR(
         get_logger(), "map_yaml load FAILED: %s", map_yaml_.c_str());
@@ -535,6 +545,25 @@ bool LocalizerNode::loadMapFromYaml(const std::string & yaml_path)
   return true;
 }
 
+bool LocalizerNode::loadMapFromSsmap(const std::string & ssmap_path)
+{
+  auto pipe = getPipeline();
+  if (!pipe) {return false;}
+  bool keep_pose = true;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    keep_pose = map_keep_pose_;
+  }
+  if (!pipe->load_ssmap(ssmap_path, keep_pose)) {
+    const auto diag = pipe->diagnostics_snapshot();
+    RCLCPP_ERROR(
+      get_logger(), "load_ssmap(%s): %s",
+      ssmap_path.c_str(), diag.last_map_load_error.c_str());
+    return false;
+  }
+  return true;
+}
+
 void LocalizerNode::onMap(const nav_msgs::msg::OccupancyGrid::SharedPtr m)
 {
   if (!m) {return;}
@@ -632,7 +661,13 @@ void LocalizerNode::onMapPath(const std_msgs::msg::String::SharedPtr m)
 {
   if (!m || m->data.empty()) {return;}
   RCLCPP_INFO(get_logger(), "map switch requested: %s", m->data.c_str());
-  loadMapFromYaml(m->data);
+  const bool is_ssmap = m->data.size() >= 6 &&
+    m->data.compare(m->data.size() - 6, 6, ".ssmap") == 0;
+  if (is_ssmap) {
+    loadMapFromSsmap(m->data);
+  } else {
+    loadMapFromYaml(m->data);
+  }
 }
 
 void LocalizerNode::onHypotheses(

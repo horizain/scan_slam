@@ -113,6 +113,7 @@ void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
 {
   field_ = std::move(f);
   session_submap_.reset();
+  prev_session_submap_.reset();
   has_session_kf_ = false;
   has_mahal_soft_cand_ = false;
   clear_hypotheses();
@@ -123,6 +124,7 @@ void LocalizerCore::set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas)
 {
   atlas_ = std::move(atlas);
   session_submap_.reset();
+  prev_session_submap_.reset();
   has_session_kf_ = false;
 }
 
@@ -528,26 +530,31 @@ bool LocalizerCore::try_submap_native_ieskf(
     }
   }
 
-  if (cfg_.enable_lifelong_session_submap && session_submap_ &&
-    session_submap_->numInserts() >= 2)
-  {
-    const auto sess_res = session_submap_->matchScanIeskf(
-      pred, P4_pred, scan, opt, cfg_.ieskf_sdf_obs_var);
+  if (cfg_.enable_lifelong_session_submap) {
     const double sess_min_sc = std::max(cfg_.min_score, cfg_.lifelong_fallback_min_score);
-    if (sess_res.match.valid && sess_res.converged &&
-      sess_res.match.score >= sess_min_sc &&
-      sess_res.match.inlier_ratio >= cfg_.min_inlier_ratio)
-    {
-      out_res.match = sess_res.match;
-      // 临时会话子图承接半静态变化区，后验协方差保守放大 1.5x 防漂移过度自信
-      out_res.match.covariance = sess_res.match.covariance * 1.5;
-      out_res.gyro_bias_delta = sess_res.gyro_bias_delta;
-      out_res.posterior_P4 = sess_res.posterior_P4;
-      out_res.posterior_P4.topLeftCorner<3, 3>() *= 1.5;
-      out_res.iterations = sess_res.iterations;
-      out_res.converged = true;
-      used_session_submap = true;
-      return true;
+    const std::array<const SubmapGrid *, 2> sess_grids{
+      session_submap_.get(), prev_session_submap_.get()};
+    for (const SubmapGrid * sg : sess_grids) {
+      if (sg == nullptr || sg->numInserts() < 2) {
+        continue;
+      }
+      const auto sess_res = sg->matchScanIeskf(
+        pred, P4_pred, scan, opt, cfg_.ieskf_sdf_obs_var);
+      if (sess_res.match.valid && sess_res.converged &&
+        sess_res.match.score >= sess_min_sc &&
+        sess_res.match.inlier_ratio >= cfg_.min_inlier_ratio)
+      {
+        out_res.match = sess_res.match;
+        // 临时会话子图承接半静态变化区，后验协方差保守放大 1.5x 防漂移过度自信
+        out_res.match.covariance = sess_res.match.covariance * 1.5;
+        out_res.gyro_bias_delta = sess_res.gyro_bias_delta;
+        out_res.posterior_P4 = sess_res.posterior_P4;
+        out_res.posterior_P4.topLeftCorner<3, 3>() *= 1.5;
+        out_res.iterations = sess_res.iterations;
+        out_res.converged = true;
+        used_session_submap = true;
+        return true;
+      }
     }
   }
   return false;
@@ -599,6 +606,10 @@ void LocalizerCore::update_session_submap(const Pose2 & pose, const Scan & scan)
     return;
   }
   if (need_new) {
+    if (session_submap_) {
+      // 双缓冲轮转：旧窗口退位为只读兜底，消除满窗重建时的冷启动空档
+      prev_session_submap_ = std::move(session_submap_);
+    }
     SubmapConfig scfg;
     scfg.resolution = atlas_ ? atlas_->resolution() : (field_ ? field_->grid().resolution : 0.05);
     scfg.use_tsdf_matching = true;
