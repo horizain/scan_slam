@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -845,18 +846,39 @@ FieldGnMatcher::IeskfResult FieldGnMatcher::matchIeskf(
       alpha[static_cast<std::size_t>(bi)] =
         (bs > kMaxIndepPerAxis) ? (kMaxIndepPerAxis / bs) : 1.0;
     }
-    Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
-    Eigen::Matrix3d H_info = Eigen::Matrix3d::Zero();
-    Eigen::Vector3d b = Eigen::Vector3d::Zero();
+    double h00 = 0.0, h01 = 0.0, h02 = 0.0, h11 = 0.0, h12 = 0.0, h22 = 0.0;
+    double i00 = 0.0, i01 = 0.0, i02 = 0.0, i11 = 0.0, i12 = 0.0, i22 = 0.0;
+    double b0 = 0.0, b1 = 0.0, b2 = 0.0;
     double rsum = 0.0, rw = 0.0;
     for (const auto & ob : ws.obs_buf) {
       const double w = ob.nu_w * alpha[static_cast<std::size_t>(ob.bin)];
-      H.noalias() += w * (ob.J_sdf * ob.J_sdf.transpose());
-      H_info.noalias() += w * (ob.J_geom * ob.J_geom.transpose());
-      b.noalias() += w * ob.J_sdf * ob.r;
+      const double s0 = ob.J_sdf(0), s1 = ob.J_sdf(1), s2 = ob.J_sdf(2);
+      const double ws0 = w * s0, ws1 = w * s1, ws2 = w * s2;
+      h00 += ws0 * s0;
+      h01 += ws0 * s1;
+      h02 += ws0 * s2;
+      h11 += ws1 * s1;
+      h12 += ws1 * s2;
+      h22 += ws2 * s2;
+      b0 += ws0 * ob.r;
+      b1 += ws1 * ob.r;
+      b2 += ws2 * ob.r;
+      const double g0 = ob.J_geom(0), g1 = ob.J_geom(1), g2 = ob.J_geom(2);
+      const double wg0 = w * g0, wg1 = w * g1, wg2 = w * g2;
+      i00 += wg0 * g0;
+      i01 += wg0 * g1;
+      i02 += wg0 * g2;
+      i11 += wg1 * g1;
+      i12 += wg1 * g2;
+      i22 += wg2 * g2;
       rsum += w * ob.r * ob.r;
       rw += w;
     }
+    Eigen::Matrix3d H;
+    H << h00, h01, h02, h01, h11, h12, h02, h12, h22;
+    Eigen::Matrix3d H_info;
+    H_info << i00, i01, i02, i01, i11, i12, i02, i12, i22;
+    Eigen::Vector3d b(b0, b1, b2);
     ++valid_iters;
     out.iterations = valid_iters;
     last_H_info = H_info;
