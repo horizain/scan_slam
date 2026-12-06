@@ -517,21 +517,6 @@ bool LocalizerNode::readAndValidateParameters()
   map_max_pool_levels_ = map_max_pool_levels;
   map_max_memory_mb_ = map_max_memory_mb;
   core_cfg_ = cfg;
-  if (name == "odom_trans_var_per_m" || name == "odom_rot_var_per_rad" ||
-    name == "odom_rot_var_per_m" || name == "imu_rot_var_per_rad")
-  {
-    const double v = p.as_double();
-    if (!std::isfinite(v) || v <= 0.0) {
-      err_reason = name + " must be > 0";
-      return false;
-    }
-    if (name == "odom_trans_var_per_m") {next_cfg.odom_trans_var_per_m = v;}
-    else if (name == "odom_rot_var_per_rad") {next_cfg.odom_rot_var_per_rad = v;}
-    else if (name == "odom_rot_var_per_m") {next_cfg.odom_rot_var_per_m = v;}
-    else {next_cfg.imu_rot_var_per_rad = v;}
-    core_changed = true;
-    return true;
-  }
   return true;
 }
 
@@ -581,6 +566,21 @@ bool applyLifelongParam(
       return false;
     }
     next_cfg.lifelong_fallback_min_score = v;
+    core_changed = true;
+    return true;
+  }
+  if (name == "odom_trans_var_per_m" || name == "odom_rot_var_per_rad" ||
+    name == "odom_rot_var_per_m" || name == "imu_rot_var_per_rad")
+  {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0) {
+      err_reason = name + " must be > 0";
+      return false;
+    }
+    if (name == "odom_trans_var_per_m") {next_cfg.odom_trans_var_per_m = v;}
+    else if (name == "odom_rot_var_per_rad") {next_cfg.odom_rot_var_per_rad = v;}
+    else if (name == "odom_rot_var_per_m") {next_cfg.odom_rot_var_per_m = v;}
+    else {next_cfg.imu_rot_var_per_rad = v;}
     core_changed = true;
     return true;
   }
