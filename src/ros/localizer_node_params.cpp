@@ -517,6 +517,21 @@ bool LocalizerNode::readAndValidateParameters()
   map_max_pool_levels_ = map_max_pool_levels;
   map_max_memory_mb_ = map_max_memory_mb;
   core_cfg_ = cfg;
+  if (name == "odom_trans_var_per_m" || name == "odom_rot_var_per_rad" ||
+    name == "odom_rot_var_per_m" || name == "imu_rot_var_per_rad")
+  {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0) {
+      err_reason = name + " must be > 0";
+      return false;
+    }
+    if (name == "odom_trans_var_per_m") {next_cfg.odom_trans_var_per_m = v;}
+    else if (name == "odom_rot_var_per_rad") {next_cfg.odom_rot_var_per_rad = v;}
+    else if (name == "odom_rot_var_per_m") {next_cfg.odom_rot_var_per_m = v;}
+    else {next_cfg.imu_rot_var_per_rad = v;}
+    core_changed = true;
+    return true;
+  }
   return true;
 }
 
@@ -705,34 +720,13 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       }
       next_cfg.max_pred_rot_var = v;
       core_changed = true;
-    } else if (name == "odom_trans_var_per_m") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {
-        return reject("odom_trans_var_per_m must be > 0");
+    } else if (name == "odom_trans_var_per_m" || name == "odom_rot_var_per_rad" ||
+      name == "odom_rot_var_per_m" || name == "imu_rot_var_per_rad")
+    {
+      std::string err_reason;
+      if (!applyLifelongParam(p, next_cfg, core_changed, err_reason)) {
+        return reject(err_reason);
       }
-      next_cfg.odom_trans_var_per_m = v;
-      core_changed = true;
-    } else if (name == "odom_rot_var_per_rad") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {
-        return reject("odom_rot_var_per_rad must be > 0");
-      }
-      next_cfg.odom_rot_var_per_rad = v;
-      core_changed = true;
-    } else if (name == "odom_rot_var_per_m") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {
-        return reject("odom_rot_var_per_m must be > 0");
-      }
-      next_cfg.odom_rot_var_per_m = v;
-      core_changed = true;
-    } else if (name == "imu_rot_var_per_rad") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {
-        return reject("imu_rot_var_per_rad must be > 0");
-      }
-      next_cfg.imu_rot_var_per_rad = v;
-      core_changed = true;
     } else if (name == "use_imu") {
       next_cfg.use_imu_yaw = p.as_bool();
     } else if (name == "enable_imu_scale_guard") {
