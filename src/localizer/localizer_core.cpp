@@ -112,9 +112,18 @@ void LocalizerCore::set_intensity_layer(std::shared_ptr<const IntensityLayer2D> 
 void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
 {
   field_ = std::move(f);
+  session_submap_.reset();
+  has_session_kf_ = false;
   has_mahal_soft_cand_ = false;
   clear_hypotheses();
   anomaly_window_.clear();
+}
+
+void LocalizerCore::set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas)
+{
+  atlas_ = std::move(atlas);
+  session_submap_.reset();
+  has_session_kf_ = false;
 }
 
 void LocalizerCore::set_matcher(std::shared_ptr<const Matcher> m)
@@ -474,6 +483,129 @@ CoreOutput LocalizerCore::apply_ieskf_posterior(
   return out;
 }
 
+bool LocalizerCore::try_submap_native_ieskf(
+  const Pose2 & pred, const Cov4 & P4_pred, const Scan & scan,
+  const MatchOptions & opt, FieldGnMatcher::IeskfResult & out_res,
+  bool & used_session_submap) const
+{
+  used_session_submap = false;
+  const double min_sc = std::max(cfg_.min_score, cfg_.ieskf_fallback_min_score);
+  const double min_in = std::max(cfg_.min_inlier_ratio, cfg_.ieskf_fallback_min_inlier);
+
+  if (atlas_ && !atlas_->empty()) {
+    const AtlasSubmap * sm = atlas_->findBestSubmap(pred);
+    if (sm != nullptr && sm->grid != nullptr && !sm->grid->empty()) {
+      const Pose2 prior_sm = sm->world_to_sm * pred;
+      const double c = std::cos(sm->world_to_sm.theta);
+      const double s = std::sin(sm->world_to_sm.theta);
+      Eigen::Matrix4d J4 = Eigen::Matrix4d::Identity();
+      J4(0, 0) = c;
+      J4(0, 1) = -s;
+      J4(1, 0) = s;
+      J4(1, 1) = c;
+      const Cov4 P4_sm = J4 * P4_pred * J4.transpose();
+
+      const auto sm_res = sm->grid->matchScanIeskf(
+        prior_sm, P4_sm, scan, opt, cfg_.ieskf_sdf_obs_var);
+      if (sm_res.match.valid && sm_res.converged &&
+        sm_res.match.score >= min_sc && sm_res.match.inlier_ratio >= min_in)
+      {
+        const Eigen::Matrix4d J4_inv = J4.transpose();
+        const Eigen::Matrix3d J3_inv = J4_inv.topLeftCorner<3, 3>();
+        out_res.match = sm_res.match;
+        out_res.match.pose = sm->sm_to_world * sm_res.match.pose;
+        out_res.match.covariance = J3_inv * sm_res.match.covariance * J3_inv.transpose();
+        out_res.gyro_bias_delta = sm_res.gyro_bias_delta;
+        out_res.posterior_P4 = J4_inv * sm_res.posterior_P4 * J4_inv.transpose();
+        out_res.iterations = sm_res.iterations;
+        out_res.converged = true;
+        return true;
+      }
+    }
+  }
+
+  if (cfg_.enable_lifelong_session_submap && session_submap_ &&
+    session_submap_->numInserts() >= 2)
+  {
+    const auto sess_res = session_submap_->matchScanIeskf(
+      pred, P4_pred, scan, opt, cfg_.ieskf_sdf_obs_var);
+    const double sess_min_sc = std::max(cfg_.min_score, cfg_.lifelong_fallback_min_score);
+    if (sess_res.match.valid && sess_res.converged &&
+      sess_res.match.score >= sess_min_sc &&
+      sess_res.match.inlier_ratio >= cfg_.min_inlier_ratio)
+    {
+      out_res.match = sess_res.match;
+      // 临时会话子图承接半静态变化区，后验协方差保守放大 1.5x 防漂移过度自信
+      out_res.match.covariance = sess_res.match.covariance * 1.5;
+      out_res.gyro_bias_delta = sess_res.gyro_bias_delta;
+      out_res.posterior_P4 = sess_res.posterior_P4;
+      out_res.posterior_P4.topLeftCorner<3, 3>() *= 1.5;
+      out_res.iterations = sess_res.iterations;
+      out_res.converged = true;
+      used_session_submap = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool LocalizerCore::try_ieskf_fast_path(
+  const Pose2 & pred, const Cov4 & P4_pred, const Scan & scan,
+  const MatchOptions & opt, FieldGnMatcher::IeskfResult & out_res)
+{
+  bool used_session_submap = false;
+  if ((atlas_ || cfg_.enable_lifelong_session_submap) &&
+    try_submap_native_ieskf(pred, P4_pred, scan, opt, out_res, used_session_submap))
+  {
+    ++ieskf_direct_frames_;
+    ++submap_ieskf_frames_;
+    if (used_session_submap) {++lifelong_session_frames_;}
+    return true;
+  }
+  out_res = FieldGnMatcher{}.matchIeskf(
+    *field_, pred, P4_pred, scan, opt, cfg_.ieskf_sdf_obs_var);
+  if (out_res.match.valid && out_res.converged &&
+    out_res.match.score >= std::max(cfg_.min_score, cfg_.ieskf_fallback_min_score) &&
+    out_res.match.inlier_ratio >=
+      std::max(cfg_.min_inlier_ratio, cfg_.ieskf_fallback_min_inlier))
+  {
+    ++ieskf_direct_frames_;
+    return true;
+  }
+  ++ieskf_fallback_frames_;
+  return false;
+}
+
+void LocalizerCore::update_session_submap(const Pose2 & pose, const Scan & scan)
+{
+  if (!cfg_.enable_lifelong_session_submap || state_ != LocState::TRACKING || scan.points.empty()) {
+    return;
+  }
+  const int max_scans = std::max(5, cfg_.lifelong_submap_max_scans);
+  const bool need_new = !session_submap_ || session_submap_->numInserts() >= max_scans;
+  bool need_kf = need_new || !has_session_kf_;
+  if (!need_kf) {
+    const double dlin = std::hypot(
+      pose.x - last_session_kf_pose_.x, pose.y - last_session_kf_pose_.y);
+    const double dang = std::abs(wrap_angle(pose.theta - last_session_kf_pose_.theta));
+    need_kf = (dlin >= cfg_.lifelong_keyframe_dist_m) ||
+      (dang >= cfg_.lifelong_keyframe_ang_rad);
+  }
+  if (!need_kf) {
+    return;
+  }
+  if (need_new) {
+    SubmapConfig scfg;
+    scfg.resolution = atlas_ ? atlas_->resolution() : (field_ ? field_->grid().resolution : 0.05);
+    scfg.use_tsdf_matching = true;
+    scfg.enable_dynamic_filter = true;
+    session_submap_ = std::make_shared<SubmapGrid>(-1, Pose2{}, scfg);
+  }
+  session_submap_->insertScan(pose, scan);
+  last_session_kf_pose_ = pose;
+  has_session_kf_ = true;
+}
+
 void LocalizerCore::check_imu_scale_anomaly(
   double prev_theta, double matched_theta, double raw_imu_dyaw,
   double dt_imu, double raw_odom_dyaw, double inlier_ratio,
@@ -680,20 +812,9 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   const bool try_ieskf =
     cfg_.enable_ieskf_tracking && first_fix_ && !odom_jump &&
     state_ == LocState::TRACKING && raw_drot <= 0.15;
-  if (try_ieskf) {
-    ieskf_res = FieldGnMatcher{}.matchIeskf(
-      *field_, pred, P4_pred, *active_scan, active_opt, cfg_.ieskf_sdf_obs_var);
-    if (ieskf_res.match.valid && ieskf_res.converged &&
-      ieskf_res.match.score >= std::max(cfg_.min_score, cfg_.ieskf_fallback_min_score) &&
-      ieskf_res.match.inlier_ratio >=
-        std::max(cfg_.min_inlier_ratio, cfg_.ieskf_fallback_min_inlier))
-    {
-      mr = ieskf_res.match;
-      used_ieskf = true;
-      ++ieskf_direct_frames_;
-    } else {
-      ++ieskf_fallback_frames_;
-    }
+  if (try_ieskf && try_ieskf_fast_path(pred, P4_pred, *active_scan, active_opt, ieskf_res)) {
+    mr = ieskf_res.match;
+    used_ieskf = true;
   }
   if (!used_ieskf) {
     mr = matcher_->match(*field_, pred, *active_scan, active_opt);
@@ -918,7 +1039,9 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   record_anomaly(is_anomaly);
 
   if (accept && used_ieskf) {
-    return apply_ieskf_posterior(pred, ieskf_res, out);
+    CoreOutput res = apply_ieskf_posterior(pred, ieskf_res, out);
+    update_session_submap(last_pose_, *active_scan);
+    return res;
   }
 
   if (accept) {
@@ -991,6 +1114,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       out.accepted = true;
       out.reject_streak = 0;
       first_fix_ = true;
+      update_session_submap(last_pose_, *active_scan);
       return out;
     }
     out.diag.ekf_solve_failed = true;

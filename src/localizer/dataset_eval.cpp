@@ -53,8 +53,10 @@ const char * loc_state_str(sloc::LocState st)
 void print_usage(const char * prog)
 {
   std::cerr
-    << "Usage: " << prog << " --input <rec.slocraw> --map <map.yaml> [options]\n"
+    << "Usage: " << prog
+    << " --input <rec.slocraw> (--map <map.yaml> | --ssmap <session.ssmap>) [options]\n"
     << "Options:\n"
+    << "  --ssmap <session.ssmap>   Unified .ssmap v2 submap atlas (auto-enables IESKF)\n"
     << "  --zones <zones.json>      Optional semantic zones JSON\n"
     << "  --matcher <name>          Matcher name (composed|likelihood|ndt|icp)\n"
     << "  --init-x <m>              Initial pose X (overrides recorded first pose)\n"
@@ -64,6 +66,7 @@ void print_usage(const char * prog)
     << "  --start-frame <idx>       Start replay at scan index <idx> (default 0)\n"
     << "  --ieskf                   Enable 2D IESKF fast-path tracking\n"
     << "  --no-ieskf                Disable 2D IESKF fast-path tracking (default)\n"
+    << "  --lifelong                Enable sliding temporary session submap for changes\n"
     << "  --realtime                Simulate 1x real-machine sensor timing (--rate 1.0)\n"
     << "  --rate <mult>             Playback speed multiplier (<=0 AFAP, 1.0 realtime, 2.0 2x)\n"
     << "  --max-gap-s <sec>         Clamp abnormal inter-event gaps in realtime mode (default 2.0)\n"
@@ -82,6 +85,7 @@ int main(int argc, char ** argv)
 {
   std::string input_path;
   std::string map_yaml;
+  std::string ssmap_path;
   std::string zones_path;
   std::string matcher_name;
   std::string algo_csv_path;
@@ -89,7 +93,8 @@ int main(int argc, char ** argv)
   std::string control_sock_path;
   bool has_init_pose = false;
   bool global_init = false;
-  bool enable_ieskf = false;
+  int ieskf_override = -1;  // -1: auto (on for --ssmap, off for --map), 0: off, 1: on
+  bool enable_lifelong = false;
   std::size_t start_frame = 0u;
   bool enable_governor = false;
   int async_override = -1;  // -1: auto (true if paced else false), 0: sync, 1: async
@@ -107,6 +112,8 @@ int main(int argc, char ** argv)
       if (!need_val(input_path)) {print_usage(argv[0]); return 2;}
     } else if (arg == "--map") {
       if (!need_val(map_yaml)) {print_usage(argv[0]); return 2;}
+    } else if (arg == "--ssmap") {
+      if (!need_val(ssmap_path)) {print_usage(argv[0]); return 2;}
     } else if (arg == "--zones") {
       if (!need_val(zones_path)) {print_usage(argv[0]); return 2;}
     } else if (arg == "--matcher") {
@@ -129,9 +136,11 @@ int main(int argc, char ** argv)
     } else if (arg == "--global-init") {
       global_init = true;
     } else if (arg == "--ieskf") {
-      enable_ieskf = true;
+      ieskf_override = 1;
     } else if (arg == "--no-ieskf") {
-      enable_ieskf = false;
+      ieskf_override = 0;
+    } else if (arg == "--lifelong") {
+      enable_lifelong = true;
     } else if (arg == "--start-frame") {
       std::string v;
       if (!need_val(v)) {print_usage(argv[0]); return 2;}
@@ -175,10 +184,11 @@ int main(int argc, char ** argv)
     }
   }
 
-  if (input_path.empty() || map_yaml.empty()) {
+  if (input_path.empty() || (map_yaml.empty() && ssmap_path.empty())) {
     print_usage(argv[0]);
     return 2;
   }
+  const bool enable_ieskf = (ieskf_override >= 0) ? (ieskf_override == 1) : !ssmap_path.empty();
 
   sloc::SlocRawDataset ds;
   std::string err;
@@ -194,6 +204,7 @@ int main(int argc, char ** argv)
   pcfg.blackbox.enabled = false;
   pcfg.enable_resource_governor = enable_governor;
   pcfg.core.enable_ieskf_tracking = enable_ieskf;
+  pcfg.core.enable_lifelong_session_submap = enable_lifelong;
   pcfg.global_async = use_async;
   pcfg.control_socket_path = control_sock_path;
   if (!matcher_name.empty()) {
@@ -201,7 +212,12 @@ int main(int argc, char ** argv)
   }
 
   sloc::LocalizerPipeline pipe(pcfg);
-  if (!pipe.load_map_yaml(map_yaml, false, zones_path)) {
+  if (!ssmap_path.empty()) {
+    if (!pipe.load_ssmap(ssmap_path, false, zones_path)) {
+      std::cerr << "Failed to load .ssmap: " << ssmap_path << "\n";
+      return 1;
+    }
+  } else if (!pipe.load_map_yaml(map_yaml, false, zones_path)) {
     std::cerr << "Failed to load map YAML: " << map_yaml << "\n";
     return 1;
   }
@@ -379,6 +395,8 @@ int main(int argc, char ** argv)
             << " ieskf=" << (enable_ieskf ? "on" : "off")
             << " ieskf_direct=" << final_diag.ieskf_direct_frames
             << " ieskf_fallback=" << final_diag.ieskf_fallback_frames
+            << " submap_ieskf=" << final_diag.submap_ieskf_frames
+            << " lifelong_sess=" << final_diag.lifelong_session_frames
             << " first_trk_f=" << first_tracking_frame
             << " first_trk_ms=" << first_tracking_wall_ms
             << " rate=" << pacer.rate()
@@ -413,6 +431,9 @@ int main(int argc, char ** argv)
         << "  \"enable_ieskf_tracking\": " << (enable_ieskf ? "true" : "false") << ",\n"
         << "  \"ieskf_direct_frames\": " << final_diag.ieskf_direct_frames << ",\n"
         << "  \"ieskf_fallback_frames\": " << final_diag.ieskf_fallback_frames << ",\n"
+        << "  \"submap_ieskf_frames\": " << final_diag.submap_ieskf_frames << ",\n"
+        << "  \"lifelong_session_frames\": " << final_diag.lifelong_session_frames << ",\n"
+        << "  \"atlas_submap_count\": " << final_diag.atlas_submap_count << ",\n"
         << "  \"start_frame\": " << start_frame << ",\n"
         << "  \"first_tracking_frame\": " << first_tracking_frame << ",\n"
         << "  \"first_tracking_wall_ms\": " << first_tracking_wall_ms << ",\n"
