@@ -58,6 +58,7 @@ bool isReadOnlyAfterConfigure(const std::string & name)
          name == "odom_frame" ||
          name == "map_frame" ||
          name == "map_yaml" ||
+         name == "map_ssmap" ||
          name == "likelihood_sigma" ||
          name == "ndt_voxel" ||
          name == "tf_publish_rate" ||
@@ -170,6 +171,7 @@ void LocalizerNode::declareParameters()
 
   // 地图管理
   declare_parameter<std::string>("map_yaml", map_yaml_);
+  declare_parameter<std::string>("map_ssmap", map_ssmap_);
   declare_parameter<bool>("map_keep_pose", map_keep_pose_);
   declare_parameter<bool>("map_release_before_load", map_release_before_load_);
   declare_parameter<int>("map_max_pool_levels", map_max_pool_levels_);
@@ -191,6 +193,16 @@ void LocalizerNode::declareParameters()
   declare_parameter<bool>("use_imu", core_cfg_.use_imu_yaw);
   declare_parameter<bool>("enable_imu_scale_guard", core_cfg_.enable_imu_scale_guard);
   declare_parameter<bool>("enable_ieskf_tracking", core_cfg_.enable_ieskf_tracking);
+  declare_parameter<bool>(
+    "enable_lifelong_session_submap", core_cfg_.enable_lifelong_session_submap);
+  declare_parameter<int>(
+    "lifelong_submap_max_scans", core_cfg_.lifelong_submap_max_scans);
+  declare_parameter<double>(
+    "lifelong_keyframe_dist_m", core_cfg_.lifelong_keyframe_dist_m);
+  declare_parameter<double>(
+    "lifelong_keyframe_ang_rad", core_cfg_.lifelong_keyframe_ang_rad);
+  declare_parameter<double>(
+    "lifelong_fallback_min_score", core_cfg_.lifelong_fallback_min_score);
   declare_parameter<bool>("enable_bev_global_recall", true);
   declare_parameter<double>(
     "odom_trans_var_per_m", core_cfg_.odom_trans_var_per_m);
@@ -328,6 +340,7 @@ bool LocalizerNode::readAndValidateParameters()
   const double online_calib_max_ext_yaw_deg =
     get_parameter("online_calib_max_ext_yaw_deg").as_double();
   const std::string map_yaml = get_parameter("map_yaml").as_string();
+  const std::string map_ssmap = get_parameter("map_ssmap").as_string();
   const bool map_keep_pose = get_parameter("map_keep_pose").as_bool();
   const bool map_release_before_load =
     get_parameter("map_release_before_load").as_bool();
@@ -353,6 +366,13 @@ bool LocalizerNode::readAndValidateParameters()
   cfg.use_imu_yaw = get_parameter("use_imu").as_bool();
   cfg.enable_imu_scale_guard = get_parameter("enable_imu_scale_guard").as_bool();
   cfg.enable_ieskf_tracking = get_parameter("enable_ieskf_tracking").as_bool();
+  cfg.enable_lifelong_session_submap =
+    get_parameter("enable_lifelong_session_submap").as_bool();
+  cfg.lifelong_submap_max_scans = static_cast<int>(
+    get_parameter("lifelong_submap_max_scans").as_int());
+  cfg.lifelong_keyframe_dist_m = get_parameter("lifelong_keyframe_dist_m").as_double();
+  cfg.lifelong_keyframe_ang_rad = get_parameter("lifelong_keyframe_ang_rad").as_double();
+  cfg.lifelong_fallback_min_score = get_parameter("lifelong_fallback_min_score").as_double();
   cfg.odom_trans_var_per_m =
     get_parameter("odom_trans_var_per_m").as_double();
   cfg.odom_rot_var_per_rad =
@@ -491,6 +511,7 @@ bool LocalizerNode::readAndValidateParameters()
   online_calib_max_ext_xy_m_ = online_calib_max_ext_xy_m;
   online_calib_max_ext_yaw_deg_ = online_calib_max_ext_yaw_deg;
   map_yaml_ = map_yaml;
+  map_ssmap_ = map_ssmap;
   map_keep_pose_ = map_keep_pose;
   map_release_before_load_ = map_release_before_load;
   map_max_pool_levels_ = map_max_pool_levels;
@@ -498,6 +519,79 @@ bool LocalizerNode::readAndValidateParameters()
   core_cfg_ = cfg;
   return true;
 }
+
+namespace
+{
+bool applyLifelongParam(
+  const rclcpp::Parameter & p, sloc::CoreConfig & next_cfg,
+  bool & core_changed, std::string & err_reason)
+{
+  const auto & name = p.get_name();
+  if (name == "enable_lifelong_session_submap") {
+    next_cfg.enable_lifelong_session_submap = p.as_bool();
+    core_changed = true;
+    return true;
+  }
+  if (name == "lifelong_submap_max_scans") {
+    const int v = static_cast<int>(p.as_int());
+    if (v < 5) {err_reason = "lifelong_submap_max_scans must be >= 5"; return false;}
+    next_cfg.lifelong_submap_max_scans = v;
+    core_changed = true;
+    return true;
+  }
+  if (name == "lifelong_keyframe_dist_m") {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0) {
+      err_reason = "lifelong_keyframe_dist_m must be > 0";
+      return false;
+    }
+    next_cfg.lifelong_keyframe_dist_m = v;
+    core_changed = true;
+    return true;
+  }
+  if (name == "lifelong_keyframe_ang_rad") {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0) {
+      err_reason = "lifelong_keyframe_ang_rad must be > 0";
+      return false;
+    }
+    next_cfg.lifelong_keyframe_ang_rad = v;
+    core_changed = true;
+    return true;
+  }
+  if (name == "lifelong_fallback_min_score") {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0 || v > 1.0) {
+      err_reason = "lifelong_fallback_min_score must be in (0, 1]";
+      return false;
+    }
+    next_cfg.lifelong_fallback_min_score = v;
+    core_changed = true;
+    return true;
+  }
+  if (name == "odom_trans_var_per_m" || name == "odom_rot_var_per_rad" ||
+    name == "odom_rot_var_per_m" || name == "imu_rot_var_per_rad")
+  {
+    const double v = p.as_double();
+    if (!std::isfinite(v) || v <= 0.0) {
+      err_reason = name + " must be > 0";
+      return false;
+    }
+    if (name == "odom_trans_var_per_m") {
+      next_cfg.odom_trans_var_per_m = v;
+    } else if (name == "odom_rot_var_per_rad") {
+      next_cfg.odom_rot_var_per_rad = v;
+    } else if (name == "odom_rot_var_per_m") {
+      next_cfg.odom_rot_var_per_m = v;
+    } else {
+      next_cfg.imu_rot_var_per_rad = v;
+    }
+    core_changed = true;
+    return true;
+  }
+  return true;
+}
+}  // namespace
 
 rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   const std::vector<rclcpp::Parameter> & params)
@@ -631,34 +725,12 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       }
       next_cfg.max_pred_rot_var = v;
       core_changed = true;
-    } else if (name == "odom_trans_var_per_m") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {
-        return reject("odom_trans_var_per_m must be > 0");
+    } else if (name == "odom_trans_var_per_m" || name == "odom_rot_var_per_rad" ||  // NOLINT
+      name == "odom_rot_var_per_m" || name == "imu_rot_var_per_rad") {
+      std::string err_reason;
+      if (!applyLifelongParam(p, next_cfg, core_changed, err_reason)) {
+        return reject(err_reason);
       }
-      next_cfg.odom_trans_var_per_m = v;
-      core_changed = true;
-    } else if (name == "odom_rot_var_per_rad") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {
-        return reject("odom_rot_var_per_rad must be > 0");
-      }
-      next_cfg.odom_rot_var_per_rad = v;
-      core_changed = true;
-    } else if (name == "odom_rot_var_per_m") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {
-        return reject("odom_rot_var_per_m must be > 0");
-      }
-      next_cfg.odom_rot_var_per_m = v;
-      core_changed = true;
-    } else if (name == "imu_rot_var_per_rad") {
-      const double v = p.as_double();
-      if (!isFinitePositive(v)) {
-        return reject("imu_rot_var_per_rad must be > 0");
-      }
-      next_cfg.imu_rot_var_per_rad = v;
-      core_changed = true;
     } else if (name == "use_imu") {
       next_cfg.use_imu_yaw = p.as_bool();
     } else if (name == "enable_imu_scale_guard") {
@@ -666,6 +738,13 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
     } else if (name == "enable_ieskf_tracking") {
       next_cfg.enable_ieskf_tracking = p.as_bool();
       core_changed = true;
+    } else if (name == "enable_lifelong_session_submap" ||
+      name == "lifelong_submap_max_scans" || name == "lifelong_keyframe_dist_m" ||
+      name == "lifelong_keyframe_ang_rad" || name == "lifelong_fallback_min_score") {
+      std::string err_reason;
+      if (!applyLifelongParam(p, next_cfg, core_changed, err_reason)) {
+        return reject(err_reason);
+      }
     } else if (name == "match_window_lin") {
       const double v = p.as_double();
       if (!isFinitePositive(v)) {

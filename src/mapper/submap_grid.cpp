@@ -1597,16 +1597,24 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     return out;
   }
 
-  // 评估得分、内点率与纯激光诚实各向异性协方差（与 matchScan 口径完全一致）
+  // 评估得分与内点率：在 TSDF 有效截断带内采用与 MapField (sigma=0.20m) 等价的高斯似然，
+  // 对齐 FieldGnMatcher 评分尺度，避免贴墙收敛帧被概率均值门槛误拒
   double final_score = 0.0;
   int inliers = 0;
   const double c = std::cos(cur.theta);
   const double s = std::sin(cur.theta);
+  constexpr double kInvTwoSigma2 = 1.0 / (2.0 * 0.20 * 0.20);
   for (const auto & pt : scan.points) {
     const double wx = cur.x + c * pt.x() - s * pt.y();
     const double wy = cur.y + s * pt.x() + c * pt.y();
     const double p = probabilityAtWorld(wx, wy, nullptr);
-    final_score += p;
+    double d_tsdf = 0.0;
+    double pt_score = p;
+    if (tsdfAtWorld(wx, wy, d_tsdf, nullptr) && std::abs(d_tsdf) < 0.98 * tau) {
+      const double g = std::exp(-(d_tsdf * d_tsdf) * kInvTwoSigma2);
+      pt_score = std::max(p, g);
+    }
+    final_score += pt_score;
     bool hit_inlier = (p >= 0.53);
     if (!hit_inlier) {
       const int nix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
