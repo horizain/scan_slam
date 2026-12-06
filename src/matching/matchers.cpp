@@ -220,6 +220,66 @@ Cov3 cov_from_hessian(
   return cov;
 }
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+// ARM64 NEON 16 路水平连续扫窗：step_g_i==1 用 vld1q_u8，step_g_i==2 用 vld2q_u8 硬件解交织
+bool eval_correlative_strip16_u8_neon(
+  const std::uint8_t * const * ptrs,
+  std::size_t n_in,
+  std::size_t n_ed,
+  int col_off,
+  int step_g_i,
+  std::uint32_t min_keep_sum,
+  std::array<std::uint32_t, 16> & out_sums)
+{
+  uint32x4_t s0 = vdupq_n_u32(0u);
+  uint32x4_t s1 = vdupq_n_u32(0u);
+  uint32x4_t s2 = vdupq_n_u32(0u);
+  uint32x4_t s3 = vdupq_n_u32(0u);
+  for (std::size_t blk = 0; blk < n_in; blk += 64u) {
+    const std::size_t blk_end = std::min(n_in, blk + 64u);
+    uint16x8_t acc_lo = vdupq_n_u16(0u);
+    uint16x8_t acc_hi = vdupq_n_u16(0u);
+    if (step_g_i == 1) {
+      for (std::size_t k = blk; k < blk_end; ++k) {
+        const uint8x16_t v = vld1q_u8(ptrs[k] + col_off);
+        acc_lo = vaddw_u8(acc_lo, vget_low_u8(v));
+        acc_hi = vaddw_u8(acc_hi, vget_high_u8(v));
+      }
+    } else {
+      for (std::size_t k = blk; k < blk_end; ++k) {
+        const uint8x16_t v = vld2q_u8(ptrs[k] + col_off).val[0];
+        acc_lo = vaddw_u8(acc_lo, vget_low_u8(v));
+        acc_hi = vaddw_u8(acc_hi, vget_high_u8(v));
+      }
+    }
+    s0 = vaddw_u16(s0, vget_low_u16(acc_lo));
+    s1 = vaddw_u16(s1, vget_high_u16(acc_lo));
+    s2 = vaddw_u16(s2, vget_low_u16(acc_hi));
+    s3 = vaddw_u16(s3, vget_high_u16(acc_hi));
+    if (min_keep_sum > 0u && blk_end < n_in) {
+      const uint32x4_t vm4 = vmaxq_u32(vmaxq_u32(s0, s1), vmaxq_u32(s2, s3));
+#if defined(__aarch64__)
+      const std::uint32_t max_lane = vmaxvq_u32(vm4);
+#else
+      uint32x2_t vm2 = vmax_u32(vget_low_u32(vm4), vget_high_u32(vm4));
+      vm2 = vpmax_u32(vm2, vm2);
+      const std::uint32_t max_lane = vget_lane_u32(vm2, 0);
+#endif
+      const std::uint32_t rem =
+        static_cast<std::uint32_t>((n_in - blk_end) + n_ed) * 255u;
+      if (max_lane + rem <= min_keep_sum) {
+        return false;
+      }
+    }
+  }
+  vst1q_u32(out_sums.data(), s0);
+  vst1q_u32(out_sums.data() + 4, s1);
+  vst1q_u32(out_sums.data() + 8, s2);
+  vst1q_u32(out_sums.data() + 12, s3);
+  return true;
+}
+#endif
+
 }  // namespace
 
 // ============================================================================
@@ -488,57 +548,9 @@ MatchResult CorrelativeMatcher::match(
           if (round == 0 && like_u8 != nullptr && int_step && neon_strip_ok && n_in > 0u) {
             const std::uint32_t min_keep_sum = calc_min_keep_sum();
             if (static_cast<std::uint32_t>(n_tot_u8) * 255u > min_keep_sum) {
-              const std::uint8_t * const * const ptrs = inner_ptrs_u8.data();
-              const int col_off = xi * step_g_i;
-              uint32x4_t s0 = vdupq_n_u32(0u);
-              uint32x4_t s1 = vdupq_n_u32(0u);
-              uint32x4_t s2 = vdupq_n_u32(0u);
-              uint32x4_t s3 = vdupq_n_u32(0u);
-              bool strip_pruned = false;
-              for (std::size_t blk = 0; blk < n_in; blk += 64u) {
-                const std::size_t blk_end = std::min(n_in, blk + 64u);
-                uint16x8_t acc_lo = vdupq_n_u16(0u);
-                uint16x8_t acc_hi = vdupq_n_u16(0u);
-                if (step_g_i == 1) {
-                  for (std::size_t k = blk; k < blk_end; ++k) {
-                    const uint8x16_t v = vld1q_u8(ptrs[k] + col_off);
-                    acc_lo = vaddw_u8(acc_lo, vget_low_u8(v));
-                    acc_hi = vaddw_u8(acc_hi, vget_high_u8(v));
-                  }
-                } else {
-                  for (std::size_t k = blk; k < blk_end; ++k) {
-                    const uint8x16_t v = vld2q_u8(ptrs[k] + col_off).val[0];
-                    acc_lo = vaddw_u8(acc_lo, vget_low_u8(v));
-                    acc_hi = vaddw_u8(acc_hi, vget_high_u8(v));
-                  }
-                }
-                s0 = vaddw_u16(s0, vget_low_u16(acc_lo));
-                s1 = vaddw_u16(s1, vget_high_u16(acc_lo));
-                s2 = vaddw_u16(s2, vget_low_u16(acc_hi));
-                s3 = vaddw_u16(s3, vget_high_u16(acc_hi));
-                if (min_keep_sum > 0u && blk_end < n_in) {
-                  const uint32x4_t vm4 = vmaxq_u32(vmaxq_u32(s0, s1), vmaxq_u32(s2, s3));
-#if defined(__aarch64__)
-                  const std::uint32_t max_lane = vmaxvq_u32(vm4);
-#else
-                  uint32x2_t vm2 = vmax_u32(vget_low_u32(vm4), vget_high_u32(vm4));
-                  vm2 = vpmax_u32(vm2, vm2);
-                  const std::uint32_t max_lane = vget_lane_u32(vm2, 0);
-#endif
-                  const std::uint32_t rem =
-                    static_cast<std::uint32_t>((n_in - blk_end) + n_ed) * 255u;
-                  if (max_lane + rem <= min_keep_sum) {
-                    strip_pruned = true;
-                    break;
-                  }
-                }
-              }
-              if (!strip_pruned) {
-                std::array<std::uint32_t, 16> sums{};
-                vst1q_u32(sums.data(), s0);
-                vst1q_u32(sums.data() + 4, s1);
-                vst1q_u32(sums.data() + 8, s2);
-                vst1q_u32(sums.data() + 12, s3);
+              std::array<std::uint32_t, 16> sums{};
+              if (eval_correlative_strip16_u8_neon(
+                  inner_ptrs_u8.data(), n_in, n_ed, xi * step_g_i, step_g_i, min_keep_sum, sums)) {
                 for (int lane = 0; lane < 16; ++lane) {
                   const int xk = xi + lane;
                   const double local_dx_k = (xk - 0.5 * (n_x - 1)) * lin_step;
