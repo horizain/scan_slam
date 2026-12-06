@@ -660,4 +660,8 @@ TEST(SubmapGridTest, CompressedSubmapSupportsQuantizedTsdfAndIeskf)
   EXPECT_TRUE(ir.converged);
   EXPECT_LT(std::hypot(ir.match.pose.x - gt.x, ir.match.pose.y - gt.y), 0.05);
   EXPECT_LT(std::abs(wrap_angle(ir.match.pose.theta - gt.theta)), 0.03);
+  // 校验后验协方差下限，防止量化 TSDF 单帧过自信引发马氏门限锁死
+  EXPECT_GE(ir.posterior_P4(0, 0), 1.0e-3 - 1e-12);
+  EXPECT_GE(ir.posterior_P4(1, 1), 1.0e-3 - 1e-12);
+  EXPECT_GE(ir.posterior_P4(2, 2), 2.0e-4 - 1e-12);
 }

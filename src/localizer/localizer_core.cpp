@@ -493,8 +493,12 @@ bool LocalizerCore::try_submap_native_ieskf(
   const double min_in = std::max(cfg_.min_inlier_ratio, cfg_.ieskf_fallback_min_inlier);
 
   if (atlas_ && !atlas_->empty()) {
-    const AtlasSubmap * sm = atlas_->findBestSubmap(pred);
-    if (sm != nullptr && sm->grid != nullptr && !sm->grid->empty()) {
+    // 边界容错：先查最近子图，未过门限时最多再尝试次近重叠子图
+    const auto candidates = atlas_->findCandidateSubmaps(pred, 2u);
+    for (const AtlasSubmap * sm : candidates) {
+      if (sm == nullptr || sm->grid == nullptr || sm->grid->empty()) {
+        continue;
+      }
       const Pose2 prior_sm = sm->world_to_sm * pred;
       const double c = std::cos(sm->world_to_sm.theta);
       const double s = std::sin(sm->world_to_sm.theta);
