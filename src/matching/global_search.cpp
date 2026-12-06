@@ -1374,7 +1374,14 @@ GlobalResult global_relocalize_bev_first(
       gn_opt.max_iterations = 15;
       gn_opt.smooth_wall_back_unknown = true;
 
-      std::vector<std::pair<Pose2, double>> cands;
+      struct BevCand
+      {
+        Pose2 pose{};
+        double score{0.0};
+        double inlier{0.0};
+        double wall_vis{0.0};
+      };
+      std::vector<BevCand> cands;
       cands.reserve(anchors.size());
       for (const Vec2 & anc : anchors) {
         const double elapsed_ms = std::chrono::duration<double, std::milli>(
@@ -1393,21 +1400,51 @@ GlobalResult global_relocalize_bev_first(
         const MatchResult refined = gn.match(field, cand.pose, scan, gn_opt);
         const Pose2 best_p = refined.valid ? refined.pose : cand.pose;
         const double best_s = refined.valid ? refined.score : cand.score;
-        cands.emplace_back(best_p, best_s);
+        const double best_inl = refined.valid ? refined.inlier_ratio : cand.inlier_ratio;
+        const double wvis = evaluate_beam_physics(
+          field, best_p, scan, gn_opt.inlier_gate, true).wall_visibility;
+        cands.push_back({best_p, best_s, best_inl, wvis});
       }
       if (!cands.empty()) {
         std::sort(
           cands.begin(), cands.end(),
-          [](const auto & a, const auto & b) {return a.second > b.second;});
-        GlobalResult bev_res;
-        bev_res.pose = cands.front().first;
-        bev_res.score = cands.front().second;
-        bev_res.valid = true;
-        const int max_alt = std::max(0, n_hypotheses - 1);
-        for (std::size_t i = 1u; i < cands.size() && static_cast<int>(i - 1u) < max_alt; ++i) {
-          bev_res.alternates.push_back(cands[i].first);
+          [](const BevCand & a, const BevCand & b) {return a.score > b.score;});
+        const BevCand & top = cands.front();
+
+        // 防对称走廊/房间 180° 翻转与多峰过早短路：
+        // 要求主峰通过射线可见性与内点率硬门，且相对所有空间分离次优峰与 180° 翻转孪生峰
+        // 均具备 >= 0.04 的唯一峰裕度，否则回退全图 B&B 保留全部竞争假设交由运动消歧。
+        double runner_up_score = -1.0;
+        for (std::size_t i = 1u; i < cands.size(); ++i) {
+          const double dp = std::hypot(
+            cands[i].pose.x - top.pose.x, cands[i].pose.y - top.pose.y);
+          const double da = std::abs(wrap_angle(cands[i].pose.theta - top.pose.theta));
+          if (dp > 0.50 || da > 0.35) {
+            runner_up_score = std::max(runner_up_score, cands[i].score);
+          }
         }
-        if (bev_res.score >= bev_min_accept_score) {
+        const Pose2 flip_seed(top.pose.x, top.pose.y, wrap_angle(top.pose.theta + kPi));
+        const MatchResult flip_mr = gn.match(field, flip_seed, scan, gn_opt);
+        if (flip_mr.valid) {
+          const double flip_vis = evaluate_beam_physics(
+            field, flip_mr.pose, scan, gn_opt.inlier_gate, true).wall_visibility;
+          if (flip_vis >= 0.68) {
+            runner_up_score = std::max(runner_up_score, flip_mr.score);
+          }
+        }
+        const bool unique_peak =
+          (runner_up_score < 0.0) || ((top.score - runner_up_score) >= 0.04);
+        const bool physics_ok = (top.wall_vis >= 0.72) && (top.inlier >= 0.62);
+
+        if (top.score >= bev_min_accept_score && physics_ok && unique_peak) {
+          GlobalResult bev_res;
+          bev_res.pose = top.pose;
+          bev_res.score = top.score;
+          bev_res.valid = true;
+          const int max_alt = std::max(0, n_hypotheses - 1);
+          for (std::size_t i = 1u; i < cands.size() && static_cast<int>(i - 1u) < max_alt; ++i) {
+            bev_res.alternates.push_back(cands[i].pose);
+          }
           return bev_res;
         }
       }
