@@ -77,6 +77,8 @@ struct PoseGraphOptions
   double calib_wheel_scale_prior_std{0.25};
   double calib_wheel_yaw_prior_std{0.05};   // 弱正则先验 rad/m，避免压制真实偏航观测量
   double calib_imu_bias_prior_std{0.10};    // 弱正则先验 rad/s
+  bool enable_submap_level_opt{false};      // 强制启用子图锚点级凝聚优化
+  int submap_opt_min_keyframes{200};        // 后台在线优化自动切换子图级求解的最小关键帧数
 };
 
 struct PoseGraphStats
@@ -113,6 +115,11 @@ public:
   // 面向 5,000+ 节点超大图将单次局部闭环优化耗时压至常数级
   PoseGraphStats optimizeLocalSpan(
     int min_node_id, int max_node_id, const PoseGraphOptions & opt = {});
+
+  // 子图锚点级凝聚优化：将全部关键帧按子图锚点凝聚为 M 个子图刚体节点（节点数缩减 20-50x），
+  // 通过 SE(2) 伴随变换保持跨子图边信息矩阵一阶精确，求解后刚性回传全量关键帧位姿
+  PoseGraphStats optimizeSubmapCondensed(
+    const std::vector<int> & anchor_kf_ids, const PoseGraphOptions & opt = {});
 
   void clear();
 

@@ -846,4 +846,116 @@ PoseGraphStats PoseGraph2D::optimizeLocalSpan(
   return stats;
 }
 
+PoseGraphStats PoseGraph2D::optimizeSubmapCondensed(
+  const std::vector<int> & anchor_kf_ids, const PoseGraphOptions & opt)
+{
+  PoseGraphStats stats;
+  const int n_total = static_cast<int>(nodes_.size());
+  if (n_total < 2 || edges_.empty()) {
+    stats.converged = true;
+    return stats;
+  }
+
+  // 1. 清洗、排序并去重子图锚点列表，确保节点 0 始终作为首个子图锚点
+  std::vector<int> anchors;
+  anchors.reserve(anchor_kf_ids.size() + 1u);
+  anchors.push_back(0);
+  for (int id : anchor_kf_ids) {
+    if (id >= 0 && id < n_total) {
+      anchors.push_back(id);
+    }
+  }
+  std::sort(anchors.begin(), anchors.end());
+  anchors.erase(std::unique(anchors.begin(), anchors.end()), anchors.end());
+
+  const std::size_t m = anchors.size();
+  if (m < 2u || m >= static_cast<std::size_t>(n_total)) {
+    return optimize(opt);
+  }
+
+  // 2. O(N) 归属映射与子图内刚性相对偏移缓存
+  std::vector<int> owner(static_cast<std::size_t>(n_total), 0);
+  std::vector<Pose2> rel_in_sm(static_cast<std::size_t>(n_total));
+  std::vector<bool> sm_fixed(m, false);
+  std::size_t cur_sm = 0;
+  for (int k = 0; k < n_total; ++k) {
+    while (cur_sm + 1u < m && k >= anchors[cur_sm + 1u]) {
+      ++cur_sm;
+    }
+    owner[static_cast<std::size_t>(k)] = static_cast<int>(cur_sm);
+    const int anchor_id = anchors[cur_sm];
+    rel_in_sm[static_cast<std::size_t>(k)] =
+      nodes_[static_cast<std::size_t>(anchor_id)].pose.inverse() *
+      nodes_[static_cast<std::size_t>(k)].pose;
+    if (nodes_[static_cast<std::size_t>(k)].fixed) {
+      sm_fixed[cur_sm] = true;
+    }
+  }
+
+  // 3. 构建 M 节点子图级位姿图，利用 SE(2) 伴随矩阵精确变换跨子图边信息矩阵
+  PoseGraph2D condensed;
+  for (std::size_t s = 0; s < m; ++s) {
+    const int aid = anchors[s];
+    (void)condensed.addNode(nodes_[static_cast<std::size_t>(aid)].pose, sm_fixed[s]);
+  }
+  for (const auto & e : edges_) {
+    if (e.kind != PoseEdgeKind::kGeneric) {
+      continue;
+    }
+    if (e.from_id < 0 || e.from_id >= n_total || e.to_id < 0 || e.to_id >= n_total) {
+      continue;
+    }
+    const int si = owner[static_cast<std::size_t>(e.from_id)];
+    const int sj = owner[static_cast<std::size_t>(e.to_id)];
+    if (si == sj) {
+      continue;
+    }
+    const Pose2 & ti_rel = rel_in_sm[static_cast<std::size_t>(e.from_id)];
+    const Pose2 & tj_rel = rel_in_sm[static_cast<std::size_t>(e.to_id)];
+    const Pose2 tj_inv = tj_rel.inverse();
+
+    PoseEdge2D ce;
+    ce.from_id = si;
+    ce.to_id = sj;
+    ce.measurement = ti_rel * e.measurement * tj_inv;
+    ce.is_loop_closure = e.is_loop_closure;
+    ce.multi_frame_confirmed = e.multi_frame_confirmed;
+    ce.kind = PoseEdgeKind::kGeneric;
+
+    const double c = std::cos(tj_inv.theta);
+    const double s = std::sin(tj_inv.theta);
+    Eigen::Matrix3d adj_inv;
+    adj_inv << c, -s, tj_inv.y,
+      s, c, -tj_inv.x,
+      0.0, 0.0, 1.0;
+    double span_scale = 1.0;
+    if (!e.is_loop_closure && std::abs(sj - si) == 1) {
+      const int s_lo = std::min(si, sj);
+      const int span_kfs = std::max(
+        1, anchors[static_cast<std::size_t>(s_lo + 1)] - anchors[static_cast<std::size_t>(s_lo)]);
+      span_scale = 1.0 / static_cast<double>(span_kfs);
+    }
+    const Eigen::Matrix3d info_c =
+      span_scale * (adj_inv.transpose() * e.information * adj_inv);
+    ce.information = 0.5 * (info_c + info_c.transpose());
+    condensed.addEdge(ce);
+  }
+  if (condensed.numEdges() == 0u) {
+    stats.converged = true;
+    return stats;
+  }
+
+  PoseGraphOptions sub_opt = opt;
+  sub_opt.enable_joint_calib_opt = false;
+  stats = condensed.optimize(sub_opt);
+
+  // 4. 将优化后的子图锚点位姿刚性传播回全量关键帧
+  for (int k = 0; k < n_total; ++k) {
+    const int s = owner[static_cast<std::size_t>(k)];
+    nodes_[static_cast<std::size_t>(k)].pose =
+      condensed.nodePose(s) * rel_in_sm[static_cast<std::size_t>(k)];
+  }
+  return stats;
+}
+
 }  // namespace sloc
