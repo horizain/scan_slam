@@ -578,3 +578,50 @@ TEST(SubmapGridTest, UpdateCellLutMatchesExactSigmoidWithinOneLsb)
   }
   EXPECT_GT(observed_cnt, 10);
 }
+
+TEST(SubmapGridTest, CorrelativeWideWindowStripAndIeskfAccuracy)
+{
+  // 构造宽搜索窗（nx > 16, step_g_i == 1）与 >128 束点云，覆盖 ARM64 NEON 16 路水平扫窗与标量路径
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(4242);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 240;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  SubmapConfig sm_cfg;
+  sm_cfg.resolution = 0.05;
+  SubmapGrid grid(0, Pose2(6.0, 5.0, 0.0), sm_cfg);
+  for (int i = 0; i < 6; ++i) {
+    const Pose2 p(6.0 + 0.08 * i, 5.0, 0.0);
+    grid.insertScan(p, sim::make_scan(wh, p, scfg, rng));
+  }
+
+  const Pose2 gt(6.40, 5.05, 0.08);
+  const Scan scan = sim::make_scan(wh, gt, scfg, rng);
+
+  // 1) 宽窗 Correlative（window_lin=1.0m, step_lin=0.05m => nx=20 >= 16）
+  MatchOptions opt;
+  opt.window_lin = 1.0;
+  opt.step_lin = 0.05;
+  opt.window_ang = 0.25;
+  opt.step_ang = 0.05;
+  const Pose2 coarse_prior(gt.x + 0.45, gt.y - 0.35, wrap_angle(gt.theta - 0.12));
+  const MatchResult mr = grid.matchScan(coarse_prior, scan, opt);
+  EXPECT_TRUE(mr.valid);
+  EXPECT_LT(std::hypot(mr.pose.x - gt.x, mr.pose.y - gt.y), 0.06);
+  EXPECT_LT(std::abs(wrap_angle(mr.pose.theta - gt.theta)), 0.04);
+
+  // 2) IESKF 4D 迭代更新（对称上三角 Hessian 累加与 NEON 4 路变换）
+  Eigen::Matrix4d P4 = Eigen::Matrix4d::Identity();
+  P4(0, 0) = 0.09;
+  P4(1, 1) = 0.09;
+  P4(2, 2) = 0.04;
+  P4(3, 3) = 1e-3;
+  const Pose2 ieskf_prior(gt.x + 0.06, gt.y - 0.05, wrap_angle(gt.theta + 0.04));
+  const auto ir = grid.matchScanIeskf(ieskf_prior, P4, scan, opt);
+  EXPECT_TRUE(ir.match.valid);
+  EXPECT_TRUE(ir.converged);
+  EXPECT_LT(std::hypot(ir.match.pose.x - gt.x, ir.match.pose.y - gt.y), 0.04);
+  EXPECT_LT(std::abs(wrap_angle(ir.match.pose.theta - gt.theta)), 0.03);
+}

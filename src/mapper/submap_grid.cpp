@@ -17,6 +17,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <limits>
 
 #include "scan_slam/common/thread_utils.hpp"
@@ -848,6 +852,86 @@ Pose2 correlative_window_search_u8(
         const float dy_f = static_cast<float>(iy) * step_g_f;
 
         for (int ix = -nx; ix <= nx; ++ix) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+          // ARM64 NEON 16 路水平连续扫窗：step_g_i == 1 时同一光束跨 16 个连续 ix 的
+          // prob_u8 字节在内存中 100% 连续，单条 vld1q_u8 + vceqq_u8/vbslq_u8 完成无分支查表累加
+          if (int_step && step_g_i == 1 && ix + 15 <= nx &&
+            min_gx + ix >= 0 && max_gx + ix + 15 < width &&
+            min_gy + dy_g >= 0 && max_gy + dy_g < height) {
+            std::array<double, 16> dist_pens{};
+            double min_pen = std::numeric_limits<double>::infinity();
+            for (int k = 0; k < 16; ++k) {
+              const double dx_p_k = (center.x + (ix + k) * slin) - prior.x;
+              const double dp_k = dy_pen + pen_w * (dx_p_k * dx_p_k) * inv_wlin2;
+              dist_pens[static_cast<std::size_t>(k)] = dp_k;
+              if (dp_k < min_pen) {
+                min_pen = dp_k;
+              }
+            }
+            const double min_req = best_score + min_pen;
+            const std::uint32_t strip_min_sum = (min_req > 0.0) ?
+              static_cast<std::uint32_t>(std::floor(min_req * n255_d)) : 0u;
+            if (strip_min_sum < static_cast<std::uint32_t>(n_pts) * 254u) {
+              const std::uint8_t * const base =
+                p8 + static_cast<std::ptrdiff_t>(dy_g) * width + ix;
+              const uint8x16_t v255 = vdupq_n_u8(255u);
+              const uint8x16_t v25 = vdupq_n_u8(25u);
+              uint32x4_t s0 = vdupq_n_u32(0u);
+              uint32x4_t s1 = vdupq_n_u32(0u);
+              uint32x4_t s2 = vdupq_n_u32(0u);
+              uint32x4_t s3 = vdupq_n_u32(0u);
+              bool strip_pruned = false;
+              for (int blk = 0; blk < n_pts; blk += 64) {
+                const int blk_end = std::min(n_pts, blk + 64);
+                uint16x8_t acc_lo = vdupq_n_u16(0u);
+                uint16x8_t acc_hi = vdupq_n_u16(0u);
+                for (int i = blk; i < blk_end; ++i) {
+                  const uint8x16_t raw = vld1q_u8(base + offs_ptr[i]);
+                  const uint8x16_t mapped = vbslq_u8(vceqq_u8(raw, v255), v25, raw);
+                  acc_lo = vaddw_u8(acc_lo, vget_low_u8(mapped));
+                  acc_hi = vaddw_u8(acc_hi, vget_high_u8(mapped));
+                }
+                s0 = vaddw_u16(s0, vget_low_u16(acc_lo));
+                s1 = vaddw_u16(s1, vget_high_u16(acc_lo));
+                s2 = vaddw_u16(s2, vget_low_u16(acc_hi));
+                s3 = vaddw_u16(s3, vget_high_u16(acc_hi));
+                if (strip_min_sum > 0u && blk_end < n_pts) {
+                  const uint32x4_t vmax4 = vmaxq_u32(vmaxq_u32(s0, s1), vmaxq_u32(s2, s3));
+#if defined(__aarch64__)
+                  const std::uint32_t max_lane = vmaxvq_u32(vmax4);
+#else
+                  uint32x2_t vmax2 = vmax_u32(vget_low_u32(vmax4), vget_high_u32(vmax4));
+                  vmax2 = vpmax_u32(vmax2, vmax2);
+                  const std::uint32_t max_lane = vget_lane_u32(vmax2, 0);
+#endif
+                  if (max_lane + static_cast<std::uint32_t>(n_pts - blk_end) * 254u <=
+                    strip_min_sum) {
+                    strip_pruned = true;
+                    break;
+                  }
+                }
+              }
+              if (!strip_pruned) {
+                std::array<std::uint32_t, 16> sums{};
+                vst1q_u32(sums.data(), s0);
+                vst1q_u32(sums.data() + 4, s1);
+                vst1q_u32(sums.data() + 8, s2);
+                vst1q_u32(sums.data() + 12, s3);
+                for (int k = 0; k < 16; ++k) {
+                  const double avg_p =
+                    static_cast<double>(sums[static_cast<std::size_t>(k)]) * inv_n255 -
+                    dist_pens[static_cast<std::size_t>(k)];
+                  if (avg_p > best_score) {
+                    best_score = avg_p;
+                    local_best = Pose2(center.x + (ix + k) * slin, wy_base, th);
+                  }
+                }
+              }
+            }
+            ix += 15;
+            continue;
+          }
+#endif
           const double wx_base = center.x + ix * slin;
           const double dx_p = wx_base - prior.x;
           const double dist_pen = dy_pen + pen_w * (dx_p * dx_p) * inv_wlin2;
@@ -1339,50 +1423,111 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
   Eigen::Matrix4d last_A = P_inv;
   int valid_iters = 0;
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+  thread_local std::vector<float> px_buf;
+  thread_local std::vector<float> py_buf;
+  const std::size_t n_scan = scan.points.size();
+  px_buf.resize(n_scan);
+  py_buf.resize(n_scan);
+  for (std::size_t i = 0; i < n_scan; ++i) {
+    px_buf[i] = static_cast<float>(scan.points[i].x());
+    py_buf[i] = static_cast<float>(scan.points[i].y());
+  }
+#endif
+
   for (int iter = 0; iter < max_iters; ++iter) {
     const double c = std::cos(cur.theta);
     const double s = std::sin(cur.theta);
-    Eigen::Matrix3d H_lidar = Eigen::Matrix3d::Zero();
-    Eigen::Vector3d b_lidar = Eigen::Vector3d::Zero();
+    double h00 = 0.0, h01 = 0.0, h02 = 0.0;
+    double h11 = 0.0, h12 = 0.0, h22 = 0.0;
+    double b0 = 0.0, b1 = 0.0, b2 = 0.0;
     int used_pts = 0;
 
+    auto accum_beam = [&](double rx, double ry, double wx, double wy) {
+        double d = 0.0;
+        Eigen::Vector2d grad;
+        if (!tsdfAtWorld(wx, wy, d, &grad)) {
+          return;
+        }
+        const double ad = std::abs(d);
+        if (ad >= 0.98 * tau) {
+          return;
+        }
+        double w = (ad <= tsdf_huber) ? 1.0 : (tsdf_huber / ad);
+        if (has_p8) {
+          const int cix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+          const int ciy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+          if (static_cast<unsigned>(cix) < static_cast<unsigned>(width_) &&
+            static_cast<unsigned>(ciy) < static_cast<unsigned>(height_))
+          {
+            const std::uint8_t pv = p8[static_cast<std::size_t>(ciy) * width_ + cix];
+            if (pv != 255u && pv <= 31u) {
+              w *= 0.25;
+            }
+          }
+        }
+        const double j0 = grad.x();
+        const double j1 = grad.y();
+        const double j2 = -j0 * ry + j1 * rx;
+        const double wj0 = w * j0;
+        const double wj1 = w * j1;
+        const double wj2 = w * j2;
+        h00 += wj0 * j0;
+        h01 += wj0 * j1;
+        h02 += wj0 * j2;
+        h11 += wj1 * j1;
+        h12 += wj1 * j2;
+        h22 += wj2 * j2;
+        b0 += wj0 * d;
+        b1 += wj1 * d;
+        b2 += wj2 * d;
+        ++used_pts;
+      };
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t vc = vdupq_n_f32(static_cast<float>(c));
+    const float32x4_t vs = vdupq_n_f32(static_cast<float>(s));
+    const float32x4_t vcx = vdupq_n_f32(static_cast<float>(cur.x));
+    const float32x4_t vcy = vdupq_n_f32(static_cast<float>(cur.y));
+    std::size_t i = 0;
+    for (; i + 4u <= n_scan; i += 4u) {
+      const float32x4_t vpx = vld1q_f32(px_buf.data() + i);
+      const float32x4_t vpy = vld1q_f32(py_buf.data() + i);
+      const float32x4_t vrx = vsubq_f32(vmulq_f32(vc, vpx), vmulq_f32(vs, vpy));
+      const float32x4_t vry = vaddq_f32(vmulq_f32(vs, vpx), vmulq_f32(vc, vpy));
+      const float32x4_t vwx = vaddq_f32(vcx, vrx);
+      const float32x4_t vwy = vaddq_f32(vcy, vry);
+      std::array<float, 4> rx4{}, ry4{}, wx4{}, wy4{};
+      vst1q_f32(rx4.data(), vrx);
+      vst1q_f32(ry4.data(), vry);
+      vst1q_f32(wx4.data(), vwx);
+      vst1q_f32(wy4.data(), vwy);
+      for (int k = 0; k < 4; ++k) {
+        accum_beam(
+          static_cast<double>(rx4[static_cast<std::size_t>(k)]),
+          static_cast<double>(ry4[static_cast<std::size_t>(k)]),
+          static_cast<double>(wx4[static_cast<std::size_t>(k)]),
+          static_cast<double>(wy4[static_cast<std::size_t>(k)]));
+      }
+    }
+    for (; i < n_scan; ++i) {
+      const auto & pt = scan.points[i];
+      const double rx = c * pt.x() - s * pt.y();
+      const double ry = s * pt.x() + c * pt.y();
+      accum_beam(rx, ry, cur.x + rx, cur.y + ry);
+    }
+#else
     for (const auto & pt : scan.points) {
       const double rx = c * pt.x() - s * pt.y();
       const double ry = s * pt.x() + c * pt.y();
-      const double wx = cur.x + rx;
-      const double wy = cur.y + ry;
-
-      double d = 0.0;
-      Eigen::Vector2d grad;
-      if (!tsdfAtWorld(wx, wy, d, &grad)) {
-        continue;
-      }
-      if (std::abs(d) >= 0.98 * tau) {
-        continue;
-      }
-      const double ad = std::abs(d);
-      double w = (ad <= tsdf_huber) ? 1.0 : (tsdf_huber / ad);
-      if (has_p8) {
-        const int cix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
-        const int ciy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
-        if (static_cast<unsigned>(cix) < static_cast<unsigned>(width_) &&
-          static_cast<unsigned>(ciy) < static_cast<unsigned>(height_))
-        {
-          const std::uint8_t pv = p8[static_cast<std::size_t>(ciy) * width_ + cix];
-          if (pv != 255u && pv <= 31u) {
-            w *= 0.25;
-          }
-        }
-      }
-
-      Eigen::RowVector3d J;
-      J(0) = grad.x();
-      J(1) = grad.y();
-      J(2) = -grad.x() * ry + grad.y() * rx;
-      H_lidar.noalias() += w * (J.transpose() * J);
-      b_lidar.noalias() += w * J.transpose() * d;
-      ++used_pts;
+      accum_beam(rx, ry, cur.x + rx, cur.y + ry);
     }
+#endif
+    Eigen::Matrix3d H_lidar;
+    H_lidar << h00, h01, h02,
+      h01, h11, h12,
+      h02, h12, h22;
+    Eigen::Vector3d b_lidar(b0, b1, b2);
 
     if (used_pts < 12) {
       return out;

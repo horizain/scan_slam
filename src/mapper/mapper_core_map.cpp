@@ -17,6 +17,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <cstring>
 #include <utility>
 
@@ -213,10 +217,26 @@ void accumulate_item_into_region(
     return;
   }
 
+  // 预计算无分支加权 LUT（255 未知格映射为 0.0f，消除内层循环全部条件分支）
+  std::array<float, 256> u8_to_wlo{};
+  std::array<float, 256> u8_to_w{};
+  for (std::size_t v = 0; v < 255u; ++v) {
+    const float lo_v = u8_to_lo[v];
+    // 适度提高已确认占据子图的融合权重，防止早期远距/漂移白区子图把后发现的墙体稀释为自由区
+    const float w_v = (lo_v >= lo_occ) ? 1.5f : 1.0f;
+    u8_to_wlo[v] = lo_v * w_v;
+    u8_to_w[v] = w_v;
+  }
+  u8_to_wlo[255] = 0.0f;
+  u8_to_w[255] = 0.0f;
+
   const double c = std::cos(it.w2sm.theta);
   const double sn = std::sin(it.w2sm.theta);
   const double step_sx = c * res * it.s_inv_res;
   const double step_sy = sn * res * it.s_inv_res;
+  const unsigned sw_u = static_cast<unsigned>(it.sw);
+  const unsigned sh_u = static_cast<unsigned>(it.sh);
+  const std::size_t sw_sz = static_cast<std::size_t>(it.sw);
 
   for (int gy = gy0; gy <= gy1; ++gy) {
     const double wy = oy + (static_cast<double>(gy) + 0.5) * res;
@@ -225,22 +245,52 @@ void accumulate_item_into_region(
     double sy_f = (it.w2sm.y + sn * wx0 + c * wy - it.s_oy) * it.s_inv_res;
     const std::size_t local_row =
       static_cast<std::size_t>(gy - reg_y0) * static_cast<std::size_t>(reg_w);
-    for (int gx = gx0; gx <= gx1; ++gx) {
+    int gx = gx0;
+#if defined(__aarch64__)
+    static constexpr std::array<float, 4> kIdx4{0.0f, 1.0f, 2.0f, 3.0f};
+    const float32x4_t v_idx = vld1q_f32(kIdx4.data());
+    const float32x4_t v_step_sx = vdupq_n_f32(static_cast<float>(step_sx));
+    const float32x4_t v_step_sy = vdupq_n_f32(static_cast<float>(step_sy));
+    const float32x4_t v_off_sx = vmulq_f32(v_idx, v_step_sx);
+    const float32x4_t v_off_sy = vmulq_f32(v_idx, v_step_sy);
+    for (; gx + 3 <= gx1; gx += 4) {
+      const float32x4_t vsx = vaddq_f32(vdupq_n_f32(static_cast<float>(sx_f)), v_off_sx);
+      const float32x4_t vsy = vaddq_f32(vdupq_n_f32(static_cast<float>(sy_f)), v_off_sy);
+      const int32x4_t isx = vcvtq_s32_f32(vrndmq_f32(vsx));
+      const int32x4_t isy = vcvtq_s32_f32(vrndmq_f32(vsy));
+      std::array<std::int32_t, 4> sx4{}, sy4{};
+      vst1q_s32(sx4.data(), isx);
+      vst1q_s32(sy4.data(), isy);
+      std::array<float, 4> wlo4{0.0f, 0.0f, 0.0f, 0.0f};
+      std::array<float, 4> w4{0.0f, 0.0f, 0.0f, 0.0f};
+      for (int k = 0; k < 4; ++k) {
+        const unsigned ux = static_cast<unsigned>(sx4[static_cast<std::size_t>(k)]);
+        const unsigned uy = static_cast<unsigned>(sy4[static_cast<std::size_t>(k)]);
+        if (ux < sw_u && uy < sh_u) {
+          const std::uint8_t v = it.p8[static_cast<std::size_t>(uy) * sw_sz + ux];
+          wlo4[static_cast<std::size_t>(k)] = u8_to_wlo[v];
+          w4[static_cast<std::size_t>(k)] = u8_to_w[v];
+        }
+      }
+      const std::size_t local_idx = local_row + static_cast<std::size_t>(gx - reg_x0);
+      vst1q_f32(
+        sum_lo.data() + local_idx,
+        vaddq_f32(vld1q_f32(sum_lo.data() + local_idx), vld1q_f32(wlo4.data())));
+      vst1q_f32(
+        sum_w.data() + local_idx,
+        vaddq_f32(vld1q_f32(sum_w.data() + local_idx), vld1q_f32(w4.data())));
+      sx_f += 4.0 * step_sx;
+      sy_f += 4.0 * step_sy;
+    }
+#endif
+    for (; gx <= gx1; ++gx) {
       const int sx = static_cast<int>(std::floor(sx_f));
       const int sy = static_cast<int>(std::floor(sy_f));
-      if (static_cast<unsigned>(sx) < static_cast<unsigned>(it.sw) &&
-        static_cast<unsigned>(sy) < static_cast<unsigned>(it.sh))
-      {
-        const std::uint8_t v =
-          it.p8[static_cast<std::size_t>(sy) * static_cast<std::size_t>(it.sw) + sx];
-        if (v != 255u) {
-          const std::size_t local_idx = local_row + static_cast<std::size_t>(gx - reg_x0);
-          const float lo_v = u8_to_lo[v];
-          // 适度提高已确认占据子图的融合权重，防止早期远距/漂移白区子图把后发现的墙体稀释为自由区
-          const float w_v = (lo_v >= lo_occ) ? 1.5f : 1.0f;
-          sum_lo[local_idx] += lo_v * w_v;
-          sum_w[local_idx] += w_v;
-        }
+      if (static_cast<unsigned>(sx) < sw_u && static_cast<unsigned>(sy) < sh_u) {
+        const std::uint8_t v = it.p8[static_cast<std::size_t>(sy) * sw_sz + sx];
+        const std::size_t local_idx = local_row + static_cast<std::size_t>(gx - reg_x0);
+        sum_lo[local_idx] += u8_to_wlo[v];
+        sum_w[local_idx] += u8_to_w[v];
       }
       sx_f += step_sx;
       sy_f += step_sy;
