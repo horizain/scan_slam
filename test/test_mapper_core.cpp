@@ -1595,3 +1595,138 @@ TEST(MapperCoreTest, ContinuousTimeSlidingWindowJointlyOptimizesScansImuAndWheel
     Pose2(0.08, 0.0, 0.06), true, kVx, 0.0, kWz, imus, out_scan));
   EXPECT_EQ(out_scan.points.size(), win[1].raw_scan.points.size());
 }
+
+TEST(MapperCoreTest, IncrementalLoopGraphSyncAndLosslessCoalescing)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(2027);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  MapperConfig cfg;
+  cfg.async_loop_closure = true;
+  cfg.enable_loop_closure = true;
+  cfg.enable_global_loop_fallback = true;
+  cfg.submap_num_scans = 6;
+  cfg.loop_min_submap_gap = 1;
+  cfg.loop_search_radius_m = 25.0;
+  cfg.keyframe_dist_m = 0.15;
+
+  MapperCore mapper(cfg);
+  Pose2 gt(4.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 20; ++i) {
+    if (i > 0) {
+      gt = gt * Pose2(0.22, 0.0, 0.0);
+      odom = odom * Pose2(0.22, 0.0, 0.0);
+    }
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, gt, scfg, rng), odom);
+  }
+  ASSERT_GE(mapper.numFinishedSubmaps(), 2u);
+  const int kf1 = static_cast<int>(mapper.numKeyframes()) - 1;
+
+  // 首次增量导出应为 full_reset，且不拷贝完整 graph_snapshot
+  LoopJob j1;
+  ASSERT_TRUE(mapper.buildLoopJob(kf1, j1, /*allow_global_fallback=*/false, true));
+  EXPECT_TRUE(j1.has_graph_delta);
+  EXPECT_TRUE(j1.graph_delta.full_reset);
+  EXPECT_EQ(j1.graph_delta.base_node_count, 0u);
+  EXPECT_EQ(j1.graph_delta.added_nodes.size(), mapper.poseGraph().numNodes());
+  EXPECT_EQ(j1.graph_delta.added_edges.size(), mapper.poseGraph().numEdges());
+  EXPECT_EQ(j1.graph_snapshot.numNodes(), 0u);
+  // 非全局兜底帧应跳过描述子相似度计算
+  for (const auto & c : j1.candidates) {
+    EXPECT_DOUBLE_EQ(c.descriptor_sim, 0.0);
+  }
+
+  const std::size_t prev_nodes = mapper.poseGraph().numNodes();
+  const std::size_t prev_edges = mapper.poseGraph().numEdges();
+  for (int i = 20; i < 24; ++i) {
+    gt = gt * Pose2(0.22, 0.0, 0.0);
+    odom = odom * Pose2(0.22, 0.0, 0.0);
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, gt, scfg, rng), odom);
+  }
+  const int kf2 = static_cast<int>(mapper.numKeyframes()) - 1;
+
+  // 后续导出应仅发送新增节点与边增量
+  LoopJob j2;
+  ASSERT_TRUE(mapper.buildLoopJob(kf2, j2, /*allow_global_fallback=*/true, true));
+  EXPECT_TRUE(j2.has_graph_delta);
+  EXPECT_FALSE(j2.graph_delta.full_reset);
+  EXPECT_EQ(j2.graph_delta.base_node_count, prev_nodes);
+  EXPECT_EQ(j2.graph_delta.base_edge_count, prev_edges);
+  EXPECT_EQ(j2.graph_delta.added_nodes.size(), mapper.poseGraph().numNodes() - prev_nodes);
+  EXPECT_EQ(j2.graph_delta.added_edges.size(), mapper.poseGraph().numEdges() - prev_edges);
+  EXPECT_EQ(j2.graph_snapshot.numNodes(), 0u);
+
+  // 连续投递到 AsyncLoopWorker 验证 Latest-Only 覆盖下增量合并无崩溃且正常完成
+  AsyncLoopWorker worker;
+  worker.submit(std::move(j1));
+  worker.submit(std::move(j2));
+  ASSERT_TRUE(worker.wait_idle(5000));
+  EXPECT_GE(worker.completed_count(), 1u);
+
+  // 位姿图优化后，下一次增量导出应自动触发 full_reset 重新同步镜像
+  (void)mapper.optimizeGraph();
+  LoopJob j3;
+  ASSERT_TRUE(mapper.buildLoopJob(kf2, j3, false, true));
+  EXPECT_TRUE(j3.has_graph_delta);
+  EXPECT_TRUE(j3.graph_delta.full_reset);
+  EXPECT_EQ(j3.graph_delta.added_nodes.size(), mapper.poseGraph().numNodes());
+}
+
+TEST(MapperCoreTest, SecondarySubmapAsyncWriteBitExactEquivalence)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(2028);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  std::vector<Scan> scans;
+  std::vector<Pose2> odoms;
+  Pose2 gt(4.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 24; ++i) {
+    if (i > 0) {
+      gt = gt * Pose2(0.20, 0.0, 0.03);
+      odom = odom * Pose2(0.20, 0.0, 0.03);
+    }
+    scans.push_back(sim::make_scan(wh, gt, scfg, rng));
+    odoms.push_back(odom);
+  }
+
+  MapperConfig cfg_sync;
+  cfg_sync.enable_loop_closure = false;
+  cfg_sync.async_loop_closure = false;
+  cfg_sync.submap_num_scans = 8;
+  cfg_sync.keyframe_dist_m = 0.15;
+
+  MapperConfig cfg_async = cfg_sync;
+  cfg_async.async_loop_closure = true;
+
+  MapperCore m_sync(cfg_sync);
+  MapperCore m_async(cfg_async);
+  for (std::size_t i = 0; i < scans.size(); ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    (void)m_sync.processScan(t, scans[i], odoms[i]);
+    (void)m_async.processScan(t, scans[i], odoms[i]);
+  }
+
+  EXPECT_EQ(m_sync.numFinishedSubmaps(), m_async.numFinishedSubmaps());
+  EXPECT_GE(m_async.numFinishedSubmaps(), 2u);
+  EXPECT_NEAR(m_sync.currentPose().x, m_async.currentPose().x, 1e-12);
+  EXPECT_NEAR(m_sync.currentPose().y, m_async.currentPose().y, 1e-12);
+  EXPECT_NEAR(m_sync.currentPose().theta, m_async.currentPose().theta, 1e-12);
+
+  const OccupancyGrid g_sync = m_sync.buildGlobalMap(false);
+  const OccupancyGrid g_async = m_async.buildGlobalMap(false);
+  ASSERT_EQ(g_sync.width, g_async.width);
+  ASSERT_EQ(g_sync.height, g_async.height);
+  EXPECT_EQ(g_sync.cells, g_async.cells);
+}

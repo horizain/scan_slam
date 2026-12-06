@@ -41,6 +41,7 @@ AsyncLoopWorker::~AsyncLoopWorker()
     std::lock_guard<std::mutex> lk(mtx_);
     stop_ = true;
     has_pending_ = false;
+    pending_graph_deltas_.clear();
     pending_builds_.clear();
   }
   job_cv_.notify_all();
@@ -138,7 +139,8 @@ bool AsyncLoopWorker::isWellConditionedCov(const Cov3 & cov, double max_eig)
 LoopWorkerResult AsyncLoopWorker::evaluateJob(
   const LoopJob & job,
   const Matcher & local_matcher,
-  const Matcher & fine_matcher)
+  const Matcher & fine_matcher,
+  const PoseGraph2D * external_graph)
 {
   const auto t0 = std::chrono::steady_clock::now();
   const ThreadCpuTimer cpu_timer;
@@ -598,15 +600,18 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
 
   // 命中闭环且启用异步图优化时，按残差与批次决定立即求解或合并延后：
   // 全局闭环 / 大残差闭环立即拉回，小残差局部闭环累计满批次后统一优化，降低求解与底图缓存失效频次。
-  if (res.found && job.run_async_opt && job.graph_snapshot.numNodes() >= 2u) {
+  const PoseGraph2D & opt_graph =
+    (external_graph != nullptr && external_graph->numNodes() >= 2u) ?
+    *external_graph : job.graph_snapshot;
+  if (res.found && job.run_async_opt && opt_graph.numNodes() >= 2u) {
     bool should_opt = res.used_global_fallback;
     if (!should_opt &&
       res.edge.from_id >= 0 && res.edge.to_id >= 0 &&
-      static_cast<std::size_t>(res.edge.from_id) < job.graph_snapshot.numNodes() &&
-      static_cast<std::size_t>(res.edge.to_id) < job.graph_snapshot.numNodes())
+      static_cast<std::size_t>(res.edge.from_id) < opt_graph.numNodes() &&
+      static_cast<std::size_t>(res.edge.to_id) < opt_graph.numNodes())
     {
-      const Pose2 pi = job.graph_snapshot.nodePose(res.edge.from_id);
-      const Pose2 pj = job.graph_snapshot.nodePose(res.edge.to_id);
+      const Pose2 pi = opt_graph.nodePose(res.edge.from_id);
+      const Pose2 pj = opt_graph.nodePose(res.edge.to_id);
       const Pose2 pred = pi.inverse() * pj;
       const Pose2 innov = res.edge.measurement.inverse() * pred;
       const bool large_residual =
@@ -620,7 +625,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
 
     if (should_opt) {
-      PoseGraph2D g = job.graph_snapshot;
+      PoseGraph2D g = opt_graph;
       g.addEdge(res.edge);
       // 后台异步闭环仅回传优化位姿，关闭联合标定附加 3 维稠密边与回代方差计算
       PoseGraphOptions precheck_opt = job.graph_opt;
@@ -659,6 +664,14 @@ std::uint64_t AsyncLoopWorker::submit(LoopJob job)
     std::lock_guard<std::mutex> lk(mtx_);
     if (has_pending_) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // 无损合并位姿图增量：即使 Latest-Only 覆盖旧闭环检测任务，也不丢失任何历史节点或边增量
+    if (job.has_graph_delta) {
+      if (job.graph_delta.full_reset) {
+        pending_graph_deltas_.clear();
+      }
+      pending_graph_deltas_.push_back(std::move(job.graph_delta));
+      job.has_graph_delta = false;
     }
     id = next_id_++;
     job.request_id = id;
@@ -702,6 +715,8 @@ void AsyncLoopWorker::invalidate()
       dropped_.fetch_add(1, std::memory_order_relaxed);
       has_pending_ = false;
     }
+    pending_graph_deltas_.clear();
+    worker_graph_reset_pending_ = true;
     pending_builds_.clear();
     results_.clear();
     last_cpu_us_.store(0u, std::memory_order_release);
@@ -715,6 +730,9 @@ void AsyncLoopWorker::worker_loop()
 
   auto fine = std::make_shared<FieldGnMatcher>();
   ComposedMatcher local_matcher(std::make_shared<CorrelativeMatcher>(), fine);
+  PoseGraph2D worker_graph;
+  std::uint64_t worker_graph_epoch = 0;
+  bool worker_graph_valid = false;
 
   bool prefer_loop_next = false;
   while (true) {
@@ -722,11 +740,17 @@ void AsyncLoopWorker::worker_loop()
     PendingSubmapBuild build_item;
     std::uint64_t build_epoch = 0;
     LoopJob job;
+    std::deque<GraphSyncDelta> graph_deltas;
+    bool reset_worker_graph = false;
     {
       std::unique_lock<std::mutex> lk(mtx_);
       job_cv_.wait(lk, [&]() {return stop_ || !pending_builds_.empty() || has_pending_;});
       if (stop_) {
         break;
+      }
+      if (worker_graph_reset_pending_) {
+        reset_worker_graph = true;
+        worker_graph_reset_pending_ = false;
       }
       const bool take_loop = has_pending_ && (pending_builds_.empty() || prefer_loop_next);
       if (!take_loop && !pending_builds_.empty()) {
@@ -738,10 +762,37 @@ void AsyncLoopWorker::worker_loop()
       } else {
         job = std::move(pending_job_);
         has_pending_ = false;
+        graph_deltas.swap(pending_graph_deltas_);
         prefer_loop_next = false;
       }
       running_ = true;
       busy_.store(true, std::memory_order_release);
+    }
+
+    if (reset_worker_graph) {
+      worker_graph.clear();
+      worker_graph_valid = false;
+    }
+    for (const auto & delta : graph_deltas) {
+      if (delta.full_reset) {
+        worker_graph.clear();
+        worker_graph_epoch = delta.graph_epoch;
+        worker_graph_valid = true;
+      } else if (!worker_graph_valid ||
+        delta.graph_epoch != worker_graph_epoch ||
+        worker_graph.numNodes() != delta.base_node_count ||
+        worker_graph.numEdges() != delta.base_edge_count)
+      {
+        worker_graph.clear();
+        worker_graph_valid = false;
+        continue;
+      }
+      for (const auto & nd : delta.added_nodes) {
+        (void)worker_graph.addNode(nd.pose, nd.fixed);
+      }
+      for (const auto & ed : delta.added_edges) {
+        worker_graph.addEdge(ed);
+      }
     }
 
     LoopWorkerResult res;
@@ -766,7 +817,9 @@ void AsyncLoopWorker::worker_loop()
       }
       completed_.fetch_add(1, std::memory_order_relaxed);
     } else {
-      res = evaluateJob(job, local_matcher, *fine);
+      const PoseGraph2D * ext_graph =
+        (worker_graph_valid && worker_graph.numNodes() >= 2u) ? &worker_graph : nullptr;
+      res = evaluateJob(job, local_matcher, *fine, ext_graph);
       last_cpu_us_.store(
         static_cast<std::uint64_t>(std::max(0.0, res.cpu_ms * 1e3)),
         std::memory_order_release);

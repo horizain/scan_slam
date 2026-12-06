@@ -157,6 +157,7 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
       all_sms.push_back(&sm);
     }
   }
+  flushSecondarySubmapWriter();
   for (const auto & sm : active_submaps_) {
     if (sm.grid && !sm.grid->empty()) {
       all_sms.push_back(&sm);
