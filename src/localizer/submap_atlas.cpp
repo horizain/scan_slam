@@ -1,0 +1,367 @@
+// Copyright 2026 horizain
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "scan_slam/localizer/submap_atlas.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <utility>
+
+#include "scan_slam/mapper/mapper_core.hpp"
+#include "scan_slam/mapper/pose_graph_2d.hpp"
+
+namespace sloc
+{
+
+namespace
+{
+
+constexpr char kAtlasSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
+constexpr std::uint32_t kAtlasSsmapMinVer = 1u;
+constexpr std::uint32_t kAtlasSsmapMaxVer = 2u;
+
+std::uint32_t atlas_fnv1a(std::uint32_t hash, const void * data, std::size_t n)
+{
+  const auto * bytes = static_cast<const std::uint8_t *>(data);
+  for (std::size_t i = 0; i < n; ++i) {
+    hash ^= static_cast<std::uint32_t>(bytes[i]);
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+template<typename T>
+bool atlas_read_pod(std::istream & is, T & v, std::uint32_t & crc)
+{
+  if (!is.read(reinterpret_cast<char *>(&v), sizeof(T))) {
+    return false;
+  }
+  crc = atlas_fnv1a(crc, &v, sizeof(T));
+  return true;
+}
+
+}  // namespace
+
+std::int64_t SubmapAtlas::bucketKey(int bx, int by)
+{
+  return (static_cast<std::int64_t>(bx) << 32) ^
+         static_cast<std::int64_t>(static_cast<std::uint32_t>(by));
+}
+
+void SubmapAtlas::buildSpatialHash()
+{
+  spatial_hash_.clear();
+  id_to_idx_.clear();
+  for (std::size_t i = 0; i < submaps_.size(); ++i) {
+    const auto & sm = submaps_[i];
+    id_to_idx_[sm.id] = i;
+    const int bx = static_cast<int>(std::floor(sm.center_world.x() / spatial_cell_size_m_));
+    const int by = static_cast<int>(std::floor(sm.center_world.y() / spatial_cell_size_m_));
+    spatial_hash_[bucketKey(bx, by)].push_back(i);
+  }
+}
+
+std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
+  const std::string & ssmap_path,
+  std::string & err,
+  bool build_bev_index)
+{
+  std::ifstream ifs(ssmap_path, std::ios::binary);
+  if (!ifs) {
+    err = "SubmapAtlas::loadFromSsmap: cannot open file";
+    return nullptr;
+  }
+
+  char magic[8]{};
+  if (!ifs.read(magic, sizeof(magic)) ||
+    std::memcmp(magic, kAtlasSsmapMagic, sizeof(magic)) != 0)
+  {
+    err = "SubmapAtlas::loadFromSsmap: invalid magic header";
+    return nullptr;
+  }
+  std::uint32_t crc = atlas_fnv1a(2166136261u, magic, sizeof(magic));
+
+  std::uint32_t ver = 0u;
+  double res = 0.05;
+  std::int32_t next_sm_id = 0;
+  std::uint32_t n_nodes = 0u;
+  std::uint32_t n_edges = 0u;
+  std::uint32_t n_sms = 0u;
+  if (!atlas_read_pod(ifs, ver, crc) ||
+    ver < kAtlasSsmapMinVer || ver > kAtlasSsmapMaxVer ||
+    !atlas_read_pod(ifs, res, crc) || res <= 0.0 ||
+    !atlas_read_pod(ifs, next_sm_id, crc) ||
+    !atlas_read_pod(ifs, n_nodes, crc) || n_nodes == 0u ||
+    !atlas_read_pod(ifs, n_edges, crc) ||
+    !atlas_read_pod(ifs, n_sms, crc) || n_sms == 0u)
+  {
+    err = "SubmapAtlas::loadFromSsmap: invalid header fields";
+    return nullptr;
+  }
+  (void)next_sm_id;
+
+  std::vector<Pose2> node_poses;
+  node_poses.reserve(n_nodes);
+  for (std::uint32_t i = 0; i < n_nodes; ++i) {
+    double x = 0.0, y = 0.0, th = 0.0;
+    std::uint8_t fixed = 0u;
+    if (!atlas_read_pod(ifs, x, crc) || !atlas_read_pod(ifs, y, crc) ||
+      !atlas_read_pod(ifs, th, crc) || !atlas_read_pod(ifs, fixed, crc))
+    {
+      err = "SubmapAtlas::loadFromSsmap: truncated node data";
+      return nullptr;
+    }
+    node_poses.emplace_back(x, y, th);
+  }
+
+  for (std::uint32_t i = 0; i < n_edges; ++i) {
+    std::int32_t fid = 0, tid = 0;
+    double mx = 0.0, my = 0.0, mth = 0.0;
+    std::uint8_t is_loop = 0u;
+    if (!atlas_read_pod(ifs, fid, crc) || !atlas_read_pod(ifs, tid, crc) ||
+      !atlas_read_pod(ifs, mx, crc) || !atlas_read_pod(ifs, my, crc) ||
+      !atlas_read_pod(ifs, mth, crc))
+    {
+      err = "SubmapAtlas::loadFromSsmap: truncated edge data";
+      return nullptr;
+    }
+    for (int k = 0; k < 9; ++k) {
+      double v = 0.0;
+      if (!atlas_read_pod(ifs, v, crc)) {
+        err = "SubmapAtlas::loadFromSsmap: truncated edge info";
+        return nullptr;
+      }
+    }
+    if (!atlas_read_pod(ifs, is_loop, crc)) {
+      err = "SubmapAtlas::loadFromSsmap: truncated edge flag";
+      return nullptr;
+    }
+  }
+
+  auto atlas = std::make_shared<SubmapAtlas>();
+  atlas->resolution_ = res;
+  atlas->submaps_.reserve(n_sms);
+
+  for (std::uint32_t i = 0; i < n_sms; ++i) {
+    std::int32_t sid = 0, akf = 0, w = 0, h = 0, ni = 0;
+    Pose2 ap{};
+    double ox = 0.0, oy = 0.0, sres = 0.05;
+    if (!atlas_read_pod(ifs, sid, crc) || !atlas_read_pod(ifs, akf, crc) ||
+      !atlas_read_pod(ifs, w, crc) || !atlas_read_pod(ifs, h, crc) ||
+      !atlas_read_pod(ifs, ni, crc) ||
+      !atlas_read_pod(ifs, ap.x, crc) || !atlas_read_pod(ifs, ap.y, crc) ||
+      !atlas_read_pod(ifs, ap.theta, crc) ||
+      !atlas_read_pod(ifs, ox, crc) || !atlas_read_pod(ifs, oy, crc) ||
+      !atlas_read_pod(ifs, sres, crc) || w <= 0 || h <= 0 || sres <= 0.0)
+    {
+      err = "SubmapAtlas::loadFromSsmap: truncated submap header";
+      return nullptr;
+    }
+    const std::size_t n_bytes = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    std::vector<std::uint8_t> p8(n_bytes);
+    if (!ifs.read(reinterpret_cast<char *>(p8.data()), static_cast<std::streamsize>(n_bytes))) {
+      err = "SubmapAtlas::loadFromSsmap: truncated submap payload";
+      return nullptr;
+    }
+    crc = atlas_fnv1a(crc, p8.data(), p8.size());
+
+    double tsdf_trunc_m = 0.15;
+    std::vector<std::int8_t> tsdf_i8;
+    if (ver >= 2u) {
+      std::uint32_t tsdf_len = 0u;
+      if (!atlas_read_pod(ifs, tsdf_trunc_m, crc) ||
+        !atlas_read_pod(ifs, tsdf_len, crc) ||
+        (tsdf_len != 0u && tsdf_len != n_bytes))
+      {
+        err = "SubmapAtlas::loadFromSsmap: invalid v2 tsdf header";
+        return nullptr;
+      }
+      if (tsdf_len > 0u) {
+        tsdf_i8.resize(tsdf_len);
+        if (!ifs.read(
+            reinterpret_cast<char *>(tsdf_i8.data()),
+            static_cast<std::streamsize>(tsdf_len)))
+        {
+          err = "SubmapAtlas::loadFromSsmap: truncated v2 tsdf payload";
+          return nullptr;
+        }
+        crc = atlas_fnv1a(crc, tsdf_i8.data(), tsdf_i8.size());
+      }
+    }
+
+    SubmapConfig sc;
+    sc.resolution = sres;
+    sc.tsdf_trunc_m = tsdf_trunc_m;
+    auto grid = SubmapGrid::fromCompressed(
+      sid, ap, sc, w, h, ox, oy, ni,
+      std::move(p8), std::move(tsdf_i8), static_cast<float>(tsdf_trunc_m));
+
+    const Pose2 anchor_opt = (akf >= 0 && static_cast<std::size_t>(akf) < node_poses.size()) ?
+      node_poses[static_cast<std::size_t>(akf)] : ap;
+    const Pose2 sm_to_w = anchor_opt * ap.inverse();
+    const Vec2 c_local = grid->centerWorld();
+    const double cs = std::cos(sm_to_w.theta);
+    const double sn = std::sin(sm_to_w.theta);
+    const Vec2 c_world(
+      sm_to_w.x + cs * c_local.x() - sn * c_local.y(),
+      sm_to_w.y + sn * c_local.x() + cs * c_local.y());
+
+    AtlasSubmap rec;
+    rec.id = sid;
+    rec.anchor_kf_id = akf;
+    rec.anchor_pose_at_creation = ap;
+    rec.sm_to_world = sm_to_w;
+    rec.world_to_sm = sm_to_w.inverse();
+    rec.center_world = c_world;
+    rec.radius_m = 0.5 * std::hypot(
+      static_cast<double>(w) * sres, static_cast<double>(h) * sres);
+    rec.grid = std::move(grid);
+    if (build_bev_index) {
+      atlas->bev_index_.addSubmap(rec.id, *rec.grid);
+    }
+    atlas->submaps_.push_back(std::move(rec));
+  }
+
+  std::uint32_t stored_crc = 0u;
+  if (!ifs.read(reinterpret_cast<char *>(&stored_crc), sizeof(stored_crc)) ||
+    stored_crc != crc)
+  {
+    err = "SubmapAtlas::loadFromSsmap: checksum mismatch";
+    return nullptr;
+  }
+
+  atlas->buildSpatialHash();
+  return atlas;
+}
+
+const AtlasSubmap * SubmapAtlas::findBestSubmap(
+  const Pose2 & world_pose, double max_search_radius_m) const
+{
+  if (submaps_.empty()) {
+    return nullptr;
+  }
+  const int r_cells = std::max(
+    1, static_cast<int>(std::ceil(max_search_radius_m / spatial_cell_size_m_)));
+  const int cx = static_cast<int>(std::floor(world_pose.x / spatial_cell_size_m_));
+  const int cy = static_cast<int>(std::floor(world_pose.y / spatial_cell_size_m_));
+
+  const AtlasSubmap * best_tsdf = nullptr;
+  double best_tsdf_d2 = std::numeric_limits<double>::infinity();
+  const AtlasSubmap * best_any = nullptr;
+  double best_any_d2 = std::numeric_limits<double>::infinity();
+
+  auto consider = [&](const AtlasSubmap & sm) {
+      if (!sm.grid || sm.grid->empty()) {
+        return;
+      }
+      const double dx = world_pose.x - sm.center_world.x();
+      const double dy = world_pose.y - sm.center_world.y();
+      const double d2 = dx * dx + dy * dy;
+      const double max_r = sm.radius_m + 2.0;
+      if (d2 > max_r * max_r) {
+        return;
+      }
+      if (d2 < best_any_d2) {
+        best_any_d2 = d2;
+        best_any = &sm;
+      }
+      if (!sm.grid->quantizedTsdfData().empty() && d2 < best_tsdf_d2) {
+        best_tsdf_d2 = d2;
+        best_tsdf = &sm;
+      }
+    };
+
+  for (int dy = -r_cells; dy <= r_cells; ++dy) {
+    for (int dx = -r_cells; dx <= r_cells; ++dx) {
+      const auto it = spatial_hash_.find(bucketKey(cx + dx, cy + dy));
+      if (it == spatial_hash_.end()) {
+        continue;
+      }
+      for (std::size_t idx : it->second) {
+        consider(submaps_[idx]);
+      }
+    }
+  }
+  if (best_tsdf != nullptr) {
+    return best_tsdf;
+  }
+  if (best_any != nullptr) {
+    return best_any;
+  }
+
+  // 空间哈希窗口外兜底全表扫描（处理超大子图或边界外推）
+  for (const auto & sm : submaps_) {
+    const double dx = world_pose.x - sm.center_world.x();
+    const double dy = world_pose.y - sm.center_world.y();
+    const double d2 = dx * dx + dy * dy;
+    if (d2 < best_any_d2) {
+      best_any_d2 = d2;
+      best_any = &sm;
+    }
+  }
+  return best_any;
+}
+
+const AtlasSubmap * SubmapAtlas::findById(int submap_id) const
+{
+  const auto it = id_to_idx_.find(submap_id);
+  if (it == id_to_idx_.end()) {
+    return nullptr;
+  }
+  return &submaps_[it->second];
+}
+
+OccupancyGrid SubmapAtlas::buildGlobalOccupancyGrid() const
+{
+  GlobalMapSnapshot snap;
+  snap.version = 1u;
+  snap.resolution = std::max(1e-3, resolution_);
+  snap.occ_thresh = 0.65;
+  snap.free_thresh = 0.25;
+  snap.slices.reserve(submaps_.size());
+  for (const auto & sm : submaps_) {
+    if (!sm.grid || sm.grid->empty()) {
+      continue;
+    }
+    GlobalMapSubmapSlice sl;
+    sl.immutable_grid = sm.grid;
+    sl.width = sm.grid->width();
+    sl.height = sm.grid->height();
+    sl.origin_x = sm.grid->originX();
+    sl.origin_y = sm.grid->originY();
+    sl.resolution = sm.grid->resolution();
+    sl.sm_to_world = sm.sm_to_world;
+    snap.slices.push_back(std::move(sl));
+  }
+  return MapperCore::buildGlobalMapFromSnapshot(snap);
+}
+
+std::shared_ptr<MapField> SubmapAtlas::buildGlobalMapField(double sigma_m) const
+{
+  auto occ = std::make_shared<OccupancyGrid>(buildGlobalOccupancyGrid());
+  if (occ->width <= 0 || occ->height <= 0 || occ->cells.empty()) {
+    return nullptr;
+  }
+  auto field = std::make_shared<MapField>();
+  if (!field->build(occ, sigma_m)) {
+    return nullptr;
+  }
+  return field;
+}
+
+}  // namespace sloc

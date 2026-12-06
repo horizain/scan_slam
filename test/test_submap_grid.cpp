@@ -625,3 +625,39 @@ TEST(SubmapGridTest, CorrelativeWideWindowStripAndIeskfAccuracy)
   EXPECT_LT(std::hypot(ir.match.pose.x - gt.x, ir.match.pose.y - gt.y), 0.04);
   EXPECT_LT(std::abs(wrap_angle(ir.match.pose.theta - gt.theta)), 0.03);
 }
+
+TEST(SubmapGridTest, CompressedSubmapSupportsQuantizedTsdfAndIeskf)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(6201);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 200;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  SubmapConfig sm_cfg;
+  sm_cfg.resolution = 0.05;
+  SubmapGrid grid(0, Pose2(6.0, 5.0, 0.0), sm_cfg);
+  for (int i = 0; i < 6; ++i) {
+    const Pose2 p(6.0 + 0.08 * i, 5.0, 0.0);
+    grid.insertScan(p, sim::make_scan(wh, p, scfg, rng));
+  }
+  auto comp = grid.createCompressedCopy();
+  ASSERT_TRUE(comp != nullptr);
+  ASSERT_FALSE(comp->quantizedTsdfData().empty());
+
+  const Pose2 gt(6.35, 5.05, 0.05);
+  const Scan scan = sim::make_scan(wh, gt, scfg, rng);
+  Eigen::Matrix4d P4 = Eigen::Matrix4d::Identity();
+  P4(0, 0) = 0.09;
+  P4(1, 1) = 0.09;
+  P4(2, 2) = 0.04;
+  P4(3, 3) = 1e-3;
+  MatchOptions opt;
+  const Pose2 prior(gt.x + 0.06, gt.y - 0.05, wrap_angle(gt.theta + 0.04));
+  const auto ir = comp->matchScanIeskf(prior, P4, scan, opt);
+  EXPECT_TRUE(ir.match.valid);
+  EXPECT_TRUE(ir.converged);
+  EXPECT_LT(std::hypot(ir.match.pose.x - gt.x, ir.match.pose.y - gt.y), 0.05);
+  EXPECT_LT(std::abs(wrap_angle(ir.match.pose.theta - gt.theta)), 0.03);
+}

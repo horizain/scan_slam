@@ -79,7 +79,9 @@ public:
     double origin_x,
     double origin_y,
     int num_inserts,
-    std::vector<std::uint8_t> prob_u8);
+    std::vector<std::uint8_t> prob_u8,
+    std::vector<std::int8_t> tsdf_i8 = {},
+    float tsdf_trunc_m = 0.15f);
 
   int id() const {return id_;}
   const Pose2 & anchorPose() const {return anchor_pose_;}

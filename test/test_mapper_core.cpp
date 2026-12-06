@@ -23,6 +23,7 @@
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/sim_world.hpp"
 #include "scan_slam/localizer/localizer_core.hpp"
+#include "scan_slam/localizer/submap_atlas.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
 
 using namespace sloc;  // NOLINT
@@ -1797,4 +1798,47 @@ TEST(MapperCoreTest, AsyncSubmapFreezeOffloadsCompressAndBevToLoopWorker)
   EXPECT_TRUE(saw_freeze);
   (void)mapper.applyAsyncLoopResults(results);
   EXPECT_GE(mapper.numCachedLoopFields(), 1u);
+}
+
+TEST(MapperCoreTest, SsmapV2PreservesQuantizedTsdfAndLoadsIntoSubmapAtlas)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(6202);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  MapperConfig cfg;
+  cfg.enable_loop_closure = false;
+  cfg.submap_num_scans = 6;
+  cfg.keyframe_dist_m = 0.15;
+  MapperCore mapper(cfg);
+
+  Pose2 gt(4.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 16; ++i) {
+    if (i > 0) {
+      gt = gt * Pose2(0.22, 0.0, 0.02);
+      odom = odom * Pose2(0.22, 0.0, 0.02);
+    }
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, gt, scfg, rng), odom);
+  }
+
+  const std::string path = "/tmp/test_scan_slam_v2_atlas.ssmap";
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(path, err)) << err;
+
+  auto atlas = SubmapAtlas::loadFromSsmap(path, err, true);
+  ASSERT_TRUE(atlas != nullptr) << err;
+  EXPECT_GE(atlas->numSubmaps(), 2u);
+  const AtlasSubmap * best = atlas->findBestSubmap(mapper.currentPose());
+  ASSERT_TRUE(best != nullptr);
+  ASSERT_TRUE(best->grid != nullptr);
+  EXPECT_FALSE(best->grid->quantizedTsdfData().empty());
+
+  auto field = atlas->buildGlobalMapField(0.20);
+  ASSERT_TRUE(field != nullptr);
+  EXPECT_TRUE(field->valid());
 }
