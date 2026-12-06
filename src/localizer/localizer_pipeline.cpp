@@ -14,7 +14,6 @@
 
 #include "scan_slam/localizer/localizer_pipeline.hpp"
 
-#include "scan_slam/mapper/mapper_core.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -27,6 +26,7 @@
 #include "global_retry_budget.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/pipeline_ops_helper.hpp"
+#include "scan_slam/mapper/mapper_core.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 
 namespace sloc
