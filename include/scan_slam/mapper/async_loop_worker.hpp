@@ -23,6 +23,7 @@
 //     自动触发基于滑窗最大值栈的 global_correlative B&B 全局搜索 + Field-GN 精修；
 //   · 只消费前端冻结后的不可变子图快照，天然满足 ThreadSanitizer 零数据竞争。
 // ============================================================================
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -36,6 +37,7 @@
 
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/se2.hpp"
+#include "scan_slam/mapper/bev_feature_index.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 #include "scan_slam/mapper/intensity_loop_index.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
@@ -103,8 +105,20 @@ struct PendingSubmapBuild
   double sigma_m{0.20};
   double target_res{0.05};
   std::shared_ptr<const SubmapGrid> grid;
+  bool compress_on_build{false};
+  bool build_bev_features{false};
+  BevIndexConfig bev_cfg{};
   bool build_intensity_features{false};
   IntensityLoopConfig intensity_loop_cfg{};
+};
+
+struct BuiltSubmapFreezeData
+{
+  int submap_id{0};
+  std::shared_ptr<SubmapGrid> compressed_grid;
+  std::array<float, 25> bev_descriptor{};
+  bool has_bev_descriptor{false};
+  std::vector<BevKeypoint> bev_keypoints;
 };
 
 struct LoopJob
@@ -171,6 +185,7 @@ struct LoopWorkerResult
   std::vector<Pose2> optimized_poses;
   bool deferred_opt{false};
   std::vector<std::pair<int, std::shared_ptr<MapField>>> built_fields;
+  std::vector<BuiltSubmapFreezeData> built_freezes;
   std::vector<IntensitySubmapFeatures> built_intensity_features;
   int intensity_hints_evaluated{0};
   int intensity_hints_blocked_by_obs{0};

@@ -1730,3 +1730,71 @@ TEST(MapperCoreTest, SecondarySubmapAsyncWriteBitExactEquivalence)
   ASSERT_EQ(g_sync.height, g_async.height);
   EXPECT_EQ(g_sync.cells, g_async.cells);
 }
+
+TEST(MapperCoreTest, AsyncSubmapFreezeOffloadsCompressAndBevToLoopWorker)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(2029);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  MapperConfig cfg;
+  cfg.enable_loop_closure = true;
+  cfg.async_loop_closure = true;
+  cfg.submap_num_scans = 6;
+  cfg.keyframe_dist_m = 0.15;
+
+  MapperCore mapper(cfg);
+  Pose2 gt(4.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) {
+      gt = gt * Pose2(0.22, 0.0, 0.0);
+      odom = odom * Pose2(0.22, 0.0, 0.0);
+    }
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, gt, scfg, rng), odom);
+  }
+  ASSERT_GE(mapper.numFinishedSubmaps(), 1u);
+
+  // 主线程冻结时已卸载压缩与 BEV 特征提取，派发任务应携带 compress_on_build 与 build_bev_features
+  auto builds = mapper.takePendingSubmapBuilds();
+  ASSERT_FALSE(builds.empty());
+  EXPECT_TRUE(builds.front().compress_on_build);
+  EXPECT_TRUE(builds.front().build_bev_features);
+  ASSERT_TRUE(builds.front().grid != nullptr);
+  EXPECT_FALSE(builds.front().grid->finished());
+
+  // 对比 createCompressedCopy() 与原地 compressOnFreeze() 产出逐格比特一致
+  const int first_sm_id = builds.front().submap_id;
+  auto comp_copy = builds.front().grid->createCompressedCopy();
+  ASSERT_TRUE(comp_copy != nullptr);
+  EXPECT_TRUE(comp_copy->finished());
+
+  AsyncLoopWorker worker;
+  for (auto & b : builds) {
+    worker.enqueue_submap_build(std::move(b));
+  }
+  ASSERT_TRUE(worker.wait_idle(5000));
+  const auto results = worker.drain_results();
+  ASSERT_FALSE(results.empty());
+  bool saw_freeze = false;
+  for (const auto & r : results) {
+    for (const auto & fz : r.built_freezes) {
+      EXPECT_TRUE(fz.compressed_grid != nullptr);
+      EXPECT_TRUE(fz.compressed_grid->finished());
+      EXPECT_TRUE(fz.has_bev_descriptor);
+      if (fz.submap_id == first_sm_id) {
+        saw_freeze = true;
+        EXPECT_EQ(
+          fz.compressed_grid->quantizedProbData(),
+          comp_copy->quantizedProbData());
+      }
+    }
+  }
+  EXPECT_TRUE(saw_freeze);
+  (void)mapper.applyAsyncLoopResults(results);
+  EXPECT_GE(mapper.numCachedLoopFields(), 1u);
+}

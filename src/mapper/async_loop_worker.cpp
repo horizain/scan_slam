@@ -211,25 +211,39 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       return true;
     };
 
-  // Pass 0: 后台异步构建/LRU按需重建冻结子图 MapField（严格只读消费 SubmapGrid，零数据竞争）
+  // Pass 0: 后台异步完成冻结子图压缩、BEV 特征提取与 MapField 构建（严格只读消费原图，零数据竞争）
   std::vector<LoopCandidateSnapshot> resolved_candidates = job.candidates;
   for (const auto & pb : job.pending_submap_builds) {
     if (!pb.grid || pb.grid->empty()) {
       continue;
     }
+    std::shared_ptr<const SubmapGrid> src_grid = pb.grid;
+    if (pb.compress_on_build) {
+      auto comp = pb.grid->createCompressedCopy();
+      BuiltSubmapFreezeData fd;
+      fd.submap_id = pb.submap_id;
+      fd.compressed_grid = comp;
+      fd.bev_descriptor = comp->computeBevDescriptor(comp->centerWorld());
+      fd.has_bev_descriptor = true;
+      if (pb.build_bev_features) {
+        fd.bev_keypoints = BevFeatureIndex(pb.bev_cfg).extract(*comp, pb.submap_id);
+      }
+      res.built_freezes.push_back(std::move(fd));
+      src_grid = std::move(comp);
+    }
     auto occ = std::make_shared<OccupancyGrid>(
       (pb.target_res > 0.0) ?
-          pb.grid->toOccupancyGridForLoop(pb.target_res) :
-          pb.grid->toOccupancyGrid());
+          src_grid->toOccupancyGridForLoop(pb.target_res) :
+          src_grid->toOccupancyGrid());
     auto field = std::make_shared<MapField>();
     if (field->build(occ, pb.sigma_m)) {
-      if (!pb.grid->quantizedTsdfData().empty()) {
+      if (!src_grid->quantizedTsdfData().empty()) {
         field->applySubpixelTsdf(
-          pb.grid->quantizedTsdfData(),
-          pb.grid->width(),
-          pb.grid->height(),
-          pb.grid->resolution(),
-          pb.grid->tsdfTruncM());
+          src_grid->quantizedTsdfData(),
+          src_grid->width(),
+          src_grid->height(),
+          src_grid->resolution(),
+          src_grid->tsdfTruncM());
       }
       for (auto & cand : resolved_candidates) {
         if (cand.submap_id == pb.submap_id && (!cand.field || !cand.field->valid())) {
@@ -239,7 +253,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       res.built_fields.emplace_back(pb.submap_id, std::move(field));
       if (pb.build_intensity_features) {
         auto feats = IntensityLoopIndex::extract(
-          pb.submap_id, *pb.grid, pb.intensity_loop_cfg);
+          pb.submap_id, *src_grid, pb.intensity_loop_cfg);
         if (!feats.keypoints.empty()) {
           res.built_intensity_features.push_back(std::move(feats));
         }
@@ -806,16 +820,39 @@ void AsyncLoopWorker::worker_loop()
     if (do_build) {
       res.epoch = build_epoch;
       if (build_item.grid && !build_item.grid->empty()) {
+        std::shared_ptr<const SubmapGrid> src_grid = build_item.grid;
+        if (build_item.compress_on_build) {
+          auto comp = build_item.grid->createCompressedCopy();
+          BuiltSubmapFreezeData fd;
+          fd.submap_id = build_item.submap_id;
+          fd.compressed_grid = comp;
+          fd.bev_descriptor = comp->computeBevDescriptor(comp->centerWorld());
+          fd.has_bev_descriptor = true;
+          if (build_item.build_bev_features) {
+            fd.bev_keypoints =
+              BevFeatureIndex(build_item.bev_cfg).extract(*comp, build_item.submap_id);
+          }
+          res.built_freezes.push_back(std::move(fd));
+          src_grid = std::move(comp);
+        }
         auto occ = std::make_shared<OccupancyGrid>(
           (build_item.target_res > 0.0) ?
-          build_item.grid->toOccupancyGridForLoop(build_item.target_res) :
-          build_item.grid->toOccupancyGrid());
+          src_grid->toOccupancyGridForLoop(build_item.target_res) :
+          src_grid->toOccupancyGrid());
         auto field = std::make_shared<MapField>();
         if (field->build(occ, build_item.sigma_m)) {
+          if (!src_grid->quantizedTsdfData().empty()) {
+            field->applySubpixelTsdf(
+              src_grid->quantizedTsdfData(),
+              src_grid->width(),
+              src_grid->height(),
+              src_grid->resolution(),
+              src_grid->tsdfTruncM());
+          }
           res.built_fields.emplace_back(build_item.submap_id, std::move(field));
           if (build_item.build_intensity_features) {
             auto feats = IntensityLoopIndex::extract(
-              build_item.submap_id, *build_item.grid, build_item.intensity_loop_cfg);
+              build_item.submap_id, *src_grid, build_item.intensity_loop_cfg);
             if (!feats.keypoints.empty()) {
               res.built_intensity_features.push_back(std::move(feats));
             }
@@ -844,7 +881,7 @@ void AsyncLoopWorker::worker_loop()
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (res.epoch == epoch_ && (res.found || !res.built_fields.empty() ||
-        !res.built_intensity_features.empty())) {
+        !res.built_freezes.empty() || !res.built_intensity_features.empty())) {
         if (results_.size() >= cfg_.max_queued_results) {
           results_.pop_front();
         }

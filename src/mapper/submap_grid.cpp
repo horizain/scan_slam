@@ -1875,6 +1875,57 @@ void SubmapGrid::compressOnFreeze()
   std::vector<float>().swap(tsdf_w_);
 }
 
+std::shared_ptr<SubmapGrid> SubmapGrid::createCompressedCopy() const
+{
+  auto copy = std::make_shared<SubmapGrid>(id_, anchor_pose_, cfg_);
+  copy->l_hit_ = l_hit_;
+  copy->l_miss_ = l_miss_;
+  copy->l_min_ = l_min_;
+  copy->l_max_ = l_max_;
+  copy->tsdf_trunc_ = tsdf_trunc_;
+  copy->width_ = width_;
+  copy->height_ = height_;
+  copy->origin_x_ = origin_x_;
+  copy->origin_y_ = origin_y_;
+  copy->num_inserts_ = num_inserts_;
+  copy->dynamic_points_filtered_ = dynamic_points_filtered_;
+  copy->finished_ = true;
+  copy->compressed_ = true;
+  copy->prob_u8_ = prob_u8_;
+
+  if (!tsdf_i8_.empty()) {
+    copy->tsdf_i8_ = tsdf_i8_;
+  } else if (!tsdf_.empty() && tsdf_.size() == tsdf_w_.size() && tsdf_trunc_ > 1e-6f) {
+    copy->tsdf_i8_.assign(tsdf_.size(), static_cast<std::int8_t>(-128));
+    const float inv_tau = 127.0f / tsdf_trunc_;
+    for (std::size_t i = 0; i < tsdf_.size(); ++i) {
+      if (tsdf_w_[i] > 0.0f) {
+        const int q = static_cast<int>(std::lround(tsdf_[i] * inv_tau));
+        copy->tsdf_i8_[i] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
+      }
+    }
+  }
+
+  if (!compressed_ && cfg_.enable_dynamic_filter && !hit_count_.empty()) {
+    const std::uint8_t free_u8 = static_cast<std::uint8_t>(
+      std::clamp(std::lround(cfg_.min_prob * 254.0), 0L, 254L));
+    const std::size_t n_cells = copy->prob_u8_.size();
+    for (std::size_t i = 0; i < n_cells; ++i) {
+      if (copy->prob_u8_[i] != 255u && isDynamicGhostCell(i)) {
+        const double p = static_cast<double>(copy->prob_u8_[i]) * (1.0 / 254.0);
+        if (p >= cfg_.occ_thresh) {
+          copy->prob_u8_[i] = free_u8;
+        }
+      }
+    }
+  }
+
+  if (cfg_.use_intensity_layer) {
+    copy->intensity_layer_ = intensity_layer_;
+  }
+  return copy;
+}
+
 std::shared_ptr<MapField> SubmapGrid::freezeToMapField(
   double sigma_m, double target_res)
 {

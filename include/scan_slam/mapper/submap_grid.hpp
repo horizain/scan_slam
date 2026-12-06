@@ -163,6 +163,9 @@ public:
   // 冻结压缩：释放 float log_odds_ 与 observed_，仅保留 1 B/格量化概率表（内存降 83%）
   void compressOnFreeze();
 
+  // 无副作用后台压缩拷贝：只读消费当前活跃栅格并生成等价已冻结压缩副本（零数据竞争）
+  std::shared_ptr<SubmapGrid> createCompressedCopy() const;
+
   // 冻结子图并构建完整 MapField（target_res <= 0 时沿用建图分辨率）
   std::shared_ptr<MapField> freezeToMapField(
     double sigma_m = 0.20, double target_res = 0.0);

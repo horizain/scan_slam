@@ -488,9 +488,16 @@ std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds()
       sm.grid && !sm.grid->empty())
     {
       sm.build_dispatched = true;
-      out.push_back({
-        sm.id, cfg_.map_field_sigma, cfg_.loop_map_resolution_m, sm.grid,
-        cfg_.use_intensity_loop, cfg_.intensity_loop});
+      PendingSubmapBuild pb;
+      pb.submap_id = sm.id;
+      pb.sigma_m = cfg_.map_field_sigma;
+      pb.target_res = cfg_.loop_map_resolution_m;
+      pb.grid = sm.grid;
+      pb.compress_on_build = sm.freeze_pending;
+      pb.build_bev_features = sm.freeze_pending;
+      pb.build_intensity_features = cfg_.use_intensity_loop;
+      pb.intensity_loop_cfg = cfg_.intensity_loop;
+      out.push_back(std::move(pb));
     }
   }
   return out;
@@ -651,6 +658,24 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       ++intensity_diag_.loop_hints_accepted;
     }
     intensity_diag_.loop_retrieval_total_ms += r.intensity_retrieval_ms;
+    for (const auto & fz : r.built_freezes) {
+      for (auto & sm : finished_submaps_) {
+        if (sm.id == fz.submap_id) {
+          if (fz.compressed_grid) {
+            sm.grid = fz.compressed_grid;
+            sm.freeze_pending = false;
+          }
+          if (fz.has_bev_descriptor) {
+            sm.bev_descriptor = fz.bev_descriptor;
+            sm.has_bev_descriptor = true;
+          }
+          if (!fz.bev_keypoints.empty()) {
+            bev_index_.addSubmapFeatures(sm.id, fz.bev_keypoints);
+          }
+          break;
+        }
+      }
+    }
     for (const auto & feat : r.built_intensity_features) {
       intensity_loop_index_.addFeatures(feat);
     }

@@ -525,6 +525,7 @@ private:
     int scheduled_inserts{0};  // 主线程维护的已派发插入帧数（含副活跃子图后台队列）
     std::shared_ptr<MapField> field;  // 冻结后填充
     bool build_dispatched{false};
+    bool freeze_pending{false};
     std::vector<ScanDescriptor> descriptors;  // 子图起/中/末代表关键帧的旋转不变几何描述子
     ScanDescriptor bev_descriptor{};          // 冻结子图 360° 局部地图 BEV 几何描述子（抗 180° 逆向重访）
     bool has_bev_descriptor{false};
