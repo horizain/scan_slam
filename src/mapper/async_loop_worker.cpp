@@ -627,10 +627,18 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     if (should_opt) {
       PoseGraph2D g = opt_graph;
       g.addEdge(res.edge);
-      // 后台异步闭环仅回传优化位姿，关闭联合标定附加 3 维稠密边与回代方差计算
+      // 后台异步闭环仅回传优化位姿，关闭联合标定附加 3 维稠密边与回代方差计算；
+      // 大图在线优化自动切换子图锚点级凝聚求解，将数千关键帧压缩至数十子图节点
       PoseGraphOptions precheck_opt = job.graph_opt;
       precheck_opt.enable_joint_calib_opt = false;
-      (void)g.optimize(precheck_opt);
+      const std::size_t min_kfs = static_cast<std::size_t>(
+        std::max(32, precheck_opt.submap_opt_min_keyframes));
+      if (job.submap_anchor_kf_ids.size() >= 3u &&
+        (precheck_opt.enable_submap_level_opt || g.numNodes() >= min_kfs)) {
+        (void)g.optimizeSubmapCondensed(job.submap_anchor_kf_ids, precheck_opt);
+      } else {
+        (void)g.optimize(precheck_opt);
+      }
       const std::size_t n_nodes = g.numNodes();
       res.optimized_poses.reserve(n_nodes);
       for (std::size_t i = 0; i < n_nodes; ++i) {

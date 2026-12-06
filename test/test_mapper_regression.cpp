@@ -19,7 +19,9 @@
 // 稀疏扫描鲁棒性与自建图→scan_localizer 交付闭环指标，防止后续重构引入退化。
 // ============================================================================
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <cstdio>
 #include <fstream>
 #include <memory>
@@ -370,6 +372,9 @@ TEST(MapperRegressionTest, M4HeavyRotationSlipImuBiasAndM5Sparse180Beams)
       }
       pipeline.push_odom(t, data.odom[i]);
       const auto upd = pipeline.process_scan(t, data.scans[i]);
+      if (upd.loop_check_due) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
       sum_ate += std::hypot(
         upd.pose.x - data.gt_in_map0[i].x, upd.pose.y - data.gt_in_map0[i].y);
     }

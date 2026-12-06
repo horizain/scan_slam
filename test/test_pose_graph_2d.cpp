@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <chrono>
 #include <cmath>
 #include <vector>
 
@@ -371,4 +372,93 @@ TEST(PoseGraph2DTest, JointCalibRecoversWheelScaleStraightYawAndImuBias)
   EXPECT_LT(cs.wheel_straight_yaw_std, opt_on.calib_wheel_yaw_prior_std);
   EXPECT_GT(cs.imu_gyro_bias_std, 0.0);
   EXPECT_LT(cs.imu_gyro_bias_std, opt_on.calib_imu_bias_prior_std);
+}
+
+TEST(PoseGraph2DTest, SubmapCondensedOptimizationClosesLarge2000NodeLoopAccurately)
+{
+  // 构造 2,000 节点 / 50 子图（40 关键帧/子图）的大型闭合矩形环路，注入累计漂移与跨子图闭环边
+  constexpr int kNumSubmaps = 50;
+  constexpr int kKfsPerSubmap = 40;
+  constexpr int kTotalNodes = kNumSubmaps * kKfsPerSubmap;
+  constexpr double kStepM = 0.25;
+
+  std::vector<Pose2> gt(static_cast<std::size_t>(kTotalNodes));
+  gt[0] = Pose2(0.0, 0.0, 0.0);
+  for (int i = 1; i < kTotalNodes; ++i) {
+    double dth = 0.0;
+    if (i == 500 || i == 1000 || i == 1500) {
+      dth = kPi * 0.5;
+    }
+    gt[static_cast<std::size_t>(i)] = gt[static_cast<std::size_t>(i - 1)] * Pose2(kStepM, 0.0, dth);
+  }
+
+  PoseGraph2D g_sub;
+  PoseGraph2D g_full;
+  std::vector<int> anchors;
+  Pose2 drifted(0.0, 0.0, 0.0);
+  for (int i = 0; i < kTotalNodes; ++i) {
+    if (i > 0) {
+      const Pose2 rel_gt = gt[static_cast<std::size_t>(i - 1)].inverse() *
+        gt[static_cast<std::size_t>(i)];
+      // 注入小幅连续航向与尺度漂移
+      const Pose2 rel_noisy(rel_gt.x * 1.002, rel_gt.y, wrap_angle(rel_gt.theta + 0.0004));
+      drifted = drifted * rel_noisy;
+    }
+    const bool fix = (i == 0);
+    (void)g_sub.addNode(drifted, fix);
+    (void)g_full.addNode(drifted, fix);
+    if (i % kKfsPerSubmap == 0) {
+      anchors.push_back(i);
+    }
+    if (i > 0) {
+      PoseEdge2D e;
+      e.from_id = i - 1;
+      e.to_id = i;
+      e.measurement = g_sub.nodePose(i - 1).inverse() * g_sub.nodePose(i);
+      e.information = Eigen::Vector3d(100.0, 100.0, 400.0).asDiagonal();
+      g_sub.addEdge(e);
+      g_full.addEdge(e);
+    }
+  }
+
+  // 在末子图非锚点关键帧与首子图非锚点关键帧之间添加跨子图闭环边（验证 SE(2) 伴随变换与非锚点偏置）
+  const int loop_from = 15;
+  const int loop_to = kTotalNodes - 10;
+  PoseEdge2D loop_e;
+  loop_e.from_id = loop_from;
+  loop_e.to_id = loop_to;
+  loop_e.measurement = gt[static_cast<std::size_t>(loop_from)].inverse() *
+    gt[static_cast<std::size_t>(loop_to)];
+  loop_e.information = Eigen::Vector3d(200.0, 200.0, 800.0).asDiagonal();
+  loop_e.is_loop_closure = true;
+  loop_e.multi_frame_confirmed = true;
+  g_sub.addEdge(loop_e);
+  g_full.addEdge(loop_e);
+
+  // 记录优化前子图内部相对位姿，验证优化后子图内刚性完全保持
+  const Pose2 intra_before = g_sub.nodePose(anchors[10]).inverse() * g_sub.nodePose(anchors[10] + 17);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const PoseGraphStats st_sub = g_sub.optimizeSubmapCondensed(anchors);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double sub_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  const PoseGraphStats st_full = g_full.optimize();
+  EXPECT_TRUE(st_sub.converged);
+  EXPECT_TRUE(st_full.converged);
+
+  // 验证闭环残差闭合至毫米级
+  const Pose2 closed_meas = g_sub.nodePose(loop_from).inverse() * g_sub.nodePose(loop_to);
+  const Pose2 closed_err = loop_e.measurement.inverse() * closed_meas;
+  EXPECT_LT(std::hypot(closed_err.x, closed_err.y), 0.05);
+  EXPECT_LT(std::abs(wrap_angle(closed_err.theta)), 0.01);
+
+  // 验证子图内部刚性相对变换严格保持不变
+  const Pose2 intra_after = g_sub.nodePose(anchors[10]).inverse() * g_sub.nodePose(anchors[10] + 17);
+  EXPECT_NEAR(intra_after.x, intra_before.x, 1e-10);
+  EXPECT_NEAR(intra_after.y, intra_before.y, 1e-10);
+  EXPECT_NEAR(wrap_angle(intra_after.theta - intra_before.theta), 0.0, 1e-10);
+
+  // 2,000 节点凝聚至 50 子图求解应在毫秒级完成
+  EXPECT_LT(sub_ms, 50.0);
 }

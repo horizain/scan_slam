@@ -150,6 +150,7 @@ struct LoopJob
   PoseGraph2D graph_snapshot{};
   bool has_graph_delta{false};
   GraphSyncDelta graph_delta{};
+  std::vector<int> submap_anchor_kf_ids;
   PoseGraphOptions graph_opt{};
 };
 

@@ -287,6 +287,13 @@ bool MapperCore::buildLoopJob(
     out.async_opt_immediate_trans_m = cfg_.async_opt_immediate_trans_m;
     out.async_opt_immediate_rot_rad = cfg_.async_opt_immediate_rot_rad;
     out.graph_opt = cfg_.graph_opt;
+    out.submap_anchor_kf_ids.reserve(finished_submaps_.size() + active_submaps_.size());
+    for (const auto & sm : finished_submaps_) {
+      out.submap_anchor_kf_ids.push_back(sm.anchor_kf_id);
+    }
+    for (const auto & sm : active_submaps_) {
+      out.submap_anchor_kf_ids.push_back(sm.anchor_kf_id);
+    }
   }
 
   // 通过 2D 空间哈希按检索半径 O(1) 收集候选子图索引（仅在全局无界兜底时全表扫描）
