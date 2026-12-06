@@ -61,6 +61,9 @@ void print_usage(const char * prog)
     << "  --init-y <m>              Initial pose Y\n"
     << "  --init-theta <rad>        Initial pose theta\n"
     << "  --global-init             Start with global relocalization instead of initial pose\n"
+    << "  --start-frame <idx>       Start replay at scan index <idx> (default 0)\n"
+    << "  --ieskf                   Enable 2D IESKF fast-path tracking\n"
+    << "  --no-ieskf                Disable 2D IESKF fast-path tracking (default)\n"
     << "  --realtime                Simulate 1x real-machine sensor timing (--rate 1.0)\n"
     << "  --rate <mult>             Playback speed multiplier (<=0 AFAP, 1.0 realtime, 2.0 2x)\n"
     << "  --max-gap-s <sec>         Clamp abnormal inter-event gaps in realtime mode (default 2.0)\n"
@@ -86,6 +89,8 @@ int main(int argc, char ** argv)
   std::string control_sock_path;
   bool has_init_pose = false;
   bool global_init = false;
+  bool enable_ieskf = false;
+  std::size_t start_frame = 0u;
   bool enable_governor = false;
   int async_override = -1;  // -1: auto (true if paced else false), 0: sync, 1: async
   sloc::ReplayPacerConfig pacer_cfg;
@@ -123,6 +128,19 @@ int main(int argc, char ** argv)
       has_init_pose = true;
     } else if (arg == "--global-init") {
       global_init = true;
+    } else if (arg == "--ieskf") {
+      enable_ieskf = true;
+    } else if (arg == "--no-ieskf") {
+      enable_ieskf = false;
+    } else if (arg == "--start-frame") {
+      std::string v;
+      if (!need_val(v)) {print_usage(argv[0]); return 2;}
+      try {
+        start_frame = static_cast<std::size_t>(std::stoull(v));
+      } catch (...) {
+        std::cerr << "Invalid --start-frame value: " << v << "\n";
+        return 2;
+      }
     } else if (arg == "--realtime") {
       pacer_cfg.rate = 1.0;
     } else if (arg == "--rate") {
@@ -175,6 +193,7 @@ int main(int argc, char ** argv)
   sloc::PipelineConfig pcfg;
   pcfg.blackbox.enabled = false;
   pcfg.enable_resource_governor = enable_governor;
+  pcfg.core.enable_ieskf_tracking = enable_ieskf;
   pcfg.global_async = use_async;
   pcfg.control_socket_path = control_sock_path;
   if (!matcher_name.empty()) {
@@ -187,10 +206,18 @@ int main(int argc, char ** argv)
     return 1;
   }
 
+  if (start_frame >= ds.scans.size() && !ds.scans.empty()) {
+    std::cerr << "--start-frame " << start_frame << " out of range (scans="
+              << ds.scans.size() << ")\n";
+    return 2;
+  }
+  const double start_stamp_s = ds.scans.empty() ? 0.0 : ds.scans[start_frame].stamp_s;
   if (global_init) {
-    (void)pipe.request_global(true, ds.scans.empty() ? 0.0 : ds.scans.front().stamp_s);
+    (void)pipe.request_global(true, start_stamp_s);
   } else if (has_init_pose) {
     pipe.set_initial_pose(init_pose);
+  } else if (start_frame < ds.localizer_results.size()) {
+    pipe.set_initial_pose(ds.localizer_results[start_frame].pose);
   } else if (!ds.localizer_results.empty()) {
     pipe.set_initial_pose(ds.localizer_results.front().pose);
   } else {
@@ -216,18 +243,28 @@ int main(int argc, char ** argv)
   const auto t_wall_0 = std::chrono::steady_clock::now();
   std::size_t odom_idx = 0u;
   std::size_t imu_idx = 0u;
+  if (start_frame > 0u) {
+    while (odom_idx < ds.odoms.size() && ds.odoms[odom_idx].stamp_s < start_stamp_s) {
+      ++odom_idx;
+    }
+    while (imu_idx < ds.imus.size() && ds.imus[imu_idx].stamp_s < start_stamp_s) {
+      ++imu_idx;
+    }
+  }
   std::size_t n_frames = 0u;
   std::size_t n_accepted = 0u;
   std::size_t n_tracking = 0u;
   std::size_t n_degraded = 0u;
   std::size_t n_lost = 0u;
   std::size_t n_global = 0u;
+  int first_tracking_frame = -1;
+  double first_tracking_wall_ms = -1.0;
   double score_sum = 0.0;
   double inlier_sum = 0.0;
   std::vector<double> cpu_ms_list;
-  cpu_ms_list.reserve(ds.scans.size());
+  cpu_ms_list.reserve(ds.scans.size() - start_frame);
 
-  for (std::size_t si = 0u; si < ds.scans.size(); ++si) {
+  for (std::size_t si = start_frame; si < ds.scans.size(); ++si) {
     const auto & sc = ds.scans[si];
     // Chronologically interleave Odom and IMU samples arriving up to sc.stamp_s.
     while (true) {
@@ -260,7 +297,14 @@ int main(int argc, char ** argv)
 
     ++n_frames;
     if (out.accepted) {++n_accepted;}
-    if (out.state == sloc::LocState::TRACKING) {++n_tracking;} else if (out.state == sloc::LocState::DEGRADED) {
+    if (out.state == sloc::LocState::TRACKING) {
+      ++n_tracking;
+      if (first_tracking_frame < 0) {
+        first_tracking_frame = static_cast<int>(n_frames - 1u);
+        first_tracking_wall_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_wall_0).count();
+      }
+    } else if (out.state == sloc::LocState::DEGRADED) {
       ++n_degraded;
     } else if (out.state == sloc::LocState::LOST) {++n_lost;} else if (out.state == sloc::LocState::GLOBAL) {
       ++n_global;
@@ -300,15 +344,24 @@ int main(int argc, char ** argv)
   const double mean_score = n_frames > 0u ? (score_sum / static_cast<double>(n_frames)) : 0.0;
   const double mean_inlier = n_frames > 0u ? (inlier_sum / static_cast<double>(n_frames)) : 0.0;
   double mean_cpu_ms = 0.0;
+  double p50_cpu_ms = 0.0;
+  double p90_cpu_ms = 0.0;
   double p95_cpu_ms = 0.0;
+  double p99_cpu_ms = 0.0;
   if (!cpu_ms_list.empty()) {
     for (double v : cpu_ms_list) {mean_cpu_ms += v;}
     mean_cpu_ms /= static_cast<double>(cpu_ms_list.size());
     std::sort(cpu_ms_list.begin(), cpu_ms_list.end());
-    const std::size_t p95_idx = std::min(
-      cpu_ms_list.size() - 1u,
-      static_cast<std::size_t>(std::floor(0.95 * static_cast<double>(cpu_ms_list.size()))));
-    p95_cpu_ms = cpu_ms_list[p95_idx];
+    auto pct = [&](double q) {
+        const std::size_t idx = std::min(
+          cpu_ms_list.size() - 1u,
+          static_cast<std::size_t>(std::floor(q * static_cast<double>(cpu_ms_list.size()))));
+        return cpu_ms_list[idx];
+      };
+    p50_cpu_ms = pct(0.50);
+    p90_cpu_ms = pct(0.90);
+    p95_cpu_ms = pct(0.95);
+    p99_cpu_ms = pct(0.99);
   }
 
   std::cout << std::fixed << std::setprecision(4)
@@ -319,7 +372,15 @@ int main(int argc, char ** argv)
             << std::setprecision(4) << " mean_score=" << mean_score
             << " mean_inlier=" << mean_inlier
             << std::setprecision(2) << " mean_cpu_ms=" << mean_cpu_ms
+            << " p50_cpu_ms=" << p50_cpu_ms
+            << " p90_cpu_ms=" << p90_cpu_ms
             << " p95_cpu_ms=" << p95_cpu_ms
+            << " p99_cpu_ms=" << p99_cpu_ms
+            << " ieskf=" << (enable_ieskf ? "on" : "off")
+            << " ieskf_direct=" << final_diag.ieskf_direct_frames
+            << " ieskf_fallback=" << final_diag.ieskf_fallback_frames
+            << " first_trk_f=" << first_tracking_frame
+            << " first_trk_ms=" << first_tracking_wall_ms
             << " rate=" << pacer.rate()
             << " wall_s=" << wall_elapsed_s
             << " overruns=" << pstats.overruns
@@ -345,7 +406,16 @@ int main(int argc, char ** argv)
         << "  \"mean_score\": " << mean_score << ",\n"
         << "  \"mean_inlier\": " << mean_inlier << ",\n"
         << "  \"mean_cpu_ms\": " << mean_cpu_ms << ",\n"
+        << "  \"p50_cpu_ms\": " << p50_cpu_ms << ",\n"
+        << "  \"p90_cpu_ms\": " << p90_cpu_ms << ",\n"
         << "  \"p95_cpu_ms\": " << p95_cpu_ms << ",\n"
+        << "  \"p99_cpu_ms\": " << p99_cpu_ms << ",\n"
+        << "  \"enable_ieskf_tracking\": " << (enable_ieskf ? "true" : "false") << ",\n"
+        << "  \"ieskf_direct_frames\": " << final_diag.ieskf_direct_frames << ",\n"
+        << "  \"ieskf_fallback_frames\": " << final_diag.ieskf_fallback_frames << ",\n"
+        << "  \"start_frame\": " << start_frame << ",\n"
+        << "  \"first_tracking_frame\": " << first_tracking_frame << ",\n"
+        << "  \"first_tracking_wall_ms\": " << first_tracking_wall_ms << ",\n"
         << "  \"playback_rate\": " << pacer.rate() << ",\n"
         << "  \"realtime_sim\": " << (pacer.enabled() ? "true" : "false") << ",\n"
         << "  \"wall_elapsed_s\": " << wall_elapsed_s << ",\n"
