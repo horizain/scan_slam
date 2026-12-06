@@ -249,42 +249,27 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
   return atlas;
 }
 
-const AtlasSubmap * SubmapAtlas::findBestSubmap(
-  const Pose2 & world_pose, double max_search_radius_m) const
+std::vector<const AtlasSubmap *> SubmapAtlas::findCandidateSubmaps(
+  const Pose2 & world_pose,
+  std::size_t max_candidates,
+  double max_search_radius_m) const
 {
-  if (submaps_.empty()) {
-    return nullptr;
+  std::vector<const AtlasSubmap *> result;
+  if (submaps_.empty() || max_candidates == 0u) {
+    return result;
   }
+  struct ScoredSubmap
+  {
+    const AtlasSubmap * ptr{nullptr};
+    bool has_tsdf{false};
+    double d2{0.0};
+  };
+  std::vector<ScoredSubmap> cands;
+  std::vector<std::uint8_t> seen(submaps_.size(), 0u);
   const int r_cells = std::max(
     1, static_cast<int>(std::ceil(max_search_radius_m / spatial_cell_size_m_)));
   const int cx = static_cast<int>(std::floor(world_pose.x / spatial_cell_size_m_));
   const int cy = static_cast<int>(std::floor(world_pose.y / spatial_cell_size_m_));
-
-  const AtlasSubmap * best_tsdf = nullptr;
-  double best_tsdf_d2 = std::numeric_limits<double>::infinity();
-  const AtlasSubmap * best_any = nullptr;
-  double best_any_d2 = std::numeric_limits<double>::infinity();
-
-  auto consider = [&](const AtlasSubmap & sm) {
-      if (!sm.grid || sm.grid->empty()) {
-        return;
-      }
-      const double dx = world_pose.x - sm.center_world.x();
-      const double dy = world_pose.y - sm.center_world.y();
-      const double d2 = dx * dx + dy * dy;
-      const double max_r = sm.radius_m + 2.0;
-      if (d2 > max_r * max_r) {
-        return;
-      }
-      if (d2 < best_any_d2) {
-        best_any_d2 = d2;
-        best_any = &sm;
-      }
-      if (!sm.grid->quantizedTsdfData().empty() && d2 < best_tsdf_d2) {
-        best_tsdf_d2 = d2;
-        best_tsdf = &sm;
-      }
-    };
 
   for (int dy = -r_cells; dy <= r_cells; ++dy) {
     for (int dx = -r_cells; dx <= r_cells; ++dx) {
@@ -293,28 +278,57 @@ const AtlasSubmap * SubmapAtlas::findBestSubmap(
         continue;
       }
       for (std::size_t idx : it->second) {
-        consider(submaps_[idx]);
+        if (seen[idx] != 0u) {
+          continue;
+        }
+        seen[idx] = 1u;
+        const auto & sm = submaps_[idx];
+        if (!sm.grid || sm.grid->empty()) {
+          continue;
+        }
+        const double ddx = world_pose.x - sm.center_world.x();
+        const double ddy = world_pose.y - sm.center_world.y();
+        const double d2 = ddx * ddx + ddy * ddy;
+        const double max_r = sm.radius_m + 2.0;
+        if (d2 > max_r * max_r) {
+          continue;
+        }
+        cands.push_back(ScoredSubmap{
+          &sm, !sm.grid->quantizedTsdfData().empty(), d2});
       }
     }
   }
-  if (best_tsdf != nullptr) {
-    return best_tsdf;
-  }
-  if (best_any != nullptr) {
-    return best_any;
-  }
-
-  // 空间哈希窗口外兜底全表扫描（处理超大子图或边界外推）
-  for (const auto & sm : submaps_) {
-    const double dx = world_pose.x - sm.center_world.x();
-    const double dy = world_pose.y - sm.center_world.y();
-    const double d2 = dx * dx + dy * dy;
-    if (d2 < best_any_d2) {
-      best_any_d2 = d2;
-      best_any = &sm;
+  if (cands.empty()) {
+    // 空间哈希窗口外兜底全表扫描（处理超大子图或边界外推）
+    for (const auto & sm : submaps_) {
+      if (!sm.grid || sm.grid->empty()) {
+        continue;
+      }
+      const double ddx = world_pose.x - sm.center_world.x();
+      const double ddy = world_pose.y - sm.center_world.y();
+      cands.push_back(ScoredSubmap{
+        &sm, !sm.grid->quantizedTsdfData().empty(), ddx * ddx + ddy * ddy});
     }
   }
-  return best_any;
+  std::sort(cands.begin(), cands.end(), [](const ScoredSubmap & a, const ScoredSubmap & b) {
+    if (a.has_tsdf != b.has_tsdf) {
+      return a.has_tsdf;
+    }
+    return a.d2 < b.d2;
+  });
+  const std::size_t n = std::min(max_candidates, cands.size());
+  result.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    result.push_back(cands[i].ptr);
+  }
+  return result;
+}
+
+const AtlasSubmap * SubmapAtlas::findBestSubmap(
+  const Pose2 & world_pose, double max_search_radius_m) const
+{
+  const auto cands = findCandidateSubmaps(world_pose, 1u, max_search_radius_m);
+  return cands.empty() ? nullptr : cands[0];
 }
 
 const AtlasSubmap * SubmapAtlas::findById(int submap_id) const
@@ -331,8 +345,8 @@ OccupancyGrid SubmapAtlas::buildGlobalOccupancyGrid() const
   GlobalMapSnapshot snap;
   snap.version = 1u;
   snap.resolution = std::max(1e-3, resolution_);
-  snap.occ_thresh = 0.65;
-  snap.free_thresh = 0.25;
+  snap.occ_thresh = 0.55;
+  snap.free_thresh = 0.45;
   snap.slices.reserve(submaps_.size());
   for (const auto & sm : submaps_) {
     if (!sm.grid || sm.grid->empty()) {

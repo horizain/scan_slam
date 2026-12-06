@@ -70,6 +70,12 @@ public:
   const AtlasSubmap * findBestSubmap(
     const Pose2 & world_pose, double max_search_radius_m = 20.0) const;
 
+  // 返回覆盖 world_pose 的前 max_candidates 个去重候选先验子图（按含 TSDF 优先、距离升序）
+  std::vector<const AtlasSubmap *> findCandidateSubmaps(
+    const Pose2 & world_pose,
+    std::size_t max_candidates = 2,
+    double max_search_radius_m = 20.0) const;
+
   // 按 ID 查找先验子图
   const AtlasSubmap * findById(int submap_id) const;
 

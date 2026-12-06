@@ -1448,7 +1448,7 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
   Pose2 cur = prior_in_sm;
   double db = 0.0;
   Eigen::Matrix3d last_H_lidar = Eigen::Matrix3d::Zero();
-  Eigen::Matrix4d last_A = P_inv;
+  double last_ravg = 0.0;
   int valid_iters = 0;
 
 #if defined(__aarch64__)
@@ -1469,6 +1469,7 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     double h00 = 0.0, h01 = 0.0, h02 = 0.0;
     double h11 = 0.0, h12 = 0.0, h22 = 0.0;
     double b0 = 0.0, b1 = 0.0, b2 = 0.0;
+    double r2_sum = 0.0;
     int used_pts = 0;
 
     auto accum_beam = [&](double rx, double ry, double wx, double wy) {
@@ -1509,6 +1510,7 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
         b0 += wj0 * d;
         b1 += wj1 * d;
         b2 += wj2 * d;
+        r2_sum += d * d;
         ++used_pts;
       };
 
@@ -1558,6 +1560,7 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     ++valid_iters;
     out.iterations = valid_iters;
     last_H_lidar = H_lidar;
+    last_ravg = r2_sum / static_cast<double>(used_pts);
 
     Eigen::Vector4d dx_prior;
     dx_prior << cur.x - prior_in_sm.x,
@@ -1569,7 +1572,6 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     A.topLeftCorner<3, 3>().noalias() += inv_obs_var * H_lidar;
     Eigen::Vector4d rhs = P_inv * dx_prior;
     rhs.head<3>().noalias() += inv_obs_var * b_lidar;
-    last_A = A;
 
     const Eigen::Vector4d step = A.ldlt().solve(-rhs);
     if (!step.allFinite()) {
@@ -1661,11 +1663,23 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     out.match.covariance = Eigen::Matrix3d::Identity() * 0.25;
   }
 
-  Eigen::LDLT<Eigen::Matrix4d> a_ldlt(0.5 * (last_A + last_A.transpose()));
+  // 与 FieldGnMatcher::matchIeskf 同口径：结合 TSDF 量化步长与实际残差方差构造
+  // 诚实后验协方差并施加下限，防止单帧过自信导致跨子图边界连续马氏拒帧锁死
+  const double quant_step = tsdf_.empty() ? (tau / 127.0) : (0.25 * cfg_.resolution);
+  const double quant_var = quant_step * quant_step;
+  const double eff_obs_var = std::max(
+    std::max(1e-4, tsdf_obs_var), 2.0 * std::max(last_ravg, quant_var));
+  Eigen::Matrix4d A_cov = P_inv;
+  A_cov.topLeftCorner<3, 3>().noalias() += (1.0 / eff_obs_var) * last_H_lidar;
+  Eigen::LDLT<Eigen::Matrix4d> a_ldlt(0.5 * (A_cov + A_cov.transpose()));
   if (a_ldlt.info() == Eigen::Success) {
-    const Eigen::Matrix4d P_post = a_ldlt.solve(Eigen::Matrix4d::Identity());
+    Eigen::Matrix4d P_post = a_ldlt.solve(Eigen::Matrix4d::Identity());
     if (P_post.allFinite()) {
-      out.posterior_P4 = 0.5 * (P_post + P_post.transpose());
+      P_post = 0.5 * (P_post + P_post.transpose());
+      P_post(0, 0) = std::max(P_post(0, 0), 1.0e-3);
+      P_post(1, 1) = std::max(P_post(1, 1), 1.0e-3);
+      P_post(2, 2) = std::max(P_post(2, 2), 2.0e-4);
+      out.posterior_P4 = P_post;
     }
   }
 
