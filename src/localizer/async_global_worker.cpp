@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "scan_slam/localizer/async_global_worker.hpp"
-#include "scan_slam/localizer/submap_atlas.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -25,6 +24,7 @@
 
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
+#include "scan_slam/localizer/submap_atlas.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
