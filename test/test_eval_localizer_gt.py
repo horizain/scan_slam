@@ -151,5 +151,6 @@ class TestEvalLocalizerGt(unittest.TestCase):
             with self.assertRaises(ValueError):
                 elg.load_ground_truth(str(gt_bad))
 
+
 if __name__ == '__main__':
     unittest.main()
