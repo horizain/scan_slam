@@ -136,6 +136,15 @@ bool AsyncLoopWorker::isWellConditionedCov(const Cov3 & cov, double max_eig)
       return cov_max <= max_eig && cov_max <= 10.0 * cov_min;
 }
 
+static void runAsyncGraphOpt(
+  const LoopJob & job,
+  PoseGraph2D * external_graph,
+  LoopWorkerResult * res_ptr)
+{
+  LoopWorkerResult & res = *res_ptr;
+  runAsyncGraphOpt(job, external_graph, &res);
+}
+
 LoopWorkerResult AsyncLoopWorker::evaluateJob(
   const LoopJob & job,
   const Matcher & local_matcher,
