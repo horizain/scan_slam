@@ -127,6 +127,12 @@ struct CoreConfig
   // 过坡/颠簸超倾角门控与纵向退化诊断阈值
   double max_tilt_rad{0.1745};                 // 约 10°（<=0 关闭）：超限时膨胀观测协方差，信任里程计/IMU
   double longitudinal_degrade_sigma_m{0.35};   // 协方差主轴标准差超限且各向异性比 >4 时标记纵向退化
+  // 冷启动对称歧义运动消歧门槛（存在竞争假峰且位移/转角不足时禁止静止误晋升）
+  double cold_ambig_min_disp_m{0.80};
+  double cold_ambig_min_rot_rad{0.35};
+  // 反光柱（强度层）冷启动确定性加分参数
+  double reflector_intensity_thresh{180.0};
+  double reflector_global_bonus{0.08};
   // 匹配器选项（跟踪窗口基准）
   MatchOptions match_opt{};
 };
@@ -223,6 +229,10 @@ public:
   // IMU：原始角速度 wz (rad/s) 与步长 dt (s)
   void on_imu_gyro(double wz, double dt);
   void on_imu_tilt(double roll_rad, double pitch_rad);
+  // 外部冷启动锚点先验（如充电桩二维码/UWB 工位坐标）：重定位成功后自动清除
+  void set_external_anchor(
+    const Pose2 & pose, double radius_m = 2.0, double score_bonus = 0.10);
+  void clear_external_anchor();
 
   // 每帧扫描处理；scan 为传感器系（= base 系，安装偏移由外层处理）
   CoreOutput on_scan(const Scan & scan);
@@ -321,6 +331,10 @@ private:
   bool has_imu_tilt_{false};
   double imu_roll_{0.0};
   double imu_pitch_{0.0};
+  bool has_external_anchor_{false};
+  Pose2 external_anchor_pose_{};
+  double external_anchor_radius_m_{2.0};
+  double external_anchor_bonus_{0.10};
   bool imu_consumed_{true};    // true=上一帧已消费，新帧需重新积累
   int reject_streak_{0};
   int stable_tracking_streak_{0};

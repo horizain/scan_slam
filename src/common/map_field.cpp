@@ -363,8 +363,16 @@ bool MapField::build(
     const std::size_t stride = static_cast<std::size_t>(w + 1);
     if (compute_free_ps) {
       free_ps_.assign(static_cast<std::size_t>(h + 1) * stride, 0);
+      free_blk_w_ = 0;
+      free_blk_h_ = 0;
+      std::vector<std::uint64_t>().swap(free_blk_bits_);
     } else {
       std::vector<std::int32_t>().swap(free_ps_);
+      free_blk_w_ = (w + (1 << kFreeBlockShift) - 1) >> kFreeBlockShift;
+      free_blk_h_ = (h + (1 << kFreeBlockShift) - 1) >> kFreeBlockShift;
+      const std::size_t n_bits =
+        static_cast<std::size_t>(free_blk_w_) * static_cast<std::size_t>(free_blk_h_);
+      free_blk_bits_.assign((n_bits + 63u) >> 6, 0u);
     }
     free_cells_ = 0;
     free_xmin_ = w;
@@ -385,6 +393,13 @@ bool MapField::build(
           free_xmax_ = std::max(free_xmax_, x);
           free_ymin_ = std::min(free_ymin_, y);
           free_ymax_ = std::max(free_ymax_, y);
+          if (!compute_free_ps && !free_blk_bits_.empty()) {
+            const std::size_t bit_idx =
+              static_cast<std::size_t>(y >> kFreeBlockShift) *
+              static_cast<std::size_t>(free_blk_w_) +
+              static_cast<std::size_t>(x >> kFreeBlockShift);
+            free_blk_bits_[bit_idx >> 6] |= (std::uint64_t{1} << (bit_idx & 63u));
+          }
         }
         if (compute_free_ps) {
           free_ps_[ps_curr + static_cast<std::size_t>(x + 1)] =

@@ -453,6 +453,23 @@ void LocalizerPipeline::push_imu_tilt(double roll_rad, double pitch_rad)
   }
 }
 
+void LocalizerPipeline::set_external_anchor(
+  const Pose2 & pose, double radius_m, double score_bonus)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (core_) {
+    core_->set_external_anchor(pose, radius_m, score_bonus);
+  }
+}
+
+void LocalizerPipeline::clear_external_anchor()
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (core_) {
+    core_->clear_external_anchor();
+  }
+}
+
 void LocalizerPipeline::set_initial_pose(const Pose2 & pose, const Cov3 & cov)
 {
   std::lock_guard<std::mutex> lk(state_mtx_);

@@ -39,6 +39,55 @@ using detail::is_finite_pose;
 using detail::is_valid_spd_cov3;
 using detail::ScanObservation;
 
+double compute_reflector_and_anchor_bonus(
+  const IntensityLayer2D * intensity_layer,
+  const Pose2 & pose,
+  const Scan & scan,
+  double reflector_thresh,
+  double reflector_bonus,
+  bool has_anchor,
+  const Pose2 & anchor_pose,
+  double anchor_radius_m,
+  double anchor_bonus)
+{
+  double bonus = 0.0;
+  if (has_anchor && anchor_radius_m > 0.0 && anchor_bonus > 0.0) {
+    const double d = std::hypot(pose.x - anchor_pose.x, pose.y - anchor_pose.y);
+    if (d <= anchor_radius_m) {
+      bonus += anchor_bonus * (1.0 - 0.5 * (d / anchor_radius_m));
+    }
+  }
+  if (intensity_layer != nullptr && !intensity_layer->empty() &&
+    scan.hasIntensities() && reflector_bonus > 0.0)
+  {
+    const double cs = std::cos(pose.theta);
+    const double sn = std::sin(pose.theta);
+    int high_pts = 0;
+    int matched_pts = 0;
+    for (std::size_t i = 0; i < scan.points.size(); ++i) {
+      if (static_cast<double>(scan.intensities[i]) < reflector_thresh) {
+        continue;
+      }
+      ++high_pts;
+      const double wx = pose.x + cs * scan.points[i].x() - sn * scan.points[i].y();
+      const double wy = pose.y + sn * scan.points[i].x() + cs * scan.points[i].y();
+      double map_mean = 0.0;
+      double map_w = 0.0;
+      if (intensity_layer->sampleWorld(wx, wy, map_mean, map_w) &&
+        map_w > 0.0 && map_mean >= reflector_thresh * 0.75)
+      {
+        ++matched_pts;
+      }
+    }
+    if (high_pts >= 2 && matched_pts > 0) {
+      const double ratio =
+        static_cast<double>(matched_pts) / static_cast<double>(high_pts);
+      bonus += reflector_bonus * ratio;
+    }
+  }
+  return bonus;
+}
+
 }  // namespace
 
 void LocalizerCore::add_hypotheses(const std::vector<Pose2> & hyps)
@@ -401,16 +450,37 @@ bool LocalizerCore::try_promote_hypotheses(
       // 必须具备极高几何置信度（score>=0.85 且 inlier>=0.75）或经历足够累积运动消歧
       // （位移>=0.50m 或旋转>=0.35rad），防止对称圆弧走廊中短距离内误锁镜像假峰。
       const auto & best_h = hypotheses_[static_cast<std::size_t>(best_idx)];
+      const double net_disp = std::hypot(
+        best_mr.pose.x - best_h.seed_pose.x,
+        best_mr.pose.y - best_h.seed_pose.y);
+      const double net_rot = std::abs(
+        wrap_angle(best_mr.pose.theta - best_h.seed_pose.theta));
+      if (!first_fix_ && best_h.seeded_ambiguous &&
+        (cfg_.cold_ambig_min_disp_m > 0.0 || cfg_.cold_ambig_min_rot_rad > 0.0))
+      {
+        bool still_competing = false;
+        for (std::size_t i = 0; i < hypotheses_.size(); ++i) {
+          if (static_cast<int>(i) == best_idx || !evals[i].ok) {continue;}
+          if (is_distinct(evals[i].mr.pose, best_mr.pose) &&
+            (best_score - evals[i].mr.score) < cfg_.hyp_ambiguity_margin)
+          {
+            still_competing = true;
+            break;
+          }
+        }
+        const bool enough_cold_motion =
+          (cfg_.cold_ambig_min_disp_m > 0.0 && net_disp >= cfg_.cold_ambig_min_disp_m) ||
+          (cfg_.cold_ambig_min_rot_rad > 0.0 && net_rot >= cfg_.cold_ambig_min_rot_rad);
+        if (still_competing && !enough_cold_motion) {
+          prune_dead_hypotheses();
+          return false;
+        }
+      }
       if (!manual_global_ && first_fix_ && is_far_from_anchor(best_mr.pose) &&
         best_h.seeded_ambiguous)
       {
         const bool high_geom_lock =
           best_mr.score >= 0.85 && best_mr.inlier_ratio >= 0.75;
-        const double net_disp = std::hypot(
-          best_mr.pose.x - best_h.seed_pose.x,
-          best_mr.pose.y - best_h.seed_pose.y);
-        const double net_rot = std::abs(
-          wrap_angle(best_mr.pose.theta - best_h.seed_pose.theta));
         const bool enough_motion = net_disp >= 0.50 || net_rot >= 0.35;
         if (!high_geom_lock && !enough_motion) {
           prune_dead_hypotheses();
@@ -459,6 +529,7 @@ bool LocalizerCore::try_promote_hypotheses(
          << " local_reanchored=" << local_reanchored;
     log_message(LogLevel::kInfo, "HYP_PROMOTE", pmsg.str());
   }
+  has_external_anchor_ = false;
   last_pose_ = Pose2(best_mr.pose.x, best_mr.pose.y, wrap_angle(best_mr.pose.theta));
   Cov3 pose_cov = Cov3::Identity() * 0.04;
   if (is_valid_spd_cov3(best_mr.covariance)) {
@@ -710,6 +781,26 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
           }
         }
 
+        if (has_external_anchor_ ||
+          (intensity_layer_ != nullptr && !intensity_layer_->empty() &&
+          active_scan.hasIntensities()))
+        {
+          for (auto & d : dedup) {
+            const double b = compute_reflector_and_anchor_bonus(
+              intensity_layer_.get(), d.pose, active_scan,
+              cfg_.reflector_intensity_thresh, cfg_.reflector_global_bonus,
+              has_external_anchor_, external_anchor_pose_,
+              external_anchor_radius_m_, external_anchor_bonus_);
+            if (b > 0.0) {
+              d.eff_score = std::min(1.0, d.eff_score + b);
+            }
+          }
+          std::sort(dedup.begin(), dedup.end(),
+            [](const EvalCand & a, const EvalCand & b) {
+              return a.eff_score > b.eff_score;
+            });
+        }
+
         const auto & best = dedup[0];
 
         if (first_fix_ && !manual_global_) {
@@ -856,6 +947,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
           return true;
         }
 
+        has_external_anchor_ = false;
         last_pose_ = best.pose;
         const double prev_bvar = std::isfinite(P4_(3, 3)) ? P4_(3, 3) : 0.0;
         P4_ = Cov4::Zero();

@@ -131,7 +131,8 @@ public:
     const std::size_t base = n * (
       sizeof(float) + sizeof(float) + sizeof(std::int8_t) +
       swmax_u8_.size() * sizeof(std::uint8_t));
-    return base + free_ps_.size() * sizeof(std::int32_t);
+    return base + free_ps_.size() * sizeof(std::int32_t) +
+      free_blk_bits_.size() * sizeof(std::uint64_t);
   }
 
   bool valid() const {return valid_ && grid_ != nullptr;}
@@ -240,7 +241,41 @@ public:
     if (free_ps_.empty()) {
       const int x1 = bx + span - 1;
       const int y1 = by + span - 1;
-      return x1 >= free_xmin_ && bx <= free_xmax_ && y1 >= free_ymin_ && by <= free_ymax_;
+      if (x1 < free_xmin_ || bx > free_xmax_ || y1 < free_ymin_ || by > free_ymax_) {
+        return false;
+      }
+      if (free_blk_bits_.empty() || free_blk_w_ <= 0 || free_blk_h_ <= 0) {
+        return true;
+      }
+      const int cx0 = std::max(0, bx);
+      const int cy0 = std::max(0, by);
+      const int cx1 = std::min(grid_->width - 1, x1);
+      const int cy1 = std::min(grid_->height - 1, y1);
+      if (cx0 > cx1 || cy0 > cy1) {return false;}
+      const int gx0 = cx0 >> kFreeBlockShift;
+      const int gx1 = cx1 >> kFreeBlockShift;
+      const int gy0 = cy0 >> kFreeBlockShift;
+      const int gy1 = cy1 >> kFreeBlockShift;
+      for (int gy = gy0; gy <= gy1; ++gy) {
+        const std::size_t row_base =
+          static_cast<std::size_t>(gy) * static_cast<std::size_t>(free_blk_w_);
+        const std::size_t b0 = row_base + static_cast<std::size_t>(gx0);
+        const std::size_t b1 = row_base + static_cast<std::size_t>(gx1);
+        std::size_t w0 = b0 >> 6;
+        const std::size_t w1 = b1 >> 6;
+        const std::uint64_t m0 = (~std::uint64_t{0}) << (b0 & 63u);
+        const std::uint64_t m1 = (~std::uint64_t{0}) >> (63u - (b1 & 63u));
+        if (w0 == w1) {
+          if ((free_blk_bits_[w0] & (m0 & m1)) != 0u) {return true;}
+        } else {
+          if ((free_blk_bits_[w0] & m0) != 0u) {return true;}
+          for (++w0; w0 < w1; ++w0) {
+            if (free_blk_bits_[w0] != 0u) {return true;}
+          }
+          if ((free_blk_bits_[w1] & m1) != 0u) {return true;}
+        }
+      }
+      return false;
     }
     const int w = grid_->width;
     const int h = grid_->height;
@@ -281,7 +316,11 @@ private:
   std::vector<float> sdf_cells_;     // m，=0 于障碍表面
   std::vector<float> like_;          // [0,1]
   std::vector<std::vector<std::uint8_t>> swmax_u8_;  // ceil(255*swmax) 紧致上界金字塔
+  static constexpr int kFreeBlockShift = 2;  // 4x4 栅格 -> 1 bit（内存仅为 free_ps_ 的 1/512）
   std::vector<std::int32_t> free_ps_;  // (H+1)*(W+1) 可通行栅格 2D 前缀和
+  int free_blk_w_{0};
+  int free_blk_h_{0};
+  std::vector<std::uint64_t> free_blk_bits_;  // compute_free_ps=false 时的 1-bit 粗块空闲掩码
   std::size_t free_cells_{0};
   int free_xmin_{0}, free_xmax_{-1}, free_ymin_{0}, free_ymax_{-1};
   std::array<float, kWallOriBins> wall_ori_hist_{};

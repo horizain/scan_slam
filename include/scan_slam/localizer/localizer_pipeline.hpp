@@ -177,6 +177,9 @@ public:
     double blend_alpha = 0.65,
     const SubmapGrid::LifelongMergeOptions & opt = SubmapGrid::LifelongMergeOptions{}) const;
   void push_imu_tilt(double roll_rad, double pitch_rad);
+  void set_external_anchor(
+    const Pose2 & pose, double radius_m = 2.0, double score_bonus = 0.10);
+  void clear_external_anchor();
 
   void set_initial_pose(const Pose2 & pose, const Cov3 & cov = Cov3::Zero());
   void add_hypotheses(const std::vector<Pose2> & poses);
