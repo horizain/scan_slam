@@ -142,7 +142,70 @@ static void runAsyncGraphOpt(
   LoopWorkerResult * res_ptr)
 {
   LoopWorkerResult & res = *res_ptr;
-  runAsyncGraphOpt(job, external_graph, &res);
+  // 命中闭环且启用异步图优化时，按残差与批次决定立即求解或合并延后：
+  // 全局闭环 / 大残差闭环立即拉回，小残差局部闭环累计满批次后统一优化，降低求解与底图缓存失效频次。
+  const PoseGraph2D & opt_graph =
+    (external_graph != nullptr && external_graph->numNodes() >= 2u) ?
+    *external_graph : job.graph_snapshot;
+  if (res.found && job.run_async_opt && opt_graph.numNodes() >= 2u) {
+    bool should_opt = res.used_global_fallback;
+    if (!should_opt &&
+      res.edge.from_id >= 0 && res.edge.to_id >= 0 &&
+      static_cast<std::size_t>(res.edge.from_id) < opt_graph.numNodes() &&
+      static_cast<std::size_t>(res.edge.to_id) < opt_graph.numNodes())
+    {
+      const Pose2 pi = opt_graph.nodePose(res.edge.from_id);
+      const Pose2 pj = opt_graph.nodePose(res.edge.to_id);
+      const Pose2 pred = pi.inverse() * pj;
+      const Pose2 innov = res.edge.measurement.inverse() * pred;
+      const bool large_residual =
+        std::hypot(innov.x, innov.y) >= job.async_opt_immediate_trans_m ||
+        std::abs(wrap_angle(innov.theta)) >= job.async_opt_immediate_rot_rad;
+      const bool batch_ready =
+        (job.pending_unoptimized_loop_edges + 1) >= std::max(1, job.async_opt_batch_edges);
+      should_opt = large_residual || batch_ready;
+    } else if (!should_opt) {
+      should_opt = true;
+    }
+
+    if (should_opt) {
+      PoseGraph2D g = opt_graph;
+      g.addEdge(res.edge);
+      // 后台异步闭环仅回传优化位姿，关闭联合标定附加 3 维稠密边与回代方差计算；
+      // 大图在线优化自动切换子图锚点级凝聚求解，将数千关键帧压缩至数十子图节点
+      PoseGraphOptions precheck_opt = job.graph_opt;
+      precheck_opt.enable_joint_calib_opt = false;
+      const std::size_t min_kfs = static_cast<std::size_t>(
+        std::max(32, precheck_opt.submap_opt_min_keyframes));
+      PoseGraphStats opt_stats;
+      if (job.submap_anchor_kf_ids.size() >= 3u &&
+        (precheck_opt.enable_submap_level_opt || g.numNodes() >= min_kfs)) {
+        opt_stats = g.optimizeSubmapCondensed(job.submap_anchor_kf_ids, precheck_opt);
+      } else {
+        opt_stats = g.optimize(precheck_opt);
+      }
+      res.gnc_rejected_details = std::move(opt_stats.gnc_rejected_details);
+      if (external_graph != nullptr) {
+        external_graph->syncGncStateFrom(g);
+      }
+      if (!g.edges().empty()) {
+        const auto & last_e = g.edges().back();
+        if (last_e.is_loop_closure &&
+          last_e.from_id == res.edge.from_id && last_e.to_id == res.edge.to_id)
+        {
+          res.edge.gnc_reject_streak = last_e.gnc_reject_streak;
+          res.edge.gnc_dormant = last_e.gnc_dormant;
+        }
+      }
+      const std::size_t n_nodes = g.numNodes();
+      res.optimized_poses.reserve(n_nodes);
+      for (std::size_t i = 0; i < n_nodes; ++i) {
+        res.optimized_poses.push_back(g.nodePose(static_cast<int>(i)));
+      }
+    } else {
+      res.deferred_opt = true;
+    }
+  }
 }
 
 LoopWorkerResult AsyncLoopWorker::evaluateJob(
@@ -621,70 +684,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
-  // 命中闭环且启用异步图优化时，按残差与批次决定立即求解或合并延后：
-  // 全局闭环 / 大残差闭环立即拉回，小残差局部闭环累计满批次后统一优化，降低求解与底图缓存失效频次。
-  const PoseGraph2D & opt_graph =
-    (external_graph != nullptr && external_graph->numNodes() >= 2u) ?
-    *external_graph : job.graph_snapshot;
-  if (res.found && job.run_async_opt && opt_graph.numNodes() >= 2u) {
-    bool should_opt = res.used_global_fallback;
-    if (!should_opt &&
-      res.edge.from_id >= 0 && res.edge.to_id >= 0 &&
-      static_cast<std::size_t>(res.edge.from_id) < opt_graph.numNodes() &&
-      static_cast<std::size_t>(res.edge.to_id) < opt_graph.numNodes())
-    {
-      const Pose2 pi = opt_graph.nodePose(res.edge.from_id);
-      const Pose2 pj = opt_graph.nodePose(res.edge.to_id);
-      const Pose2 pred = pi.inverse() * pj;
-      const Pose2 innov = res.edge.measurement.inverse() * pred;
-      const bool large_residual =
-        std::hypot(innov.x, innov.y) >= job.async_opt_immediate_trans_m ||
-        std::abs(wrap_angle(innov.theta)) >= job.async_opt_immediate_rot_rad;
-      const bool batch_ready =
-        (job.pending_unoptimized_loop_edges + 1) >= std::max(1, job.async_opt_batch_edges);
-      should_opt = large_residual || batch_ready;
-    } else if (!should_opt) {
-      should_opt = true;
-    }
-
-    if (should_opt) {
-      PoseGraph2D g = opt_graph;
-      g.addEdge(res.edge);
-      // 后台异步闭环仅回传优化位姿，关闭联合标定附加 3 维稠密边与回代方差计算；
-      // 大图在线优化自动切换子图锚点级凝聚求解，将数千关键帧压缩至数十子图节点
-      PoseGraphOptions precheck_opt = job.graph_opt;
-      precheck_opt.enable_joint_calib_opt = false;
-      const std::size_t min_kfs = static_cast<std::size_t>(
-        std::max(32, precheck_opt.submap_opt_min_keyframes));
-      PoseGraphStats opt_stats;
-      if (job.submap_anchor_kf_ids.size() >= 3u &&
-        (precheck_opt.enable_submap_level_opt || g.numNodes() >= min_kfs)) {
-        opt_stats = g.optimizeSubmapCondensed(job.submap_anchor_kf_ids, precheck_opt);
-      } else {
-        opt_stats = g.optimize(precheck_opt);
-      }
-      res.gnc_rejected_details = std::move(opt_stats.gnc_rejected_details);
-      if (external_graph != nullptr) {
-        external_graph->syncGncStateFrom(g);
-      }
-      if (!g.edges().empty()) {
-        const auto & last_e = g.edges().back();
-        if (last_e.is_loop_closure &&
-          last_e.from_id == res.edge.from_id && last_e.to_id == res.edge.to_id)
-        {
-          res.edge.gnc_reject_streak = last_e.gnc_reject_streak;
-          res.edge.gnc_dormant = last_e.gnc_dormant;
-        }
-      }
-      const std::size_t n_nodes = g.numNodes();
-      res.optimized_poses.reserve(n_nodes);
-      for (std::size_t i = 0; i < n_nodes; ++i) {
-        res.optimized_poses.push_back(g.nodePose(static_cast<int>(i)));
-      }
-    } else {
-      res.deferred_opt = true;
-    }
-  }
+  runAsyncGraphOpt(job, external_graph, &res);
 
   const auto t1 = std::chrono::steady_clock::now();
   res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
