@@ -340,13 +340,29 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
     max_r2 = std::max(max_r2, std::max(0.0, e.dot(edges_[i].information * e)));
   }
 
+  // 快路径：所有回环初始残差均在截断门限内时，无外点需退火，直接单次全权重求解
+  if (max_r2 <= barc2) {
+    PoseGraphOptions fast_opt = opt;
+    fast_opt.use_gnc_tls = false;
+    for (const auto & sl : saved_loops) {
+      edges_[sl.idx].is_loop_closure = false;
+    }
+    total_stats = optimize(fast_opt);
+    for (const auto & sl : saved_loops) {
+      edges_[sl.idx].is_loop_closure = true;
+      edges_[sl.idx].information = sl.orig_info;
+      edges_[sl.idx].multi_frame_confirmed = sl.orig_confirmed;
+    }
+    return total_stats;
+  }
+
   std::vector<double> weights(saved_loops.size(), 1.0);
   double mu = (2.0 * max_r2 > barc2) ? (barc2 / std::max(1e-6, 2.0 * max_r2 - barc2)) : 1.0;
   mu = std::clamp(mu, 1e-4, 1.0);
 
   PoseGraphOptions inner_opt = opt;
   inner_opt.use_gnc_tls = false;
-  inner_opt.max_iterations = std::max(8, opt.max_iterations / 3);
+  inner_opt.max_iterations = std::max(6, opt.max_iterations / 5);
 
   for (int outer = 0; outer < max_outer; ++outer) {
     for (std::size_t k = 0; k < saved_loops.size(); ++k) {
@@ -363,6 +379,7 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
     total_stats.converged = st.converged;
 
     bool all_binary = true;
+    const bool early_stage = (outer * 2 < max_outer);
     for (std::size_t k = 0; k < saved_loops.size(); ++k) {
       const auto & sl = saved_loops[k];
       const auto & edge = edges_[sl.idx];
@@ -371,7 +388,10 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
         nodes_[static_cast<std::size_t>(edge.to_id)].pose,
         edge.measurement);
       const double r2 = std::max(0.0, e.dot(sl.orig_info * e));
-      weights[k] = gncTlsWeight(r2, barc2, mu);
+      // 经 PCM 多帧确认的大环路回环放宽截断尺度，防止位姿尚未拉回前被提前截断归零
+      const double eff_barc2 = sl.orig_confirmed ?
+        (early_stage ? std::max(barc2 * 16.0, 144.0) : std::max(barc2 * 4.0, 36.0)) : barc2;
+      weights[k] = gncTlsWeight(r2, eff_barc2, mu);
       if (weights[k] > 1e-3 && weights[k] < 1.0 - 1e-3) {
         all_binary = false;
       }
@@ -391,7 +411,10 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
     edge.is_loop_closure = false;
     edge.information = w * saved_loops[k].orig_info;
   }
-  const PoseGraphStats final_st = optimize(inner_opt);
+  PoseGraphOptions polish_opt = opt;
+  polish_opt.use_gnc_tls = false;
+  polish_opt.max_iterations = std::max(10, opt.max_iterations / 2);
+  const PoseGraphStats final_st = optimize(polish_opt);
   total_stats.iterations += final_st.iterations;
   total_stats.final_cost = final_st.final_cost;
   total_stats.converged = final_st.converged;
