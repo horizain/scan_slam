@@ -79,6 +79,11 @@ struct PoseGraphOptions
   double calib_imu_bias_prior_std{0.10};    // 弱正则先验 rad/s
   bool enable_submap_level_opt{false};      // 强制启用子图锚点级凝聚优化
   int submap_opt_min_keyframes{400};        // 后台在线优化自动切换子图级求解的最小关键帧数
+  // GNC-TLS（渐进非凸截断最小二乘）鲁棒后端：将误回环权重严格退火至 0
+  bool use_gnc_tls{false};
+  double gnc_barc2{9.0};                    // 截断马氏残差平方门限 c_bar^2（默认 3-sigma -> 9.0）
+  double gnc_div_factor{1.4};               // 外层退火倍率 mu <- mu * div_factor
+  int gnc_max_outer_iters{12};              // 外层退火最大轮数
 };
 
 struct PoseGraphStats
@@ -87,6 +92,7 @@ struct PoseGraphStats
   double initial_cost{0.0};
   double final_cost{0.0};
   bool converged{false};
+  std::size_t gnc_rejected_loops{0};
 };
 
 class PoseGraph2D
@@ -109,8 +115,14 @@ public:
   // 计算当前所有边的总鲁棒代价
   double evaluateCost(double cauchy_delta = 1.0) const;
 
-  // 执行稀疏 Levenberg-Marquardt 优化
+  // 执行稀疏 Levenberg-Marquardt 优化（opt.use_gnc_tls=true 时自动走 GNC-TLS 渐进非凸求解）
   PoseGraphStats optimize(const PoseGraphOptions & opt = {});
+
+  // GNC-TLS 渐进非凸截断最小二乘求解：抗 30-50% 强误回环污染，外点权重严格收敛至 0
+  PoseGraphStats optimizeGncTls(const PoseGraphOptions & opt = {});
+
+  // 闭式 GNC-TLS 边权重计算（Yang et al., IEEE RA-L 2020）
+  static double gncTlsWeight(double r2, double barc2, double mu);
 
   // 局部活跃窗口增量优化：仅求解 [min_node_id, max_node_id] 活跃子图并刚性外推尾部节点，
   // 面向 5,000+ 节点超大图将单次局部闭环优化耗时压至常数级

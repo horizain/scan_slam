@@ -295,6 +295,7 @@ void MapperCore::reset()
   kf_raw_odom_fwd_m_ = 0.0;
   kf_has_raw_odom_ = false;
   has_imu_tilt_ = false;
+  adaptive_trim_.reset();
   imu_roll_ = 0.0;
   imu_pitch_ = 0.0;
   gyro_bias_ = 0.0;
@@ -839,6 +840,9 @@ MapperUpdate MapperCore::processScanWithDelta(
   mopt.step_ang = cfg_.match_step_ang;
   mopt.huber_delta = cfg_.match_huber_delta;
   mopt.max_iterations = cfg_.match_max_iterations;
+  if (cfg_.enable_adaptive_trim_dist) {
+    mopt.trim_dist = adaptive_trim_.computeThreshold();
+  }
 
   // 增量位姿 + 陀螺零偏 4D 各向异性 EKF 预测 [x, y, theta, b_g]
   // 位姿块采用单步增量先验避免长走廊跨帧 y-theta 虚假耦合，b_g 块持续跨帧传播并经 -dt 耦合至航向
@@ -1153,6 +1157,10 @@ MapperUpdate MapperCore::processScanWithDelta(
     online_calib_.update(
       est_world, calib_odom_accum_, match_ok && !used_recovery,
       mr.score, mr.inlier_ratio);
+  }
+  if (cfg_.enable_adaptive_trim_dist && match_ok) {
+    const Pose2 dev = prior_world.inverse() * current_pose_;
+    adaptive_trim_.updateModelDeviation(std::hypot(dev.x, dev.y));
   }
   out.pose = current_pose_;
   out.gyro_bias = gyro_bias_;
