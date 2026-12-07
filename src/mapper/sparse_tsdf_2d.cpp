@@ -83,8 +83,7 @@ void SparseTsdf2D::updateCell(int gx, int gy, float sdf_m, bool is_surface_hit)
     c.perm_tsdf = (c.perm_tsdf * c.perm_w + clamped * w_inc) / pw_new;
     c.perm_w = pw_new;
   } else if (is_surface_hit && c.trans_w >= cfg_.promote_min_weight &&
-    std::abs(c.trans_tsdf) <= static_cast<float>(cfg_.resolution_m) * 1.5f)
-  {
+    std::abs(c.trans_tsdf) <= static_cast<float>(cfg_.resolution_m) * 1.5f) {
     c.perm_tsdf = c.trans_tsdf;
     c.perm_w = c.trans_w;
   }

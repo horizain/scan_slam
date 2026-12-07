@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <unordered_map>
 
-#include <Eigen/Core>
 
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/se2.hpp"
