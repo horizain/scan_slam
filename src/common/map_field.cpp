@@ -168,18 +168,18 @@ std::size_t MapField::estimateMemoryBytes(
 bool MapField::build(
   const OccupancyGrid & grid, double sigma_m,
   int occupied_thresh, int free_thresh, int max_pool_levels,
-  bool compute_free_edt, std::size_t max_memory_mb)
+  bool compute_free_edt, std::size_t max_memory_mb, bool compute_free_ps)
 {
   return build(
     std::make_shared<OccupancyGrid>(grid), sigma_m,
     occupied_thresh, free_thresh, max_pool_levels, compute_free_edt,
-    max_memory_mb);
+    max_memory_mb, compute_free_ps);
 }
 
 bool MapField::build(
   std::shared_ptr<const OccupancyGrid> grid, double sigma_m,
   int occupied_thresh, int free_thresh, int max_pool_levels,
-  bool compute_free_edt, std::size_t max_memory_mb)
+  bool compute_free_edt, std::size_t max_memory_mb, bool compute_free_ps)
 {
   const ScopedThreadName scoped_name(
     get_current_thread_name() == "smap_mapbuild" ? "" : "sloc_mapbuild");
@@ -356,12 +356,16 @@ bool MapField::build(
     swmax_u8_.push_back(std::move(dst));
   }
 
-  // 构建可通行栅格（0 <= c <= occupied_thresh_）2D 前缀和，供全局搜索 O(1) 跳过空块
+  // 构建可通行栅格边界及可选 2D 前缀和（闭环子图可跳过 4B/格前缀和，改由包围盒兜底）
   {
     const int w = grid_->width;
     const int h = grid_->height;
     const std::size_t stride = static_cast<std::size_t>(w + 1);
-    free_ps_.assign(static_cast<std::size_t>(h + 1) * stride, 0);
+    if (compute_free_ps) {
+      free_ps_.assign(static_cast<std::size_t>(h + 1) * stride, 0);
+    } else {
+      std::vector<std::int32_t>().swap(free_ps_);
+    }
     free_cells_ = 0;
     free_xmin_ = w;
     free_xmax_ = -1;
@@ -382,8 +386,10 @@ bool MapField::build(
           free_ymin_ = std::min(free_ymin_, y);
           free_ymax_ = std::max(free_ymax_, y);
         }
-        free_ps_[ps_curr + static_cast<std::size_t>(x + 1)] =
-          free_ps_[ps_prev + static_cast<std::size_t>(x + 1)] + row_sum;
+        if (compute_free_ps) {
+          free_ps_[ps_curr + static_cast<std::size_t>(x + 1)] =
+            free_ps_[ps_prev + static_cast<std::size_t>(x + 1)] + row_sum;
+        }
       }
     }
   }

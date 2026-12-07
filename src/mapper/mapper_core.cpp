@@ -246,6 +246,9 @@ MapperCore::MapperCore(const MapperConfig & cfg)
 : cfg_(cfg), online_calib_(cfg.online_calib)
 {
   cfg_.submap_num_scans = std::max(6, cfg_.submap_num_scans);
+  if (cfg_.enable_coarse_loop_field) {
+    cfg_.loop_map_resolution_m = std::max(cfg_.loop_map_resolution_m, 0.10);
+  }
   if (cfg_.use_intensity_frontend || cfg_.use_intensity_loop) {
     cfg_.submap.use_intensity_layer = true;
   }

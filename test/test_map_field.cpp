@@ -345,6 +345,29 @@ TEST(MapFieldTest, MapPriorDetectsCorridorDegeneracyAndCornerLocalizability)
   EXPECT_GT(p_room.localizability, 0.40);
 }
 
+
+TEST(MapFieldTest, SlimLoopFieldSkipsPrefixSumAndSavesMemory)
+{
+  auto grid = std::make_shared<sloc::OccupancyGrid>();
+  grid->width = 64;
+  grid->height = 64;
+  grid->resolution = 0.05;
+  grid->cells.assign(64u * 64u, 0);
+  for (int x = 0; x < 64; ++x) {
+    grid->cells[static_cast<std::size_t>(x)] = 100;
+    grid->cells[static_cast<std::size_t>(63 * 64 + x)] = 100;
+  }
+  sloc::MapField full_field;
+  sloc::MapField slim_field;
+  ASSERT_TRUE(full_field.build(grid, 0.20, 65, 25, 8, true, 0u, true));
+  ASSERT_TRUE(slim_field.build(grid, 0.20, 65, 25, 5, true, 0u, false));
+  EXPECT_LT(slim_field.residentMemoryBytes(), full_field.residentMemoryBytes());
+  EXPECT_GT(slim_field.freeCells(), 0u);
+  int xmin = 0, xmax = -1, ymin = 0, ymax = -1;
+  slim_field.freeBounds(xmin, xmax, ymin, ymax);
+  EXPECT_TRUE(slim_field.hasFreeInBlock(xmin, ymin, 4));
+}
+
 }  // namespace
 
 TEST(MapFieldTest, FreeBlockPrefixSumAndBoundsQuery)
