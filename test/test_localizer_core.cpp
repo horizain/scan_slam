@@ -2430,3 +2430,166 @@ TEST(LocalizerCoreTest, TiltGuardInflatesObservationCovAndLongitudinalDegeneracy
   // 倾角门控膨胀观测协方差后，EKF 对倾斜扫描的拉动幅度应明显小于水平帧
   EXPECT_LT(out_tilt.pose.x - 3.0, out_level.pose.x - 3.0);
 }
+
+TEST(LocalizerCoreTest, ColdStartAmbiguousPoolRequiresMotionBeforePromotion)
+{
+  struct SymCorridorMatcher : public sloc::Matcher
+  {
+    sloc::MatchResult match(
+      const sloc::MapField &, const sloc::Pose2 & prior,
+      const sloc::Scan &, const sloc::MatchOptions &) const override
+    {
+      sloc::MatchResult r;
+      r.valid = true;
+      r.pose = prior;
+      // 两个对称分支分差极小（< hyp_ambiguity_margin）
+      r.score = (prior.x < 6.0) ? 0.89 : 0.88;
+      r.inlier_ratio = 0.90;
+      r.covariance = sloc::Cov3::Identity() * 1e-3;
+      return r;
+    }
+  };
+
+  const auto & wf = shared_warehouse();
+  sloc::Scan scan;
+  for (int i = 0; i < 24; ++i) {
+    const double a = static_cast<double>(i) * (2.0 * 3.1415926 / 24.0);
+    scan.points.emplace_back(2.0 * std::cos(a), 2.0 * std::sin(a));
+  }
+
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.min_score = 0.45;
+  cfg.min_inlier_ratio = 0.50;
+  cfg.hyp_min_score = 0.70;
+  cfg.hyp_min_inlier = 0.65;
+  cfg.hyp_ambiguity_margin = 0.03;
+  cfg.hyp_promote_posterior = 0.55;
+  cfg.cold_ambig_min_disp_m = 0.80;
+  cfg.cold_ambig_min_rot_rad = 0.35;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(std::make_shared<SymCorridorMatcher>());
+  bool called = false;
+  core.set_global_multi_fn([&](const sloc::Scan &) {
+    sloc::GlobalResult g;
+    if (!called) {
+      called = true;
+      g.valid = true;
+      g.score = 0.89;
+      g.pose = sloc::Pose2(3.0, 5.0, 0.0);
+      g.alternates.push_back(sloc::Pose2(10.0, 5.0, 0.0));
+    }
+    return g;
+  });
+
+  core.request_global(true);
+  sloc::Pose2 odom(0.0, 0.0, 0.0);
+  core.on_odom(odom);
+  const auto out0 = core.on_scan(scan);
+  EXPECT_EQ(out0.state, sloc::LocState::GLOBAL);
+
+  // 静止状态下即使多帧推进，对称竞争假设仍在歧义带内，禁止提前晋升
+  for (int i = 0; i < 5; ++i) {
+    core.on_odom(odom);
+    const auto out_static = core.on_scan(scan);
+    EXPECT_EQ(out_static.state, sloc::LocState::GLOBAL);
+  }
+
+  // 累计位移达到 0.90 m (>= 0.80 m) 后，放行晋升到 TRACKING
+  bool promoted = false;
+  for (int i = 1; i <= 5; ++i) {
+    odom.x += 0.25;
+    core.on_odom(odom);
+    const auto out_move = core.on_scan(scan);
+    if (out_move.state == sloc::LocState::TRACKING) {
+      promoted = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(promoted);
+}
+
+TEST(LocalizerCoreTest, ReflectorAndExternalAnchorBreakColdStartSymmetry)
+{
+  struct EqualScoreMatcher : public sloc::Matcher
+  {
+    sloc::MatchResult match(
+      const sloc::MapField &, const sloc::Pose2 & prior,
+      const sloc::Scan &, const sloc::MatchOptions &) const override
+    {
+      sloc::MatchResult r;
+      r.valid = true;
+      r.pose = prior;
+      r.score = 0.86;
+      r.inlier_ratio = 0.90;
+      r.covariance = sloc::Cov3::Identity() * 1e-3;
+      return r;
+    }
+  };
+
+  const auto & wf = shared_warehouse();
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.min_score = 0.45;
+  cfg.min_inlier_ratio = 0.50;
+  cfg.hyp_min_score = 0.70;
+  cfg.hyp_min_inlier = 0.65;
+  cfg.hyp_ambiguity_margin = 0.03;
+
+  // 1) 外部锚点先验打破对称性，单帧锁定 x=10.0
+  {
+    sloc::LocalizerCore core(cfg);
+    core.set_map(wf.field);
+    core.set_matcher(std::make_shared<EqualScoreMatcher>());
+    core.set_external_anchor(sloc::Pose2(10.0, 5.0, 0.0), 2.0, 0.10);
+    core.set_global_multi_fn([](const sloc::Scan &) {
+      sloc::GlobalResult g;
+      g.valid = true;
+      g.score = 0.86;
+      g.pose = sloc::Pose2(3.0, 5.0, 0.0);
+      g.alternates.push_back(sloc::Pose2(10.0, 5.0, 0.0));
+      return g;
+    });
+    sloc::Scan dummy;
+    dummy.points.emplace_back(1.0, 0.0);
+    core.request_global(true);
+    const auto out = core.on_scan(dummy);
+    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+    EXPECT_TRUE(out.accepted);
+    EXPECT_NEAR(out.pose.x, 10.0, 0.05);
+  }
+
+  // 2) 仅靠反光柱强度层打破对称性，单帧锁定 x=10.0
+  {
+    auto ilayer = std::make_shared<sloc::IntensityLayer2D>();
+    ilayer->ensureGrid(400, 200, 0.0, 0.0, 0.05);
+    sloc::Scan map_refl;
+    for (int k = 0; k < 4; ++k) {
+      map_refl.points.emplace_back(1.0, static_cast<double>(k) * 0.05);
+      map_refl.intensities.push_back(240.0f);
+    }
+    ilayer->insertScan(sloc::Pose2(10.0, 5.0, 0.0), map_refl);
+
+    sloc::LocalizerCore core(cfg);
+    core.set_map(wf.field);
+    core.set_intensity_layer(ilayer);
+    core.set_matcher(std::make_shared<EqualScoreMatcher>());
+    core.set_global_multi_fn([](const sloc::Scan &) {
+      sloc::GlobalResult g;
+      g.valid = true;
+      g.score = 0.86;
+      g.pose = sloc::Pose2(3.0, 5.0, 0.0);
+      g.alternates.push_back(sloc::Pose2(10.0, 5.0, 0.0));
+      return g;
+    });
+    core.request_global(true);
+    const auto out = core.on_scan(map_refl);
+    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+    EXPECT_TRUE(out.accepted);
+    EXPECT_NEAR(out.pose.x, 10.0, 0.05);
+  }
+}

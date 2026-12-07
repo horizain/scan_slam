@@ -287,6 +287,25 @@ void LocalizerCore::on_imu_tilt(double roll_rad, double pitch_rad)
   has_imu_tilt_ = true;
 }
 
+void LocalizerCore::set_external_anchor(
+  const Pose2 & pose, double radius_m, double score_bonus)
+{
+  if (!is_finite_pose(pose) || !std::isfinite(radius_m) || radius_m <= 0.0 ||
+    !std::isfinite(score_bonus) || score_bonus <= 0.0)
+  {
+    return;
+  }
+  external_anchor_pose_ = Pose2(pose.x, pose.y, wrap_angle(pose.theta));
+  external_anchor_radius_m_ = radius_m;
+  external_anchor_bonus_ = std::clamp(score_bonus, 0.0, 0.30);
+  has_external_anchor_ = true;
+}
+
+void LocalizerCore::clear_external_anchor()
+{
+  has_external_anchor_ = false;
+}
+
 void LocalizerCore::on_imu_gyro(double wz, double dt)
 {
   if (!cfg_.use_imu_yaw || !std::isfinite(wz) || !std::isfinite(dt) || dt <= 0.0) {

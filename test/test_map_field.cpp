@@ -484,7 +484,7 @@ TEST(MapFieldTest, ApplySubpixelTsdfRefinesWallCellsWithoutCorruptingUnknown)
   g.cells.assign(100, 0);
   g.cells[5 * 10 + 5] = 100;  // wall cell
   g.cells[0] = -1;            // unknown cell
-  MapField mf;
+  sloc::MapField mf;
   ASSERT_TRUE(mf.build(g, 0.20));
   const float unk_before = mf.cellSdf(0, 0);
   EXPECT_LT(unk_before, 0.0f);
@@ -497,4 +497,52 @@ TEST(MapFieldTest, ApplySubpixelTsdfRefinesWallCellsWithoutCorruptingUnknown)
 
   EXPECT_NEAR(mf.cellSdf(5, 5), -0.015f, 0.002f);
   EXPECT_FLOAT_EQ(mf.cellSdf(0, 0), unk_before);
+}
+
+TEST(MapFieldTest, CoarseFreeBitsetPrunesEmptyBlocksWithNegligibleMemory)
+{
+  auto grid = std::make_shared<sloc::OccupancyGrid>();
+  grid->width = 256;
+  grid->height = 256;
+  grid->resolution = 0.05;
+  grid->origin_x = 0.0;
+  grid->origin_y = 0.0;
+  grid->cells.assign(static_cast<std::size_t>(grid->width) * grid->height, -1);
+
+  // 仅在左下与右上象限填充可通行区域（带边界墙），使包围盒覆盖全图但左上/右下完全空置
+  auto fill_room = [&](int x0, int y0, int x1, int y1) {
+      for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+          const bool border = (x == x0 || x == x1 || y == y0 || y == y1);
+          grid->cells[static_cast<std::size_t>(y) * grid->width + x] = border ? 100 : 0;
+        }
+      }
+    };
+  fill_room(8, 8, 96, 96);
+  fill_room(160, 160, 248, 248);
+
+  sloc::MapField full_field;
+  ASSERT_TRUE(full_field.build(grid, 0.20, 65, 25, 5, false, 0u, true));
+  sloc::MapField slim_field;
+  ASSERT_TRUE(slim_field.build(grid, 0.20, 65, 25, 5, false, 0u, false));
+
+  // 1) 1-bit 粗块掩码相比 4B/格前缀和节省 >95% 额外内存
+  const std::size_t ps_bytes =
+    static_cast<std::size_t>(grid->width + 1) * (grid->height + 1) * sizeof(std::int32_t);
+  EXPECT_GT(full_field.residentMemoryBytes(), slim_field.residentMemoryBytes() + (ps_bytes * 9) / 10);
+
+  // 2) 空置象限（左上与右下）应被准确剪枝返回 false
+  EXPECT_FALSE(slim_field.hasFreeInBlock(16, 176, 32));
+  EXPECT_FALSE(slim_field.hasFreeInBlock(176, 16, 32));
+  EXPECT_TRUE(slim_field.hasFreeInBlock(24, 24, 16));
+  EXPECT_TRUE(slim_field.hasFreeInBlock(184, 184, 16));
+
+  // 3) 零漏剪：凡 full_field 判定有可通行格的块，slim_field 绝不可误剪为 false
+  for (int y = 0; y < grid->height; y += 8) {
+    for (int x = 0; x < grid->width; x += 8) {
+      if (full_field.hasFreeInBlock(x, y, 8)) {
+        EXPECT_TRUE(slim_field.hasFreeInBlock(x, y, 8)) << "x=" << x << " y=" << y;
+      }
+    }
+  }
 }
