@@ -654,9 +654,11 @@ GlobalResult global_correlative(
     if (use_time_budget && expanded >= next_time_check) {
       next_time_check = expanded + 2048;
       const double el = elapsed_ms();
+      const double refine_reserve_cap_ms = std::max(0.0, 0.25 * max_time_ms);
       const double refine_reserve_ms = std::clamp(
         25.0 * static_cast<double>(hyps.size()),
-        60.0, 0.25 * max_time_ms);
+        std::min(60.0, refine_reserve_cap_ms),
+        refine_reserve_cap_ms);
       const double coarse_limit_ms = std::max(0.0, max_time_ms - refine_reserve_ms);
       if ((!hyps.empty() && el >= coarse_limit_ms) ||
         el >= max_time_ms)
