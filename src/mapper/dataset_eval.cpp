@@ -103,6 +103,8 @@ struct EvalArgs
   bool sync_mode{false};
   bool no_odom{false};
   bool coarse_loop_field{false};
+  bool use_gnc_tls{false};
+  bool adaptive_trim{false};
   double resolution{-1.0};
   double max_range{30.0};
   int submap_scans{-1};
@@ -717,6 +719,10 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.no_odom = true;
     } else if (arg == "--coarse-loop-field") {
       a.coarse_loop_field = true;
+    } else if (arg == "--gnc-tls") {
+      a.use_gnc_tls = true;
+    } else if (arg == "--adaptive-trim") {
+      a.adaptive_trim = true;
     } else if (arg == "--resolution") {
       a.resolution = std::stod(need_val(arg));
     } else if (arg == "--max-range") {
@@ -788,6 +794,12 @@ int main(int argc, char ** argv)
   if (args.coarse_loop_field) {
     pcfg.core.enable_coarse_loop_field = true;
     pcfg.core.loop_map_resolution_m = std::max(pcfg.core.loop_map_resolution_m, 0.10);
+  }
+  if (args.use_gnc_tls) {
+    pcfg.core.graph_opt.use_gnc_tls = true;
+  }
+  if (args.adaptive_trim) {
+    pcfg.core.enable_adaptive_trim_dist = true;
   }
   pcfg.core.submap.max_ray_range = args.max_range;
   pcfg.core.async_loop_closure = !args.sync_mode;
