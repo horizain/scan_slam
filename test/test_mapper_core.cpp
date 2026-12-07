@@ -1927,3 +1927,45 @@ TEST(MapperCoreTest, TiltGuardBlocksMapWriteOnExcessivePitchOrRoll)
   const auto out_level = mapper.processScan(0.2, sim::make_scan(wh, gt, scfg, rng), odom);
   EXPECT_TRUE(out_level.map_write_allowed);
 }
+
+TEST(MapperCoreTest, RemoveBadLoopEdgeAndReoptimizeRestoresTrajectory)
+{
+  PoseGraph2D g;
+  g.addNode(Pose2(0.0, 0.0, 0.0), true);
+  g.addNode(Pose2(1.0, 0.0, 0.0), false);
+  g.addNode(Pose2(2.0, 0.0, 0.0), false);
+
+  PoseEdge2D e01;
+  e01.from_id = 0;
+  e01.to_id = 1;
+  e01.measurement = Pose2(1.0, 0.0, 0.0);
+  e01.information = Eigen::Matrix3d::Identity() * 100.0;
+  g.addEdge(e01);
+
+  PoseEdge2D e12;
+  e12.from_id = 1;
+  e12.to_id = 2;
+  e12.measurement = Pose2(1.0, 0.0, 0.0);
+  e12.information = Eigen::Matrix3d::Identity() * 100.0;
+  g.addEdge(e12);
+
+  // 注入一条错误回环边把 node 2 拉偏
+  PoseEdge2D bad_loop;
+  bad_loop.from_id = 0;
+  bad_loop.to_id = 2;
+  bad_loop.measurement = Pose2(0.5, 1.5, 0.0);
+  bad_loop.information = Eigen::Matrix3d::Identity() * 200.0;
+  bad_loop.is_loop_closure = true;
+  g.addEdge(bad_loop);
+  EXPECT_EQ(g.numLoopEdges(), 1u);
+
+  g.optimize();
+  EXPECT_GT(std::abs(g.nodePose(2).y), 0.005);
+
+  // 剔除错误回环边并重优化，轨迹恢复到 y=0 直线
+  ASSERT_TRUE(g.removeEdgeByIndex(2u));
+  EXPECT_EQ(g.numLoopEdges(), 0u);
+  g.optimize();
+  EXPECT_NEAR(g.nodePose(2).x, 2.0, 1e-3);
+  EXPECT_NEAR(g.nodePose(2).y, 0.0, 1e-3);
+}

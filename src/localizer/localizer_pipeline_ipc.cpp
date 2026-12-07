@@ -165,6 +165,24 @@ std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
     const bool ok = request_global(true, 0.0);
     return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"relocalize rejected\"}";
   }
+  if (cmd == "switch_map") {
+    std::string map_path;
+    if (!json_get_string(req_json, "path", map_path) || map_path.empty()) {
+      return "{\"ok\":false,\"error\":\"missing path\"}";
+    }
+    std::string zones_path;
+    (void)json_get_string(req_json, "zones", zones_path);
+    double ix = 0.0;
+    double iy = 0.0;
+    double ith = 0.0;
+    const bool has_xy = json_get_double(req_json, "x", ix) &&
+      json_get_double(req_json, "y", iy);
+    (void)json_get_double(req_json, "theta", ith);
+    if (!switch_map(map_path, has_xy, Pose2(ix, iy, ith), zones_path)) {
+      return "{\"ok\":false,\"error\":\"switch_map failed\"}";
+    }
+    return "{\"ok\":true,\"map_hash\":\"" + json_escape(map_hash()) + "\"}";
+  }
   if (cmd == "record_start") {
     std::string out_path;
     if (!json_get_string(req_json, "out", out_path)) {

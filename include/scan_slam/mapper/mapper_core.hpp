@@ -492,6 +492,7 @@ public:
     const SubmapGrid::LifelongMergeOptions & opt = SubmapGrid::LifelongMergeOptions{},
     bool * guard_tripped_out = nullptr);
   bool lastLoadUsedBackup() const {return last_load_used_backup_;}
+  bool removeLoopEdgeAndReoptimize(std::size_t edge_index);
 
   const Pose2 & currentPose() const {return current_pose_;}
   double gyroBias() const {return gyro_bias_;}

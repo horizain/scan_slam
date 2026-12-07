@@ -384,4 +384,26 @@ TEST(ControlIpcTest, SocketPermissionsAre0600AndSysProcsCommandWorks)
   ::unlink(sock.c_str());
 }
 
+
+TEST(ControlIpcTest, SwitchMapCommandValidatesPath)
+{
+  sloc::PipelineConfig pcfg;
+  pcfg.use_global_search = false;
+  sloc::LocalizerPipeline pipe(pcfg);
+  const std::string sock = "/tmp/test_ipc_switch_map.sock";
+  ::unlink(sock.c_str());
+  std::string err;
+  ASSERT_TRUE(pipe.start_control_ipc(sock, err)) << err;
+
+  const std::string resp_missing = send_uds_line(sock, R"({"cmd":"switch_map"})");
+  EXPECT_NE(resp_missing.find(R"("ok":false)"), std::string::npos) << resp_missing;
+
+  const std::string resp_bad = send_uds_line(
+    sock, R"({"cmd":"switch_map","path":"/tmp/nonexistent_map_xyz.ssmap","x":1.0,"y":2.0})");
+  EXPECT_NE(resp_bad.find(R"("ok":false)"), std::string::npos) << resp_bad;
+
+  pipe.stop_control_ipc();
+  ::unlink(sock.c_str());
+}
+
 }  // namespace

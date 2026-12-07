@@ -181,6 +181,12 @@ target_link_libraries(scan_localizer_dataset_eval PRIVATE
 )
 target_compile_options(scan_localizer_dataset_eval PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 
+add_executable(scan_ssmap_tool src/mapper/ssmap_tool.cpp)
+target_link_libraries(scan_ssmap_tool PRIVATE
+  scan_slam_core
+)
+target_compile_options(scan_ssmap_tool PRIVATE ${SCAN_SLAM_WARN_FLAGS})
+
 add_executable(sim_map_export src/common/sim_map_export.cpp)
 target_link_libraries(sim_map_export PRIVATE
   scan_slam_core

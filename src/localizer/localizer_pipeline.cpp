@@ -412,6 +412,44 @@ bool LocalizerPipeline::load_ssmap(
   return true;
 }
 
+bool LocalizerPipeline::switch_map(
+  const std::string & map_path,
+  bool has_init_pose,
+  const Pose2 & init_pose,
+  const std::string & zones_json_path)
+{
+  if (map_path.empty()) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (global_worker_) {global_worker_->invalidate();}
+    retry_gate_.reset();
+    global_timeout_streak_ = 0;
+    pending_hypotheses_.clear();
+    global_alternates_.clear();
+    stable_tracking_count_ = 0;
+    calib_monitor_.break_continuity();
+    if (core_) {
+      core_->clear_external_anchor();
+    }
+  }
+  const bool is_ssmap = map_path.size() >= 6u &&
+    map_path.compare(map_path.size() - 6u, 6u, ".ssmap") == 0;
+  const bool ok = is_ssmap ?
+    load_ssmap(map_path, false, zones_json_path) :
+    load_map_yaml(map_path, false, zones_json_path);
+  if (!ok) {
+    return false;
+  }
+  if (has_init_pose) {
+    set_initial_pose(init_pose);
+  } else if (cfg_.use_global_search) {
+    (void)request_global(true, 0.0);
+  }
+  return true;
+}
+
 std::shared_ptr<const SubmapGrid> LocalizerPipeline::export_lifelong_session_submap() const
 {
   std::lock_guard<std::mutex> lk(state_mtx_);

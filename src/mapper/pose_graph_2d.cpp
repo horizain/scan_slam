@@ -45,6 +45,18 @@ void PoseGraph2D::addEdge(const PoseEdge2D & edge)
   }
 }
 
+bool PoseGraph2D::removeEdgeByIndex(std::size_t edge_index)
+{
+  if (edge_index >= edges_.size()) {
+    return false;
+  }
+  if (edges_[edge_index].is_loop_closure && num_loop_edges_ > 0u) {
+    --num_loop_edges_;
+  }
+  edges_.erase(edges_.begin() + static_cast<std::ptrdiff_t>(edge_index));
+  return true;
+}
+
 void PoseGraph2D::setNodePose(int node_id, const Pose2 & pose)
 {
   if (node_id >= 0 && static_cast<std::size_t>(node_id) < nodes_.size()) {

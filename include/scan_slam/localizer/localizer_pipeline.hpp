@@ -168,6 +168,12 @@ public:
   bool load_ssmap(
     const std::string & ssmap_path, bool keep_pose = true,
     const std::string & zones_json_path = "");
+  // 多楼层/多图运行时热切换（支持 .ssmap 或 .yaml + 可选先验初始位姿）
+  bool switch_map(
+    const std::string & map_path,
+    bool has_init_pose = false,
+    const Pose2 & init_pose = Pose2{},
+    const std::string & zones_json_path = "");
   // Lifelong 定位-建图闭环：导出会话子图快照并将半静态变化增量合并回 .ssmap
   std::shared_ptr<const SubmapGrid> export_lifelong_session_submap() const;
   bool commit_lifelong_updates_to_ssmap(
