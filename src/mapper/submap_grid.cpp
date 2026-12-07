@@ -2085,7 +2085,8 @@ std::shared_ptr<MapField> SubmapGrid::freezeToMapField(
   auto grid_ptr = std::make_shared<OccupancyGrid>(
     (target_res > 0.0) ? toOccupancyGridForLoop(target_res) : toOccupancyGrid());
   auto field = std::make_shared<MapField>();
-  if (field->build(grid_ptr, sigma_m)) {
+  // 闭环子图 MapField 仅需 5 层金字塔且无需 4B/格全局前缀和，单图常驻内存降 ~33%
+  if (field->build(grid_ptr, sigma_m, 65, 25, 5, true, 0u, false)) {
     if (!tsdf_i8_.empty()) {
       field->applySubpixelTsdf(
         tsdf_i8_, width_, height_, cfg_.resolution, static_cast<double>(tsdf_trunc_));

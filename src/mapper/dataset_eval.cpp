@@ -102,6 +102,7 @@ struct EvalArgs
   std::string profile{"pro"};
   bool sync_mode{false};
   bool no_odom{false};
+  bool coarse_loop_field{false};
   double resolution{-1.0};
   double max_range{30.0};
   int submap_scans{-1};
@@ -675,7 +676,7 @@ void apply_profile(const std::string & profile, MapperPipelineConfig & pcfg)
     pcfg.core.loop_check_every_n_keyframes = 3;
     pcfg.core.loop_max_local_candidates = 6;
     pcfg.core.loop_max_edges_per_check = 2;
-    pcfg.core.max_cached_loop_fields = 48;
+    pcfg.core.max_cached_loop_fields = 16;
     pcfg.core.graph_opt.enable_joint_calib_opt = true;
     pcfg.core.enable_frontend_ieskf = true;
   }
@@ -714,6 +715,8 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.sync_mode = true;
     } else if (arg == "--no-odom") {
       a.no_odom = true;
+    } else if (arg == "--coarse-loop-field") {
+      a.coarse_loop_field = true;
     } else if (arg == "--resolution") {
       a.resolution = std::stod(need_val(arg));
     } else if (arg == "--max-range") {
@@ -782,6 +785,10 @@ int main(int argc, char ** argv)
 
   MapperPipelineConfig pcfg;
   apply_profile(args.profile, pcfg);
+  if (args.coarse_loop_field) {
+    pcfg.core.enable_coarse_loop_field = true;
+    pcfg.core.loop_map_resolution_m = std::max(pcfg.core.loop_map_resolution_m, 0.10);
+  }
   pcfg.core.submap.max_ray_range = args.max_range;
   pcfg.core.async_loop_closure = !args.sync_mode;
   if (args.resolution > 0.0) {

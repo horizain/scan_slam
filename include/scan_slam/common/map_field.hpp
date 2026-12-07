@@ -109,7 +109,8 @@ public:
     int free_thresh = 25,
     int max_pool_levels = 8,
     bool compute_free_edt = true,
-    std::size_t max_memory_mb = 0);
+    std::size_t max_memory_mb = 0,
+    bool compute_free_ps = true);
 
   // 便捷重载：复制一份共享所有权，避免调用方局部变量析构导致悬空指针
   bool build(
@@ -119,7 +120,19 @@ public:
     int free_thresh = 25,
     int max_pool_levels = 8,
     bool compute_free_edt = true,
-    std::size_t max_memory_mb = 0);
+    std::size_t max_memory_mb = 0,
+    bool compute_free_ps = true);
+
+  std::size_t residentMemoryBytes() const
+  {
+    if (!grid_) {return 0u;}
+    const std::size_t n = static_cast<std::size_t>(grid_->width) *
+      static_cast<std::size_t>(grid_->height);
+    const std::size_t base = n * (
+      sizeof(float) + sizeof(float) + sizeof(std::int8_t) +
+      swmax_u8_.size() * sizeof(std::uint8_t));
+    return base + free_ps_.size() * sizeof(std::int32_t);
+  }
 
   bool valid() const {return valid_ && grid_ != nullptr;}
   const OccupancyGrid & grid() const {return *grid_;}
@@ -223,7 +236,12 @@ public:
   }
   inline bool hasFreeInBlock(int bx, int by, int span) const
   {
-    if (!valid_ || free_ps_.empty() || span <= 0) {return false;}
+    if (!valid_ || span <= 0 || free_cells_ == 0u) {return false;}
+    if (free_ps_.empty()) {
+      const int x1 = bx + span - 1;
+      const int y1 = by + span - 1;
+      return x1 >= free_xmin_ && bx <= free_xmax_ && y1 >= free_ymin_ && by <= free_ymax_;
+    }
     const int w = grid_->width;
     const int h = grid_->height;
     const int x0 = std::max(0, bx);

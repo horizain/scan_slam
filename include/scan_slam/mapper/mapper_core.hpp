@@ -118,7 +118,9 @@ struct MapperConfig
   double async_opt_immediate_rot_rad{0.026};
   double map_field_sigma{0.20};      // 冻结子图 MapField 似然场尺度 (m)
   double loop_map_resolution_m{0.05};  // 闭环 MapField 分辨率（与 2.5cm 建图解耦，降内存提速 4×）
-  int max_cached_loop_fields{32};      // 冻结子图 MapField LRU 常驻上限（<=0 不限制）
+  // 低内存可选配置（默认关闭，推荐 lite 档位开启）：开启后闭环 MapField 降采样至 >= 0.10 m（省 4× 内存）
+  bool enable_coarse_loop_field{false};
+  int max_cached_loop_fields{16};      // 冻结子图 MapField LRU 常驻上限（<=0 不限制）
 
   // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时按周期触发）
   bool enable_global_loop_fallback{true};

@@ -236,7 +236,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
           src_grid->toOccupancyGridForLoop(pb.target_res) :
           src_grid->toOccupancyGrid());
     auto field = std::make_shared<MapField>();
-    if (field->build(occ, pb.sigma_m)) {
+    if (field->build(occ, pb.sigma_m, 65, 25, 5, true, 0u, false)) {
       if (!src_grid->quantizedTsdfData().empty()) {
         field->applySubpixelTsdf(
           src_grid->quantizedTsdfData(),
@@ -840,7 +840,7 @@ void AsyncLoopWorker::worker_loop()
           src_grid->toOccupancyGridForLoop(build_item.target_res) :
           src_grid->toOccupancyGrid());
         auto field = std::make_shared<MapField>();
-        if (field->build(occ, build_item.sigma_m)) {
+        if (field->build(occ, build_item.sigma_m, 65, 25, 5, true, 0u, false)) {
           if (!src_grid->quantizedTsdfData().empty()) {
             field->applySubpixelTsdf(
               src_grid->quantizedTsdfData(),

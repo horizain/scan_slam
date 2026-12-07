@@ -167,7 +167,8 @@ void MapperNode::declareParameters()
   declare_parameter<double>("global_loop_max_time_ms", 60.0);
   declare_parameter<int>("loop_max_edges_per_check", 2);
   declare_parameter<double>("loop_map_resolution_m", 0.05);
-  declare_parameter<int>("max_cached_loop_fields", 32);
+  declare_parameter<bool>("enable_coarse_loop_field", false);
+  declare_parameter<int>("max_cached_loop_fields", 16);
   declare_parameter<bool>("final_map_reproject", false);
   declare_parameter<double>("reproj_max_free_ray_range", 8.0);
   declare_parameter<double>("reproj_max_hit_range", 9.5);
@@ -298,6 +299,7 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.loop_max_edges_per_check =
     static_cast<int>(get_parameter("loop_max_edges_per_check").as_int());
   cfg.core.loop_map_resolution_m = get_parameter("loop_map_resolution_m").as_double();
+  cfg.core.enable_coarse_loop_field = get_parameter("enable_coarse_loop_field").as_bool();
   cfg.core.max_cached_loop_fields =
     static_cast<int>(get_parameter("max_cached_loop_fields").as_int());
   cfg.core.final_map_reproject = get_parameter("final_map_reproject").as_bool();
