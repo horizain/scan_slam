@@ -544,3 +544,128 @@ TEST(PoseGraph2DTest, AdaptiveThresholdAdaptsToSmallAndLargeMotionDeviations)
   EXPECT_GT(at.computeThreshold(), 0.70);
   EXPECT_LE(at.computeThreshold(), 0.80);
 }
+
+TEST(PoseGraph2DTest, GncTlsDormancyFastPathAndGlobalLoopRevival)
+{
+  // 构造 60 节点闭合环，注入 1 条 5m 级持续误回环，验证连续 2 次判拒后休眠、
+  // 第 3 次走快路径（零判拒），新增跨度 >= 50 的多帧确认全局回环后自动唤醒重评
+  PoseGraph2D g;
+  std::vector<Pose2> gt;
+  for (int i = 0; i < 60; ++i) {
+    const double a = static_cast<double>(i) * (2.0 * 3.141592653589793 / 60.0);
+    gt.emplace_back(10.0 * std::cos(a), 10.0 * std::sin(a), wrap_angle(a + 1.5707963));
+    g.addNode(gt.back(), i == 0);
+  }
+  for (int i = 0; i < 59; ++i) {
+    PoseEdge2D oe;
+    oe.from_id = i;
+    oe.to_id = i + 1;
+    oe.measurement = gt[static_cast<std::size_t>(i)].inverse() *
+      gt[static_cast<std::size_t>(i + 1)];
+    oe.information = Eigen::Matrix3d::Identity() * 100.0;
+    g.addEdge(oe);
+  }
+  PoseEdge2D bad;
+  bad.from_id = 5;
+  bad.to_id = 30;
+  bad.measurement = Pose2(6.0, -5.0, 1.4);
+  bad.information = Eigen::Matrix3d::Identity() * 200.0;
+  bad.is_loop_closure = true;
+  g.addEdge(bad);
+
+  PoseGraphOptions opt;
+  opt.use_gnc_tls = true;
+  opt.gnc_barc2 = 9.0;
+  opt.gnc_dormant_after = 2;
+
+  const auto st1 = g.optimize(opt);
+  ASSERT_EQ(st1.gnc_rejected_loops, 1u);
+  ASSERT_EQ(st1.gnc_rejected_details.size(), 1u);
+  EXPECT_EQ(st1.gnc_rejected_details[0].from_id, 5);
+  EXPECT_EQ(st1.gnc_rejected_details[0].to_id, 30);
+  EXPECT_GT(st1.gnc_rejected_details[0].maha_residual, 10.0);
+  EXPECT_FALSE(st1.gnc_rejected_details[0].multi_frame_confirmed);
+  EXPECT_FALSE(st1.gnc_rejected_details[0].newly_dormant);
+
+  const auto st2 = g.optimize(opt);
+  ASSERT_EQ(st2.gnc_rejected_loops, 1u);
+  ASSERT_EQ(st2.gnc_rejected_details.size(), 1u);
+  EXPECT_TRUE(st2.gnc_rejected_details[0].newly_dormant);
+
+  // 第 3 次优化应直接跳过休眠边进入快路径，不再重复退火判拒
+  const auto st3 = g.optimize(opt);
+  EXPECT_TRUE(st3.converged);
+  EXPECT_EQ(st3.gnc_rejected_loops, 0u);
+  EXPECT_TRUE(st3.gnc_rejected_details.empty());
+
+  // 新增跨度 >= 50 的多帧确认全局真回环，自动唤醒休眠边重新评估
+  PoseEdge2D global_good;
+  global_good.from_id = 2;
+  global_good.to_id = 58;
+  global_good.measurement = gt[2].inverse() * gt[58];
+  global_good.information = Eigen::Matrix3d::Identity() * 200.0;
+  global_good.is_loop_closure = true;
+  global_good.multi_frame_confirmed = true;
+  g.addEdge(global_good);
+
+  const auto st4 = g.optimize(opt);
+  EXPECT_EQ(st4.gnc_rejected_loops, 1u);
+  ASSERT_EQ(st4.gnc_rejected_details.size(), 1u);
+  EXPECT_EQ(st4.gnc_rejected_details[0].from_id, 5);
+  EXPECT_EQ(st4.gnc_rejected_details[0].to_id, 30);
+  EXPECT_FALSE(st4.gnc_rejected_details[0].newly_dormant);
+}
+
+TEST(PoseGraph2DTest, GncTlsSubmapCondensedPropagatesDormancyAndRemapsDiagnostics)
+{
+  // 验证 optimizeSubmapCondensed 能将判拒明细映射回原始关键帧 ID 并双向同步休眠状态
+  PoseGraph2D g;
+  std::vector<Pose2> gt;
+  for (int i = 0; i < 40; ++i) {
+    const double a = static_cast<double>(i) * (2.0 * 3.141592653589793 / 40.0);
+    gt.emplace_back(8.0 * std::cos(a), 8.0 * std::sin(a), wrap_angle(a + 1.5707963));
+    g.addNode(gt.back(), i == 0);
+  }
+  for (int i = 0; i < 39; ++i) {
+    PoseEdge2D oe;
+    oe.from_id = i;
+    oe.to_id = i + 1;
+    oe.measurement = gt[static_cast<std::size_t>(i)].inverse() *
+      gt[static_cast<std::size_t>(i + 1)];
+    oe.information = Eigen::Matrix3d::Identity() * 100.0;
+    g.addEdge(oe);
+  }
+  PoseEdge2D bad;
+  bad.from_id = 7;
+  bad.to_id = 28;
+  bad.measurement = Pose2(5.0, -4.0, 1.1);
+  bad.information = Eigen::Matrix3d::Identity() * 200.0;
+  bad.is_loop_closure = true;
+  g.addEdge(bad);
+
+  const std::vector<int> anchors = {0, 10, 20, 30};
+  PoseGraphOptions opt;
+  opt.use_gnc_tls = true;
+  opt.gnc_barc2 = 9.0;
+  opt.gnc_dormant_after = 2;
+
+  const auto st1 = g.optimizeSubmapCondensed(anchors, opt);
+  ASSERT_EQ(st1.gnc_rejected_loops, 1u);
+  ASSERT_EQ(st1.gnc_rejected_details.size(), 1u);
+  EXPECT_EQ(st1.gnc_rejected_details[0].from_id, 7);
+  EXPECT_EQ(st1.gnc_rejected_details[0].to_id, 28);
+  EXPECT_FALSE(st1.gnc_rejected_details[0].newly_dormant);
+
+  const auto st2 = g.optimizeSubmapCondensed(anchors, opt);
+  ASSERT_EQ(st2.gnc_rejected_loops, 1u);
+  ASSERT_EQ(st2.gnc_rejected_details.size(), 1u);
+  EXPECT_EQ(st2.gnc_rejected_details[0].from_id, 7);
+  EXPECT_EQ(st2.gnc_rejected_details[0].to_id, 28);
+  EXPECT_TRUE(st2.gnc_rejected_details[0].newly_dormant);
+
+  // 第 3 次凝聚优化应直接走快路径，不再重复判拒
+  const auto st3 = g.optimizeSubmapCondensed(anchors, opt);
+  EXPECT_TRUE(st3.converged);
+  EXPECT_EQ(st3.gnc_rejected_loops, 0u);
+  EXPECT_TRUE(st3.gnc_rejected_details.empty());
+}

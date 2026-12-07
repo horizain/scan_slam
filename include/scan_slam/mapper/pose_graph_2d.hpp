@@ -52,6 +52,8 @@ struct PoseEdge2D
   PoseEdgeKind kind{PoseEdgeKind::kGeneric};       // 因子类型（默认 kGeneric 保持完全兼容）
   double odom_forward_m{0.0};                      // kRawOdom: 关键帧间前向位移 (m)
   double imu_dt_s{0.0};                            // kImuYaw: 关键帧间 IMU 积分时长 (s)
+  std::uint8_t gnc_reject_streak{0};               // GNC-TLS 连续判拒计数
+  bool gnc_dormant{false};                         // 连续判拒达标后休眠，避免反复破坏快路径
 };
 
 struct JointCalibState
@@ -84,6 +86,16 @@ struct PoseGraphOptions
   double gnc_barc2{9.0};                    // 截断马氏残差平方门限 c_bar^2（默认 3-sigma -> 9.0）
   double gnc_div_factor{1.4};               // 外层退火倍率 mu <- mu * div_factor
   int gnc_max_outer_iters{12};              // 外层退火最大轮数
+  int gnc_dormant_after{2};                 // 同一回环连续判拒 N 次后休眠（<=0 关闭休眠）
+};
+
+struct GncRejectedEdge
+{
+  int from_id{-1};
+  int to_id{-1};
+  double maha_residual{0.0};
+  bool multi_frame_confirmed{false};
+  bool newly_dormant{false};
 };
 
 struct PoseGraphStats
@@ -93,6 +105,7 @@ struct PoseGraphStats
   double final_cost{0.0};
   bool converged{false};
   std::size_t gnc_rejected_loops{0};
+  std::vector<GncRejectedEdge> gnc_rejected_details;
 };
 
 class PoseGraph2D
@@ -133,6 +146,9 @@ public:
   // 通过 SE(2) 伴随变换保持跨子图边信息矩阵一阶精确，求解后刚性回传全量关键帧位姿
   PoseGraphStats optimizeSubmapCondensed(
     const std::vector<int> & anchor_kf_ids, const PoseGraphOptions & opt = {});
+
+  // 唤醒全部休眠回环边（如新增大跨度全局回环后重新评估）
+  void reviveDormantLoops();
 
   void clear();
 

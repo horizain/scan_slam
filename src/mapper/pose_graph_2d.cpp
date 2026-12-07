@@ -42,6 +42,19 @@ void PoseGraph2D::addEdge(const PoseEdge2D & edge)
   edges_.push_back(edge);
   if (edge.is_loop_closure) {
     ++num_loop_edges_;
+    if (edge.multi_frame_confirmed && std::abs(edge.to_id - edge.from_id) >= 50) {
+      reviveDormantLoops();
+    }
+  }
+}
+
+void PoseGraph2D::reviveDormantLoops()
+{
+  for (auto & e : edges_) {
+    if (e.is_loop_closure) {
+      e.gnc_dormant = false;
+      e.gnc_reject_streak = 0u;
+    }
   }
 }
 
@@ -319,20 +332,28 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
   const double barc2 = std::max(1e-3, opt.gnc_barc2);
   const double div_factor = std::max(1.05, opt.gnc_div_factor);
   const int max_outer = std::clamp(opt.gnc_max_outer_iters, 1, 30);
+  const bool dormancy_enabled = (opt.gnc_dormant_after > 0);
 
-  // 保存原始回环边信息矩阵与标志，外层按 GNC-TLS 权重动态缩放后做内层加权最小二乘
-  struct SavedLoop
+  struct LoopMeta
   {
-    std::size_t idx;
-    Eigen::Matrix3d orig_info;
-    bool orig_confirmed;
+    std::size_t idx{0};
+    bool dormant{false};
   };
-  std::vector<SavedLoop> saved_loops;
-  saved_loops.reserve(numLoopEdges());
+  std::vector<LoopMeta> all_loops;
+  std::vector<std::size_t> active_loops;
+  all_loops.reserve(numLoopEdges());
+  active_loops.reserve(numLoopEdges());
   double max_r2 = 0.0;
   for (std::size_t i = 0; i < edges_.size(); ++i) {
-    if (!edges_[i].is_loop_closure) {continue;}
-    saved_loops.push_back({i, edges_[i].information, edges_[i].multi_frame_confirmed});
+    if (!edges_[i].is_loop_closure) {
+      continue;
+    }
+    const bool is_dormant = dormancy_enabled && edges_[i].gnc_dormant;
+    all_loops.push_back({i, is_dormant});
+    if (is_dormant) {
+      continue;
+    }
+    active_loops.push_back(i);
     const Eigen::Vector3d e = edgeError(
       nodes_[static_cast<std::size_t>(edges_[i].from_id)].pose,
       nodes_[static_cast<std::size_t>(edges_[i].to_id)].pose,
@@ -340,56 +361,358 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
     max_r2 = std::max(max_r2, std::max(0.0, e.dot(edges_[i].information * e)));
   }
 
-  // 快路径：所有回环初始残差均在截断门限内时，无外点需退火，直接单次全权重求解
-  if (max_r2 <= barc2) {
+  // 快路径：无活跃回环或所有活跃回环初始残差均在截断门限内时，直接单次求解
+  if (active_loops.empty() || max_r2 <= barc2) {
     PoseGraphOptions fast_opt = opt;
     fast_opt.use_gnc_tls = false;
-    for (const auto & sl : saved_loops) {
-      edges_[sl.idx].is_loop_closure = false;
+    std::vector<Eigen::Matrix3d> saved_dormant_info;
+    saved_dormant_info.reserve(all_loops.size());
+    for (const auto & lm : all_loops) {
+      edges_[lm.idx].is_loop_closure = false;
+      if (lm.dormant) {
+        saved_dormant_info.push_back(edges_[lm.idx].information);
+        edges_[lm.idx].information.setZero();
+      }
     }
     total_stats = optimize(fast_opt);
-    for (const auto & sl : saved_loops) {
-      edges_[sl.idx].is_loop_closure = true;
-      edges_[sl.idx].information = sl.orig_info;
-      edges_[sl.idx].multi_frame_confirmed = sl.orig_confirmed;
+    std::size_t di = 0;
+    for (const auto & lm : all_loops) {
+      edges_[lm.idx].is_loop_closure = true;
+      if (lm.dormant) {
+        edges_[lm.idx].information = saved_dormant_info[di++];
+      } else {
+        edges_[lm.idx].gnc_reject_streak = 0u;
+      }
     }
     return total_stats;
   }
 
-  std::vector<double> weights(saved_loops.size(), 1.0);
+  // 构建紧凑自由节点映射，供全退火阶段复用单次稀疏符号分解
+  std::vector<int> free_idx(nodes_.size(), -1);
+  int num_free = 0;
+  for (std::size_t i = 0; i < nodes_.size(); ++i) {
+    if (!nodes_[i].fixed) {
+      free_idx[i] = num_free++;
+    }
+  }
+  if (num_free == static_cast<int>(nodes_.size())) {
+    free_idx[0] = -1;
+    num_free = 0;
+    for (std::size_t i = 1; i < nodes_.size(); ++i) {
+      free_idx[i] = num_free++;
+    }
+  }
+  if (num_free == 0) {
+    total_stats.converged = true;
+    return total_stats;
+  }
+
+  const int dim = 3 * num_free;
+  std::vector<std::size_t> active_edges;
+  active_edges.reserve(edges_.size());
+  for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
+    if (edges_[ei].is_loop_closure && dormancy_enabled && edges_[ei].gnc_dormant) {
+      continue;
+    }
+    active_edges.push_back(ei);
+  }
+
+  using Triplet = Eigen::Triplet<double>;
+  std::vector<Triplet> pat_triplets;
+  pat_triplets.reserve(active_edges.size() * 21u + static_cast<std::size_t>(dim));
+  for (int k = 0; k < dim; ++k) {
+    pat_triplets.emplace_back(k, k, 0.0);
+  }
+  auto add_lower_pat = [&](int r_blk, int c_blk) {
+      const int r0 = 3 * r_blk;
+      const int c0 = 3 * c_blk;
+      if (r_blk == c_blk) {
+        for (int r = 0; r < 3; ++r) {
+          for (int c = 0; c <= r; ++c) {
+            pat_triplets.emplace_back(r0 + r, c0 + c, 0.0);
+          }
+        }
+      } else {
+        for (int r = 0; r < 3; ++r) {
+          for (int c = 0; c < 3; ++c) {
+            pat_triplets.emplace_back(r0 + r, c0 + c, 0.0);
+          }
+        }
+      }
+    };
+  for (std::size_t ei : active_edges) {
+    const int fi = free_idx[static_cast<std::size_t>(edges_[ei].from_id)];
+    const int fj = free_idx[static_cast<std::size_t>(edges_[ei].to_id)];
+    if (fi >= 0) {
+      add_lower_pat(fi, fi);
+    }
+    if (fj >= 0) {
+      add_lower_pat(fj, fj);
+    }
+    if (fi >= 0 && fj >= 0) {
+      add_lower_pat(std::max(fi, fj), std::min(fi, fj));
+    }
+  }
+
+  Eigen::SparseMatrix<double> H(dim, dim);
+  H.setFromTriplets(pat_triplets.begin(), pat_triplets.end());
+  H.makeCompressed();
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>, Eigen::Lower> solver;
+  solver.analyzePattern(H);
+
+  const int * outer_ptr = H.outerIndexPtr();
+  const int * inner_ptr = H.innerIndexPtr();
+  auto find_slot = [&](int row, int col) -> int {
+      const int beg = outer_ptr[col];
+      const int end = outer_ptr[col + 1];
+      const int * it = std::lower_bound(inner_ptr + beg, inner_ptr + end, row);
+      return static_cast<int>(it - inner_ptr);
+    };
+
+  std::vector<int> diag_slots(static_cast<std::size_t>(dim));
+  for (int k = 0; k < dim; ++k) {
+    diag_slots[static_cast<std::size_t>(k)] = find_slot(k, k);
+  }
+
+  struct GncEdgeSlots
+  {
+    std::size_t ei{0};
+    int fi{-1};
+    int fj{-1};
+    bool off_transposed{false};
+    int ii[6]{};
+    int jj[6]{};
+    int off[9]{};
+  };
+  std::vector<GncEdgeSlots> edge_slots;
+  edge_slots.reserve(active_edges.size());
+  for (std::size_t ei : active_edges) {
+    GncEdgeSlots es;
+    es.ei = ei;
+    es.fi = free_idx[static_cast<std::size_t>(edges_[ei].from_id)];
+    es.fj = free_idx[static_cast<std::size_t>(edges_[ei].to_id)];
+    if (es.fi >= 0) {
+      const int r0 = 3 * es.fi;
+      int idx = 0;
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c <= r; ++c) {
+          es.ii[idx++] = find_slot(r0 + r, r0 + c);
+        }
+      }
+    }
+    if (es.fj >= 0) {
+      const int r0 = 3 * es.fj;
+      int idx = 0;
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c <= r; ++c) {
+          es.jj[idx++] = find_slot(r0 + r, r0 + c);
+        }
+      }
+    }
+    if (es.fi >= 0 && es.fj >= 0) {
+      const int rb = std::max(es.fi, es.fj);
+      const int cb = std::min(es.fi, es.fj);
+      es.off_transposed = (es.fi < es.fj);
+      const int r0 = 3 * rb;
+      const int c0 = 3 * cb;
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          es.off[r * 3 + c] = find_slot(r0 + r, c0 + c);
+        }
+      }
+    }
+    edge_slots.push_back(es);
+  }
+
+  bool has_calib_edges = false;
+  if (opt.enable_joint_calib_opt) {
+    for (const auto & e : edges_) {
+      if (edgeUsesCalib(e)) {
+        has_calib_edges = true;
+        break;
+      }
+    }
+  }
+  const Eigen::Vector3d c_vec(
+    has_calib_edges ? calib_state_.wheel_scale_delta : 0.0,
+    has_calib_edges ? calib_state_.wheel_straight_yaw_rad_per_m : 0.0,
+    has_calib_edges ? calib_state_.imu_gyro_bias_delta : 0.0);
+
+  std::vector<double> edge_weight(edges_.size(), 1.0);
+  double * const h_vals = H.valuePtr();
+  const Eigen::Index nnz = H.nonZeros();
+  Eigen::VectorXd b(dim);
+  Eigen::VectorXd diag_h(dim);
+  std::vector<Pose2> backup(nodes_.size());
+
+  auto eval_weighted_cost = [&]() {
+      double total = 0.0;
+      for (std::size_t ei : active_edges) {
+        const double w = edge_weight[ei];
+        if (w <= 0.0) {
+          continue;
+        }
+        const auto & edge = edges_[ei];
+        const Eigen::Vector3d e = edgeErrorCalib(
+          nodes_[static_cast<std::size_t>(edge.from_id)].pose,
+          nodes_[static_cast<std::size_t>(edge.to_id)].pose,
+          edge, c_vec, has_calib_edges);
+        total += 0.5 * w * std::max(0.0, e.dot(edge.information * e));
+      }
+      return total;
+    };
+
+  auto run_weighted_lm = [&](int max_iters, bool record_init) {
+      double cur_cost = eval_weighted_cost();
+      if (record_init) {
+        total_stats.initial_cost = cur_cost;
+      }
+      total_stats.final_cost = cur_cost;
+      total_stats.converged = false;
+      double lambda = std::max(1e-8, opt.lm_init_lambda);
+
+      for (int iter = 0; iter < max_iters; ++iter) {
+        std::fill_n(h_vals, nnz, 0.0);
+        b.setZero();
+        diag_h.setZero();
+
+        for (const auto & es : edge_slots) {
+          const double w = edge_weight[es.ei];
+          if (w <= 0.0) {
+            continue;
+          }
+          const auto & edge = edges_[es.ei];
+          const Pose2 & pi = nodes_[static_cast<std::size_t>(edge.from_id)].pose;
+          const Pose2 & pj = nodes_[static_cast<std::size_t>(edge.to_id)].pose;
+          const Eigen::Vector3d e = edgeErrorCalib(pi, pj, edge, c_vec, has_calib_edges);
+          const Eigen::Matrix3d Omega = w * edge.information;
+
+          const double c = std::cos(pi.theta);
+          const double s = std::sin(pi.theta);
+          const double dx = pj.x - pi.x;
+          const double dy = pj.y - pi.y;
+          Eigen::Matrix3d Ji;
+          Ji << -c, -s, -s * dx + c * dy,
+            s, -c, -c * dx - s * dy,
+            0.0, 0.0, -1.0;
+          Eigen::Matrix3d Jj;
+          Jj << c, s, 0.0,
+            -s, c, 0.0,
+            0.0, 0.0, 1.0;
+
+          if (es.fi >= 0) {
+            const Eigen::Matrix3d JiT_O = Ji.transpose() * Omega;
+            const Eigen::Matrix3d Hii = JiT_O * Ji;
+            h_vals[es.ii[0]] += Hii(0, 0);
+            h_vals[es.ii[1]] += Hii(1, 0);
+            h_vals[es.ii[2]] += Hii(1, 1);
+            h_vals[es.ii[3]] += Hii(2, 0);
+            h_vals[es.ii[4]] += Hii(2, 1);
+            h_vals[es.ii[5]] += Hii(2, 2);
+            b.segment<3>(3 * es.fi).noalias() += JiT_O * e;
+            diag_h.segment<3>(3 * es.fi) += Hii.diagonal();
+          }
+          if (es.fj >= 0) {
+            const Eigen::Matrix3d JjT_O = Jj.transpose() * Omega;
+            const Eigen::Matrix3d Hjj = JjT_O * Jj;
+            h_vals[es.jj[0]] += Hjj(0, 0);
+            h_vals[es.jj[1]] += Hjj(1, 0);
+            h_vals[es.jj[2]] += Hjj(1, 1);
+            h_vals[es.jj[3]] += Hjj(2, 0);
+            h_vals[es.jj[4]] += Hjj(2, 1);
+            h_vals[es.jj[5]] += Hjj(2, 2);
+            b.segment<3>(3 * es.fj).noalias() += JjT_O * e;
+            diag_h.segment<3>(3 * es.fj) += Hjj.diagonal();
+          }
+          if (es.fi >= 0 && es.fj >= 0) {
+            const Eigen::Matrix3d Hij = Ji.transpose() * Omega * Jj;
+            if (!es.off_transposed) {
+              for (int r = 0; r < 3; ++r) {
+                for (int col = 0; col < 3; ++col) {
+                  h_vals[es.off[r * 3 + col]] += Hij(r, col);
+                }
+              }
+            } else {
+              for (int r = 0; r < 3; ++r) {
+                for (int col = 0; col < 3; ++col) {
+                  h_vals[es.off[r * 3 + col]] += Hij(col, r);
+                }
+              }
+            }
+          }
+        }
+
+        for (int k = 0; k < dim; ++k) {
+          h_vals[diag_slots[static_cast<std::size_t>(k)]] +=
+            lambda * std::max(1.0, diag_h(k));
+        }
+
+        solver.factorize(H);
+        if (solver.info() != Eigen::Success) {
+          lambda = std::min(opt.lm_max_lambda, lambda * 10.0);
+          continue;
+        }
+        const Eigen::VectorXd delta = solver.solve(-b);
+        if (solver.info() != Eigen::Success || !delta.allFinite()) {
+          lambda = std::min(opt.lm_max_lambda, lambda * 10.0);
+          continue;
+        }
+
+        for (std::size_t i = 0; i < nodes_.size(); ++i) {
+          backup[i] = nodes_[i].pose;
+          const int fi = free_idx[i];
+          if (fi >= 0) {
+            nodes_[i].pose.x += delta(3 * fi);
+            nodes_[i].pose.y += delta(3 * fi + 1);
+            nodes_[i].pose.theta = wrap_angle(nodes_[i].pose.theta + delta(3 * fi + 2));
+          }
+        }
+
+        const double cand_cost = eval_weighted_cost();
+        ++total_stats.iterations;
+        if (cand_cost <= cur_cost + 1e-12) {
+          const double rel_drop = (cur_cost - cand_cost) / std::max(1.0, cur_cost);
+          cur_cost = cand_cost;
+          total_stats.final_cost = cur_cost;
+          lambda = std::max(1e-7, lambda * 0.35);
+          if (delta.norm() < opt.step_norm_tol || rel_drop < opt.rel_cost_tol) {
+            total_stats.converged = true;
+            break;
+          }
+        } else {
+          for (std::size_t i = 0; i < nodes_.size(); ++i) {
+            nodes_[i].pose = backup[i];
+          }
+          lambda = std::min(opt.lm_max_lambda, lambda * 5.0);
+          if (lambda >= opt.lm_max_lambda) {
+            break;
+          }
+        }
+      }
+    };
+
+  std::vector<double> weights(active_loops.size(), 1.0);
   double mu = (2.0 * max_r2 > barc2) ? (barc2 / std::max(1e-6, 2.0 * max_r2 - barc2)) : 1.0;
   mu = std::clamp(mu, 1e-4, 1.0);
-
-  PoseGraphOptions inner_opt = opt;
-  inner_opt.use_gnc_tls = false;
-  inner_opt.max_iterations = std::max(6, opt.max_iterations / 5);
+  const int inner_iters = std::max(6, opt.max_iterations / 5);
 
   for (int outer = 0; outer < max_outer; ++outer) {
-    for (std::size_t k = 0; k < saved_loops.size(); ++k) {
-      auto & edge = edges_[saved_loops[k].idx];
-      edge.is_loop_closure = false;
-      edge.information = weights[k] * saved_loops[k].orig_info;
+    for (std::size_t k = 0; k < active_loops.size(); ++k) {
+      edge_weight[active_loops[k]] = weights[k];
     }
-    const PoseGraphStats st = optimize(inner_opt);
-    if (outer == 0) {
-      total_stats.initial_cost = st.initial_cost;
-    }
-    total_stats.iterations += st.iterations;
-    total_stats.final_cost = st.final_cost;
-    total_stats.converged = st.converged;
+    run_weighted_lm(inner_iters, outer == 0);
 
     bool all_binary = true;
     const bool early_stage = (outer * 2 < max_outer);
-    for (std::size_t k = 0; k < saved_loops.size(); ++k) {
-      const auto & sl = saved_loops[k];
-      const auto & edge = edges_[sl.idx];
+    for (std::size_t k = 0; k < active_loops.size(); ++k) {
+      const auto & edge = edges_[active_loops[k]];
       const Eigen::Vector3d e = edgeError(
         nodes_[static_cast<std::size_t>(edge.from_id)].pose,
         nodes_[static_cast<std::size_t>(edge.to_id)].pose,
         edge.measurement);
-      const double r2 = std::max(0.0, e.dot(sl.orig_info * e));
+      const double r2 = std::max(0.0, e.dot(edge.information * e));
       // 经 PCM 多帧确认的大环路回环放宽截断尺度，防止位姿尚未拉回前被提前截断归零
-      const double eff_barc2 = sl.orig_confirmed ?
+      const double eff_barc2 = edge.multi_frame_confirmed ?
         (early_stage ? std::max(barc2 * 16.0, 144.0) : std::max(barc2 * 4.0, 36.0)) : barc2;
       weights[k] = gncTlsWeight(r2, eff_barc2, mu);
       if (weights[k] > 1e-3 && weights[k] < 1.0 - 1e-3) {
@@ -402,29 +725,63 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
     mu = std::min(1e6, mu * div_factor);
   }
 
-  // 最终按收敛权重再做一次精修并还原边元数据
-  std::size_t rejected = 0u;
-  for (std::size_t k = 0; k < saved_loops.size(); ++k) {
-    auto & edge = edges_[saved_loops[k].idx];
-    const double w = (weights[k] < 1e-3) ? 0.0 : weights[k];
-    if (w == 0.0) {++rejected;}
-    edge.is_loop_closure = false;
-    edge.information = w * saved_loops[k].orig_info;
+  // 最终按收敛权重精修（启用联合外参标定时回退至 optimize 同步更新标定后验协方差）
+  for (std::size_t k = 0; k < active_loops.size(); ++k) {
+    weights[k] = (weights[k] < 1e-3) ? 0.0 : weights[k];
+    edge_weight[active_loops[k]] = weights[k];
   }
-  PoseGraphOptions polish_opt = opt;
-  polish_opt.use_gnc_tls = false;
-  polish_opt.max_iterations = std::max(10, opt.max_iterations / 2);
-  const PoseGraphStats final_st = optimize(polish_opt);
-  total_stats.iterations += final_st.iterations;
-  total_stats.final_cost = final_st.final_cost;
-  total_stats.converged = final_st.converged;
-  total_stats.gnc_rejected_loops = rejected;
+  const int polish_iters = std::max(10, opt.max_iterations / 2);
+  if (has_calib_edges) {
+    std::vector<Eigen::Matrix3d> saved_infos(all_loops.size());
+    for (std::size_t i = 0; i < all_loops.size(); ++i) {
+      const std::size_t ei = all_loops[i].idx;
+      saved_infos[i] = edges_[ei].information;
+      edges_[ei].is_loop_closure = false;
+      edges_[ei].information = (all_loops[i].dormant ? 0.0 : edge_weight[ei]) * saved_infos[i];
+    }
+    PoseGraphOptions polish_opt = opt;
+    polish_opt.use_gnc_tls = false;
+    polish_opt.max_iterations = polish_iters;
+    const PoseGraphStats final_st = optimize(polish_opt);
+    total_stats.iterations += final_st.iterations;
+    total_stats.final_cost = final_st.final_cost;
+    total_stats.converged = final_st.converged;
+    for (std::size_t i = 0; i < all_loops.size(); ++i) {
+      const std::size_t ei = all_loops[i].idx;
+      edges_[ei].is_loop_closure = true;
+      edges_[ei].information = saved_infos[i];
+    }
+  } else {
+    run_weighted_lm(polish_iters, false);
+  }
 
-  for (const auto & sl : saved_loops) {
-    edges_[sl.idx].is_loop_closure = true;
-    edges_[sl.idx].information = sl.orig_info;
-    edges_[sl.idx].multi_frame_confirmed = sl.orig_confirmed;
+  // 更新连续判拒休眠状态并记录判拒边诊断明细
+  std::size_t rejected = 0u;
+  for (std::size_t k = 0; k < active_loops.size(); ++k) {
+    auto & edge = edges_[active_loops[k]];
+    if (weights[k] == 0.0) {
+      ++rejected;
+      const Eigen::Vector3d e = edgeError(
+        nodes_[static_cast<std::size_t>(edge.from_id)].pose,
+        nodes_[static_cast<std::size_t>(edge.to_id)].pose,
+        edge.measurement);
+      const double r2 = std::max(0.0, e.dot(edge.information * e));
+      if (edge.gnc_reject_streak < 255u) {
+        ++edge.gnc_reject_streak;
+      }
+      bool newly_dormant = false;
+      if (dormancy_enabled && static_cast<int>(edge.gnc_reject_streak) >= opt.gnc_dormant_after) {
+        edge.gnc_dormant = true;
+        newly_dormant = true;
+      }
+      total_stats.gnc_rejected_details.push_back(GncRejectedEdge{
+        edge.from_id, edge.to_id, std::sqrt(r2), edge.multi_frame_confirmed, newly_dormant});
+    } else {
+      edge.gnc_reject_streak = 0u;
+      edge.gnc_dormant = false;
+    }
   }
+  total_stats.gnc_rejected_loops = rejected;
   return total_stats;
 }
 
@@ -1055,7 +1412,10 @@ PoseGraphStats PoseGraph2D::optimizeSubmapCondensed(
     const int aid = anchors[s];
     (void)condensed.addNode(nodes_[static_cast<std::size_t>(aid)].pose, sm_fixed[s]);
   }
-  for (const auto & e : edges_) {
+  std::vector<std::size_t> cond_to_orig_edge;
+  cond_to_orig_edge.reserve(edges_.size());
+  for (std::size_t orig_ei = 0; orig_ei < edges_.size(); ++orig_ei) {
+    const auto & e = edges_[orig_ei];
     if (e.kind != PoseEdgeKind::kGeneric) {
       continue;
     }
@@ -1102,15 +1462,50 @@ PoseGraphStats PoseGraph2D::optimizeSubmapCondensed(
       span_scale * (jac.transpose() * e.information * jac);
     ce.information = 0.5 * (info_c + info_c.transpose());
     condensed.addEdge(ce);
+    cond_to_orig_edge.push_back(orig_ei);
   }
   if (condensed.numEdges() == 0u) {
     stats.converged = true;
     return stats;
   }
 
+  // 同步原图休眠与连续判拒计数（避免 condensed.addEdge 误触发旧全局回环唤醒）
+  for (std::size_t ci = 0; ci < cond_to_orig_edge.size(); ++ci) {
+    const auto & oe = edges_[cond_to_orig_edge[ci]];
+    condensed.edges_[ci].gnc_reject_streak = oe.gnc_reject_streak;
+    condensed.edges_[ci].gnc_dormant = oe.gnc_dormant;
+  }
+
   PoseGraphOptions sub_opt = opt;
   sub_opt.enable_joint_calib_opt = false;
   stats = condensed.optimize(sub_opt);
+
+  // 将凝聚图更新后的 GNC 休眠状态写回原图，并将判拒明细映射回原始关键帧 ID
+  for (std::size_t ci = 0; ci < cond_to_orig_edge.size(); ++ci) {
+    auto & oe = edges_[cond_to_orig_edge[ci]];
+    oe.gnc_reject_streak = condensed.edges_[ci].gnc_reject_streak;
+    oe.gnc_dormant = condensed.edges_[ci].gnc_dormant;
+  }
+  if (!stats.gnc_rejected_details.empty()) {
+    std::vector<bool> matched(cond_to_orig_edge.size(), false);
+    for (auto & d : stats.gnc_rejected_details) {
+      for (std::size_t ci = 0; ci < cond_to_orig_edge.size(); ++ci) {
+        if (matched[ci]) {
+          continue;
+        }
+        const auto & ce = condensed.edges_[ci];
+        if (ce.is_loop_closure && ce.from_id == d.from_id && ce.to_id == d.to_id &&
+          ce.multi_frame_confirmed == d.multi_frame_confirmed && ce.gnc_reject_streak > 0u)
+        {
+          const auto & oe = edges_[cond_to_orig_edge[ci]];
+          d.from_id = oe.from_id;
+          d.to_id = oe.to_id;
+          matched[ci] = true;
+          break;
+        }
+      }
+    }
+  }
 
   // 4. 将优化后的子图锚点位姿刚性传播回全量关键帧
   for (int k = 0; k < n_total; ++k) {
