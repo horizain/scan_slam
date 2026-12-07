@@ -510,4 +510,55 @@ TEST(LocalizerPipelineTest, LoadSsmapFallsBackToBackupOnCorruptPrimary)
   fs::remove(bak_path, ec);
 }
 
+
+TEST(LocalizerPipelineTest, SwitchMapHotSwapsSsmapWithOptionalInitialPose)
+{
+  namespace fs = std::filesystem;
+  const auto wh = sloc::sim::make_warehouse(0.05);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+
+  auto build_ssmap = [&](const std::string & path, const sloc::Pose2 & start_pose) {
+      sloc::MapperConfig mcfg;
+      mcfg.async_loop_closure = false;
+      mcfg.enable_loop_closure = false;
+      sloc::MapperCore mapper(mcfg);
+      std::mt19937 rng(3001);
+      sloc::Pose2 gt = start_pose;
+      sloc::Pose2 odom(0.0, 0.0, 0.0);
+      for (int i = 0; i < 6; ++i) {
+        if (i > 0) {
+          gt = gt * sloc::Pose2(0.20, 0.0, 0.0);
+          odom = odom * sloc::Pose2(0.20, 0.0, 0.0);
+        }
+        (void)mapper.processScan(i * 0.1, sloc::sim::make_scan(wh, gt, scfg, rng), odom);
+      }
+      std::string err;
+      ASSERT_TRUE(mapper.saveSession(path, err)) << err;
+    };
+
+  const std::string m1 = "/tmp/test_switch_map_1.ssmap";
+  const std::string m2 = "/tmp/test_switch_map_2.ssmap";
+  build_ssmap(m1, sloc::Pose2(4.0, 5.0, 0.0));
+  build_ssmap(m2, sloc::Pose2(7.0, 5.0, 0.0));
+
+  sloc::PipelineConfig pcfg;
+  pcfg.use_global_search = false;
+  sloc::LocalizerPipeline pipe(pcfg);
+  ASSERT_TRUE(pipe.switch_map(m1, true, sloc::Pose2(0.0, 0.0, 0.0)));
+  const std::string h1 = pipe.map_hash();
+  EXPECT_FALSE(h1.empty());
+
+  ASSERT_TRUE(pipe.switch_map(m2, true, sloc::Pose2(0.2, 0.0, 0.0)));
+  const std::string h2 = pipe.map_hash();
+  EXPECT_FALSE(h2.empty());
+  EXPECT_NE(h1, h2);
+
+  std::error_code ec;
+  fs::remove(m1, ec);
+  fs::remove(m2, ec);
+}
+
 }  // namespace

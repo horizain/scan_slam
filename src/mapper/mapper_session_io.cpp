@@ -598,4 +598,20 @@ int MapperCore::mergeSessionSubmap(
   return updated_count;
 }
 
+bool MapperCore::removeLoopEdgeAndReoptimize(std::size_t edge_index)
+{
+  if (edge_index >= graph_.numEdges()) {
+    return false;
+  }
+  if (!graph_.edges()[edge_index].is_loop_closure) {
+    return false;
+  }
+  if (!graph_.removeEdgeByIndex(edge_index)) {
+    return false;
+  }
+  optimizeGraph();
+  ++map_version_;
+  return true;
+}
+
 }  // namespace sloc
