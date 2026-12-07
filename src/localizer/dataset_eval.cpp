@@ -28,9 +28,11 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
 
+#include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/replay_pacer.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/localizer/localizer_pipeline.hpp"
@@ -67,6 +69,7 @@ void print_usage(const char * prog)
     << "  --ieskf                   Enable 2D IESKF fast-path tracking\n"
     << "  --no-ieskf                Disable 2D IESKF fast-path tracking (default)\n"
     << "  --lifelong                Enable sliding temporary session submap for changes\n"
+    << "  --log-stderr              Forward core log_message (incl. GLOBAL_RESULT) to stderr\n"
     << "  --realtime                Simulate 1x real-machine sensor timing (--rate 1.0)\n"
     << "  --rate <mult>             Playback speed multiplier (<=0 AFAP, 1.0 realtime, 2.0 2x)\n"
     << "  --max-gap-s <sec>         Clamp abnormal inter-event gaps in realtime mode (default 2.0)\n"
@@ -95,6 +98,7 @@ int main(int argc, char ** argv)
   bool global_init = false;
   int ieskf_override = -1;  // -1: auto (on for --ssmap, off for --map), 0: off, 1: on
   bool enable_lifelong = false;
+  bool enable_log_stderr = false;
   std::size_t start_frame = 0u;
   bool enable_governor = false;
   int async_override = -1;  // -1: auto (true if paced else false), 0: sync, 1: async
@@ -141,6 +145,8 @@ int main(int argc, char ** argv)
       ieskf_override = 0;
     } else if (arg == "--lifelong") {
       enable_lifelong = true;
+    } else if (arg == "--log-stderr") {
+      enable_log_stderr = true;
     } else if (arg == "--start-frame") {
       std::string v;
       if (!need_val(v)) {print_usage(argv[0]); return 2;}
@@ -210,6 +216,28 @@ int main(int argc, char ** argv)
   if (!matcher_name.empty()) {
     pcfg.matcher_name = matcher_name;
   }
+
+  std::mutex log_mtx;
+  if (enable_log_stderr) {
+    sloc::set_log_callback(
+      [&log_mtx](sloc::LogLevel level, const char * tag, const std::string & msg) {
+        const char * lv = "INFO";
+        if (level == sloc::LogLevel::kDebug) {
+          lv = "DEBUG";
+        } else if (level == sloc::LogLevel::kWarn) {
+          lv = "WARN";
+        } else if (level == sloc::LogLevel::kError) {
+          lv = "ERROR";
+        }
+        std::lock_guard<std::mutex> lk(log_mtx);
+        std::cerr << "[" << lv << "][" << (tag != nullptr ? tag : "core") << "] "
+                  << msg << "\n";
+      });
+  }
+  struct LogResetGuard
+  {
+    ~LogResetGuard() {sloc::set_log_callback(nullptr);}
+  } log_guard;
 
   sloc::LocalizerPipeline pipe(pcfg);
   if (!ssmap_path.empty()) {
