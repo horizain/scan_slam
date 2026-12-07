@@ -122,6 +122,23 @@ double PoseGraph2D::robustWeight(double e_omega_e, bool use_cauchy, double delta
   return 1.0 / (1.0 + e_omega_e / d2);
 }
 
+double PoseGraph2D::gncTlsWeight(double r2, double barc2, double mu)
+{
+  const double c2 = std::max(1e-6, barc2);
+  const double m = std::max(1e-6, mu);
+  const double r2_pos = std::max(0.0, r2);
+  const double lo = (m / (m + 1.0)) * c2;
+  const double hi = ((m + 1.0) / m) * c2;
+  if (r2_pos <= lo) {
+    return 1.0;
+  }
+  if (r2_pos >= hi) {
+    return 0.0;
+  }
+  const double w = std::sqrt(c2 * m * (m + 1.0) / r2_pos) - m;
+  return std::clamp(w, 0.0, 1.0);
+}
+
 double PoseGraph2D::evaluateCost(double cauchy_delta) const
 {
   double total = 0.0;
@@ -286,8 +303,113 @@ inline void clampCalibVec(Eigen::Vector3d & c_vec)
 
 }  // namespace
 
+PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
+{
+  PoseGraphStats total_stats;
+  if (nodes_.size() < 2 || edges_.empty()) {
+    total_stats.converged = true;
+    return total_stats;
+  }
+  if (numLoopEdges() == 0u) {
+    PoseGraphOptions inner_opt = opt;
+    inner_opt.use_gnc_tls = false;
+    return optimize(inner_opt);
+  }
+
+  const double barc2 = std::max(1e-3, opt.gnc_barc2);
+  const double div_factor = std::max(1.05, opt.gnc_div_factor);
+  const int max_outer = std::clamp(opt.gnc_max_outer_iters, 1, 30);
+
+  // 保存原始回环边信息矩阵与标志，外层按 GNC-TLS 权重动态缩放后做内层加权最小二乘
+  struct SavedLoop
+  {
+    std::size_t idx;
+    Eigen::Matrix3d orig_info;
+    bool orig_confirmed;
+  };
+  std::vector<SavedLoop> saved_loops;
+  saved_loops.reserve(numLoopEdges());
+  double max_r2 = 0.0;
+  for (std::size_t i = 0; i < edges_.size(); ++i) {
+    if (!edges_[i].is_loop_closure) {continue;}
+    saved_loops.push_back({i, edges_[i].information, edges_[i].multi_frame_confirmed});
+    const Eigen::Vector3d e = edgeError(
+      nodes_[static_cast<std::size_t>(edges_[i].from_id)].pose,
+      nodes_[static_cast<std::size_t>(edges_[i].to_id)].pose,
+      edges_[i].measurement);
+    max_r2 = std::max(max_r2, std::max(0.0, e.dot(edges_[i].information * e)));
+  }
+
+  std::vector<double> weights(saved_loops.size(), 1.0);
+  double mu = (2.0 * max_r2 > barc2) ? (barc2 / std::max(1e-6, 2.0 * max_r2 - barc2)) : 1.0;
+  mu = std::clamp(mu, 1e-4, 1.0);
+
+  PoseGraphOptions inner_opt = opt;
+  inner_opt.use_gnc_tls = false;
+  inner_opt.max_iterations = std::max(8, opt.max_iterations / 3);
+
+  for (int outer = 0; outer < max_outer; ++outer) {
+    for (std::size_t k = 0; k < saved_loops.size(); ++k) {
+      auto & edge = edges_[saved_loops[k].idx];
+      edge.is_loop_closure = false;
+      edge.information = weights[k] * saved_loops[k].orig_info;
+    }
+    const PoseGraphStats st = optimize(inner_opt);
+    if (outer == 0) {
+      total_stats.initial_cost = st.initial_cost;
+    }
+    total_stats.iterations += st.iterations;
+    total_stats.final_cost = st.final_cost;
+    total_stats.converged = st.converged;
+
+    bool all_binary = true;
+    for (std::size_t k = 0; k < saved_loops.size(); ++k) {
+      const auto & sl = saved_loops[k];
+      const auto & edge = edges_[sl.idx];
+      const Eigen::Vector3d e = edgeError(
+        nodes_[static_cast<std::size_t>(edge.from_id)].pose,
+        nodes_[static_cast<std::size_t>(edge.to_id)].pose,
+        edge.measurement);
+      const double r2 = std::max(0.0, e.dot(sl.orig_info * e));
+      weights[k] = gncTlsWeight(r2, barc2, mu);
+      if (weights[k] > 1e-3 && weights[k] < 1.0 - 1e-3) {
+        all_binary = false;
+      }
+    }
+    if (all_binary && outer >= 2) {
+      break;
+    }
+    mu = std::min(1e6, mu * div_factor);
+  }
+
+  // 最终按收敛权重再做一次精修并还原边元数据
+  std::size_t rejected = 0u;
+  for (std::size_t k = 0; k < saved_loops.size(); ++k) {
+    auto & edge = edges_[saved_loops[k].idx];
+    const double w = (weights[k] < 1e-3) ? 0.0 : weights[k];
+    if (w == 0.0) {++rejected;}
+    edge.is_loop_closure = false;
+    edge.information = w * saved_loops[k].orig_info;
+  }
+  const PoseGraphStats final_st = optimize(inner_opt);
+  total_stats.iterations += final_st.iterations;
+  total_stats.final_cost = final_st.final_cost;
+  total_stats.converged = final_st.converged;
+  total_stats.gnc_rejected_loops = rejected;
+
+  for (const auto & sl : saved_loops) {
+    edges_[sl.idx].is_loop_closure = true;
+    edges_[sl.idx].information = sl.orig_info;
+    edges_[sl.idx].multi_frame_confirmed = sl.orig_confirmed;
+  }
+  return total_stats;
+}
+
 PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
 {
+  if (opt.use_gnc_tls && numLoopEdges() > 0u) {
+    return optimizeGncTls(opt);
+  }
   PoseGraphStats stats;
   if (nodes_.size() < 2 || edges_.empty()) {
     stats.converged = true;

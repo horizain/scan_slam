@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "scan_slam/common/adaptive_threshold.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 
 using namespace sloc;  // NOLINT
@@ -461,4 +462,85 @@ TEST(PoseGraph2DTest, SubmapCondensedOptimizationClosesLarge2000NodeLoopAccurate
 
   // 2,000 节点凝聚至 50 子图求解应在毫秒级完成
   EXPECT_LT(sub_ms, 50.0);
+}
+
+TEST(PoseGraph2DTest, GncTlsRejectsHalfCorruptedLoopOutliersToZeroWeight)
+{
+  // 构造 20 节点闭合方环（带温和里程计漂移），注入 4 条真回环 + 4 条 5m 级强误回环（50% 污染）
+  PoseGraph2D g;
+  std::vector<Pose2> gt;
+  for (int i = 0; i < 20; ++i) {
+    const double a = static_cast<double>(i) * (2.0 * 3.141592653589793 / 20.0);
+    gt.emplace_back(5.0 * std::cos(a), 5.0 * std::sin(a), wrap_angle(a + 1.5707963));
+    const double drift_x = 0.015 * static_cast<double>(i);
+    const double drift_y = -0.01 * static_cast<double>(i);
+    g.addNode(Pose2(gt.back().x + drift_x, gt.back().y + drift_y, gt.back().theta), i == 0);
+  }
+  for (int i = 0; i < 19; ++i) {
+    PoseEdge2D oe;
+    oe.from_id = i;
+    oe.to_id = i + 1;
+    oe.measurement = gt[static_cast<std::size_t>(i)].inverse() *
+      gt[static_cast<std::size_t>(i + 1)];
+    oe.information = Eigen::Matrix3d::Identity() * 100.0;
+    g.addEdge(oe);
+  }
+  // 4 条真回环
+  for (int k = 0; k < 4; ++k) {
+    PoseEdge2D le;
+    le.from_id = k;
+    le.to_id = 16 + k;
+    le.measurement = gt[static_cast<std::size_t>(le.from_id)].inverse() *
+      gt[static_cast<std::size_t>(le.to_id)];
+    le.information = Eigen::Matrix3d::Identity() * 200.0;
+    le.is_loop_closure = true;
+    g.addEdge(le);
+  }
+  // 4 条 5m 级强误回环（50% 污染）
+  for (int k = 0; k < 4; ++k) {
+    PoseEdge2D bad;
+    bad.from_id = 2 + k;
+    bad.to_id = 12 + k;
+    bad.measurement = Pose2(5.0, -4.0, 1.2);
+    bad.information = Eigen::Matrix3d::Identity() * 200.0;
+    bad.is_loop_closure = true;
+    g.addEdge(bad);
+  }
+
+  PoseGraphOptions opt;
+  opt.use_gnc_tls = true;
+  opt.gnc_barc2 = 9.0;
+  opt.gnc_div_factor = 1.4;
+  opt.gnc_max_outer_iters = 16;
+  const auto stats = g.optimize(opt);
+  EXPECT_TRUE(stats.converged);
+  EXPECT_EQ(stats.gnc_rejected_loops, 4u);
+
+  double max_err = 0.0;
+  for (std::size_t i = 0; i < gt.size(); ++i) {
+    const Pose2 est = g.nodePose(static_cast<int>(i));
+    max_err = std::max(max_err, std::hypot(est.x - gt[i].x, est.y - gt[i].y));
+  }
+  EXPECT_LT(max_err, 0.03);
+}
+
+TEST(PoseGraph2DTest, AdaptiveThresholdAdaptsToSmallAndLargeMotionDeviations)
+{
+  AdaptiveThreshold at(0.40, 0.15, 0.80, 0.05);
+  EXPECT_NEAR(at.computeThreshold(), 0.40, 1e-6);
+
+  // 连续输入小偏差 (0.06 m)，阈值应自动收紧逼近下界
+  for (int i = 0; i < 40; ++i) {
+    at.updateModelDeviation(0.06);
+  }
+  EXPECT_LT(at.computeThreshold(), 0.22);
+  EXPECT_GE(at.computeThreshold(), 0.15);
+
+  // 重置后连续输入大偏差 (0.30 m)，阈值应自动放宽并受上界约束
+  at.reset();
+  for (int i = 0; i < 40; ++i) {
+    at.updateModelDeviation(0.30);
+  }
+  EXPECT_GT(at.computeThreshold(), 0.70);
+  EXPECT_LE(at.computeThreshold(), 0.80);
 }

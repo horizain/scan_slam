@@ -39,6 +39,7 @@
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/scan_filter.hpp"
+#include "scan_slam/common/adaptive_threshold.hpp"
 #include "scan_slam/common/imu_scale_guard.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/localizer/online_calib_monitor.hpp"
@@ -82,7 +83,8 @@ struct MapperConfig
   double match_window_lin{0.20};     // ±m
   double match_window_ang{0.15};     // ±rad
   double match_step_lin{0.05};       // 粗搜平移步长 (m)
-  double match_step_ang{0.03};       // 粗搜角步长 (rad)
+  double match_step_ang{0.03};
+  bool enable_adaptive_trim_dist{false};  // 开启 KISS-ICP 风格自适应匹配截断阈值       // 粗搜角步长 (rad)
   double match_huber_delta{0.15};
   int match_max_iterations{15};
   double min_match_score{0.35};            // 低于此得分回退先验预测
@@ -583,6 +585,7 @@ private:
   Pose2 kf_raw_odom_delta_{};
   double kf_raw_odom_fwd_m_{0.0};
   bool kf_has_raw_odom_{false};
+  AdaptiveThreshold adaptive_trim_{0.40, 0.15, 0.80, 0.05};
   bool has_imu_tilt_{false};
   double imu_roll_{0.0};
   double imu_pitch_{0.0};
