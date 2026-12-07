@@ -219,15 +219,15 @@ def format_markdown(metrics):
         f"| TRACKING Ratio | {metrics['tracking_ratio'] * 100.0:.2f}% |",
         f"| False Locks | {metrics['false_locks']} "
         f"({metrics['false_lock_rate'] * 100.0:.3f}%) |",
-        f"| ATE Trans RMSE / P95 / Max (m) | "
+        '| ATE Trans RMSE / P95 / Max (m) | '
         f"{metrics['ate_trans_m']['rmse']:.4f} / "
         f"{metrics['ate_trans_m']['p95']:.4f} / "
         f"{metrics['ate_trans_m']['max']:.4f} |",
-        f"| ATE Yaw RMSE / P95 / Max (deg) | "
+        '| ATE Yaw RMSE / P95 / Max (deg) | '
         f"{metrics['ate_yaw_deg']['rmse']:.3f} / "
         f"{metrics['ate_yaw_deg']['p95']:.3f} / "
         f"{metrics['ate_yaw_deg']['max']:.3f} |",
-        f"| RPE Trans RMSE / P95 (m) | "
+        '| RPE Trans RMSE / P95 (m) | '
         f"{metrics['rpe_trans_m']['rmse']:.4f} / "
         f"{metrics['rpe_trans_m']['p95']:.4f} |",
     ]

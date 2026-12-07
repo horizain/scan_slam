@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -83,7 +84,7 @@ int cmd_prune_loop(int argc, char ** argv)
     const std::string arg = argv[i];
     if (arg == "--edge" && i + 1 < argc) {
       char * endp = nullptr;
-      const unsigned long val = std::strtoul(argv[++i], &endp, 10);
+      const std::uint64_t val = static_cast<std::uint64_t>(std::strtoull(argv[++i], &endp, 10));
       if (endp == nullptr || *endp != '\0') {
         std::cerr << "ERROR: invalid --edge index\n";
         return 2;
