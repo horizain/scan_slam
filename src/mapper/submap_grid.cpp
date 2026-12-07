@@ -87,6 +87,14 @@ std::shared_ptr<SubmapGrid> SubmapGrid::fromCompressed(
   return sm;
 }
 
+void SubmapGrid::reserveBounds(
+  double min_wx, double min_wy, double max_wx, double max_wy)
+{
+  if (min_wx <= max_wx && min_wy <= max_wy) {
+    ensureBounds(min_wx, min_wy, max_wx, max_wy);
+  }
+}
+
 void SubmapGrid::ensureBounds(
   double min_wx, double min_wy, double max_wx, double max_wy)
 {
@@ -107,10 +115,12 @@ void SubmapGrid::ensureBounds(
     prob_u8_.assign(n, 255u);
     observed_.assign(n, 0);
     hit_count_.assign(n, 0u);
-    miss_count_.assign(n, 0u);
-    hit_streak_.assign(n, 0u);
     hit_scan_stamp_.assign(n, 0u);
     miss_scan_stamp_.assign(n, 0u);
+    if (cfg_.enable_dynamic_filter) {
+      miss_count_.assign(n, 0u);
+      hit_streak_.assign(n, 0u);
+    }
     if (cfg_.use_tsdf_matching) {
       tsdf_.assign(n, tsdf_trunc_);
       tsdf_w_.assign(n, 0.0f);
@@ -148,10 +158,15 @@ void SubmapGrid::ensureBounds(
   std::vector<std::uint8_t> new_p8(new_n, 255u);
   std::vector<std::uint8_t> new_obs(new_n, 0);
   std::vector<std::uint8_t> new_hits(new_n, 0u);
-  std::vector<std::uint8_t> new_misses(new_n, 0u);
-  std::vector<std::uint8_t> new_streak(new_n, 0u);
   std::vector<std::uint16_t> new_hit_stamp(new_n, 0u);
   std::vector<std::uint16_t> new_miss_stamp(new_n, 0u);
+  const bool has_dyn_counters = !miss_count_.empty();
+  std::vector<std::uint8_t> new_misses;
+  std::vector<std::uint8_t> new_streak;
+  if (has_dyn_counters) {
+    new_misses.assign(new_n, 0u);
+    new_streak.assign(new_n, 0u);
+  }
   const bool has_tsdf = (tsdf_.size() == log_odds_.size() && !tsdf_.empty());
   std::vector<float> new_tsdf;
   std::vector<float> new_tw;
@@ -169,10 +184,12 @@ void SubmapGrid::ensureBounds(
     std::copy_n(observed_.data() + old_row, width_, new_obs.data() + dst_row);
     if (!hit_count_.empty()) {
       std::copy_n(hit_count_.data() + old_row, width_, new_hits.data() + dst_row);
-      std::copy_n(miss_count_.data() + old_row, width_, new_misses.data() + dst_row);
-      std::copy_n(hit_streak_.data() + old_row, width_, new_streak.data() + dst_row);
       std::copy_n(hit_scan_stamp_.data() + old_row, width_, new_hit_stamp.data() + dst_row);
       std::copy_n(miss_scan_stamp_.data() + old_row, width_, new_miss_stamp.data() + dst_row);
+    }
+    if (has_dyn_counters) {
+      std::copy_n(miss_count_.data() + old_row, width_, new_misses.data() + dst_row);
+      std::copy_n(hit_streak_.data() + old_row, width_, new_streak.data() + dst_row);
     }
     if (has_tsdf) {
       std::copy_n(tsdf_.data() + old_row, width_, new_tsdf.data() + dst_row);
@@ -188,10 +205,12 @@ void SubmapGrid::ensureBounds(
   prob_u8_.swap(new_p8);
   observed_.swap(new_obs);
   hit_count_.swap(new_hits);
-  miss_count_.swap(new_misses);
-  hit_streak_.swap(new_streak);
   hit_scan_stamp_.swap(new_hit_stamp);
   miss_scan_stamp_.swap(new_miss_stamp);
+  if (has_dyn_counters) {
+    miss_count_.swap(new_misses);
+    hit_streak_.swap(new_streak);
+  }
   if (has_tsdf) {
     tsdf_.swap(new_tsdf);
     tsdf_w_.swap(new_tw);
@@ -250,14 +269,14 @@ void SubmapGrid::updateCell(
       if (first_hit_in_scan) {
         if (scan_stamp != 0u) {hit_scan_stamp_[idx] = scan_stamp;}
         if (hit_count_[idx] < 255u) {++hit_count_[idx];}
-        if (hit_streak_[idx] < 255u) {++hit_streak_[idx];}
+        if (!hit_streak_.empty() && hit_streak_[idx] < 255u) {++hit_streak_[idx];}
       }
     } else if (delta_l < 0.0f) {
       const bool first_miss_in_scan = (scan_stamp == 0u || miss_scan_stamp_[idx] != scan_stamp);
       if (first_miss_in_scan) {
         if (scan_stamp != 0u) {miss_scan_stamp_[idx] = scan_stamp;}
-        if (miss_count_[idx] < 255u) {++miss_count_[idx];}
-        hit_streak_[idx] = 0u;
+        if (!miss_count_.empty() && miss_count_[idx] < 255u) {++miss_count_[idx];}
+        if (!hit_streak_.empty()) {hit_streak_[idx] = 0u;}
       }
     }
   }

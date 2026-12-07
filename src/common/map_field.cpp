@@ -242,30 +242,8 @@ bool MapField::build(
   occupied_thresh_ = occupied_thresh;
   free_thresh_ = free_thresh;
 
-  // 1) 双向 EDT（自由格与占据格分别做种子，未知格不计为自由空间）
-  std::vector<uint8_t> occ_seeds(n, 0), free_seeds(n, 0);
-  bool has_occ = false;
-  bool has_free = false;
-  for (std::size_t i = 0; i < n; ++i) {
-    const int8_t c = grid_->cells[i];
-    if (c > occupied_thresh_) {
-      occ_seeds[i] = 1;
-      has_occ = true;
-    } else if (c >= 0 && c <= free_thresh_) {
-      free_seeds[i] = 1;
-      has_free = true;
-    }
-  }
-  std::vector<double> d_occ, d_free;
-  if (has_occ) {
-    edt2d(grid_->width, grid_->height, occ_seeds, d_occ);
-  }
-  if (compute_free_edt && has_free) {
-    edt2d(grid_->width, grid_->height, free_seeds, d_free);
-  }
-  const bool use_free_edt = compute_free_edt && has_free;
-
-  // 2) SDF：自由 >0（距墙），障碍表面 =0，障碍内部 <0，未知区给有界负值（非 0）
+  // 1-2) 分两阶段计算双向 EDT 并即时释放临时数组（自由格仅依赖 d_occ，占据/未知格仅依赖 d_free，
+  // 避免 d_occ 与 d_free 共存及残留至金字塔构建阶段，将建场峰值从 39 B/格压降至 26 B/格）
   sdf_cells_.resize(n);
   like_.resize(n);
   const double res = grid_->resolution;
@@ -275,28 +253,69 @@ bool MapField::build(
     static_cast<double>(grid_->height)) * res;
   const double unknown_sdf_bound = std::max(res, 3.0 * sigma_m_);
 
-  for (std::size_t i = 0; i < n; ++i) {
-    const int8_t c = grid_->cells[i];
-    if (c > occupied_thresh_) {
-      // 紧邻自由空间的障碍格 d_free==1 → sdf==0（表面），厚墙内部 d_free>1 → sdf<0
-      const double sdf_m = use_free_edt ?
-        -(std::sqrt(d_free[i]) - 1.0) * res :
-        (compute_free_edt ? -max_dist_m : 0.0);
-      sdf_cells_[i] = static_cast<float>(sdf_m);
-      like_[i] = static_cast<float>(std::exp(-sdf_m * sdf_m / s2));
-    } else if (c >= 0 && c <= free_thresh_) {
-      const double sdf_m = has_occ ?
-        (std::sqrt(d_occ[i]) * res) :
-        max_dist_m;
-      sdf_cells_[i] = static_cast<float>(sdf_m);
-      like_[i] = static_cast<float>(std::exp(-sdf_m * sdf_m / s2));
-    } else {
-      // 未知区：绝不产生正 SDF，全未知图也不为 0；似然给低背景值
-      const double sdf_m = use_free_edt ?
-        -std::min(std::sqrt(d_free[i]) * res, unknown_sdf_bound) :
-        -unknown_sdf_bound;
-      sdf_cells_[i] = static_cast<float>(sdf_m);
-      like_[i] = static_cast<float>(unknown_score_);
+  // Phase A: 自由空间距障碍 EDT（d_occ），写完自由格后立即释放
+  {
+    std::vector<uint8_t> occ_seeds(n, 0);
+    bool has_occ = false;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (grid_->cells[i] > occupied_thresh_) {
+        occ_seeds[i] = 1;
+        has_occ = true;
+      }
+    }
+    std::vector<double> d_occ;
+    if (has_occ) {
+      edt2d(grid_->width, grid_->height, occ_seeds, d_occ);
+    }
+    std::vector<uint8_t>().swap(occ_seeds);
+
+    for (std::size_t i = 0; i < n; ++i) {
+      const int8_t c = grid_->cells[i];
+      if (c >= 0 && c <= free_thresh_) {
+        const double sdf_m = has_occ ? (std::sqrt(d_occ[i]) * res) : max_dist_m;
+        sdf_cells_[i] = static_cast<float>(sdf_m);
+        like_[i] = static_cast<float>(std::exp(-sdf_m * sdf_m / s2));
+      }
+    }
+  }
+
+  // Phase B: 障碍内部与未知区距自由空间 EDT（d_free），写完后立即释放
+  {
+    bool has_free = false;
+    std::vector<double> d_free;
+    if (compute_free_edt) {
+      std::vector<uint8_t> free_seeds(n, 0);
+      for (std::size_t i = 0; i < n; ++i) {
+        const int8_t c = grid_->cells[i];
+        if (c >= 0 && c <= free_thresh_) {
+          free_seeds[i] = 1;
+          has_free = true;
+        }
+      }
+      if (has_free) {
+        edt2d(grid_->width, grid_->height, free_seeds, d_free);
+      }
+      std::vector<uint8_t>().swap(free_seeds);
+    }
+    const bool use_free_edt = compute_free_edt && has_free;
+
+    for (std::size_t i = 0; i < n; ++i) {
+      const int8_t c = grid_->cells[i];
+      if (c > occupied_thresh_) {
+        // 紧邻自由空间的障碍格 d_free==1 → sdf==0（表面），厚墙内部 d_free>1 → sdf<0
+        const double sdf_m = use_free_edt ?
+          -(std::sqrt(d_free[i]) - 1.0) * res :
+          (compute_free_edt ? -max_dist_m : 0.0);
+        sdf_cells_[i] = static_cast<float>(sdf_m);
+        like_[i] = static_cast<float>(std::exp(-sdf_m * sdf_m / s2));
+      } else if (!(c >= 0 && c <= free_thresh_)) {
+        // 未知区：绝不产生正 SDF，全未知图也不为 0；似然给低背景值
+        const double sdf_m = use_free_edt ?
+          -std::min(std::sqrt(d_free[i]) * res, unknown_sdf_bound) :
+          -unknown_sdf_bound;
+        sdf_cells_[i] = static_cast<float>(sdf_m);
+        like_[i] = static_cast<float>(unknown_score_);
+      }
     }
   }
 
