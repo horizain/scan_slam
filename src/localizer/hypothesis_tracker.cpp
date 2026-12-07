@@ -448,6 +448,17 @@ bool LocalizerCore::try_promote_hypotheses(
     }
   }
 
+  {
+    const auto & promoted_h = hypotheses_[static_cast<std::size_t>(best_idx)];
+    std::ostringstream pmsg;
+    pmsg << "req_id=" << promoted_h.source_request_id
+         << " pose=" << best_mr.pose.x << "," << best_mr.pose.y << ","
+         << wrap_angle(best_mr.pose.theta)
+         << " score=" << best_mr.score << " inlier=" << best_mr.inlier_ratio
+         << " confirm=" << promoted_h.confirm_count
+         << " local_reanchored=" << local_reanchored;
+    log_message(LogLevel::kInfo, "HYP_PROMOTE", pmsg.str());
+  }
   last_pose_ = Pose2(best_mr.pose.x, best_mr.pose.y, wrap_angle(best_mr.pose.theta));
   Cov3 pose_cov = Cov3::Identity() * 0.04;
   if (is_valid_spd_cov3(best_mr.covariance)) {
@@ -639,7 +650,9 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
 
       if (dedup.empty()) {
         std::ostringstream msg;
-        msg << "reason=no_usable_candidate timed_out=" << gres.timed_out
+        msg << "req_id=" << gres.request_id
+            << " source=" << (gres.source.empty() ? "unknown" : gres.source)
+            << " reason=no_usable_candidate timed_out=" << gres.timed_out
             << " expanded=" << gres.expanded_nodes << " raw_score=" << gres.score
             << " raw_candidates=" << raw_cands.size();
         log_message(LogLevel::kInfo, "GLOBAL_VERIFY", msg.str());
@@ -768,18 +781,39 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         // 转入多假设队列待后续观测或重试确认，防止半途截断的弱假峰直接锁定 TRACKING。
         const bool timed_out_weak = gres.timed_out &&
           (best.eff_score < cfg_.hyp_min_score || best.inlier < cfg_.hyp_min_inlier);
+        // 超时截断且已出现对称歧义：说明全图尚未搜完、真值可能不在不完整候选池内，
+        // 必须丢弃残缺候选池，立即放行更大预算的指数退避重搜，避免对称走廊里误晋升假峰。
+        const bool timed_out_ambiguous = gres.timed_out && ambiguous;
 
         {
           std::ostringstream msg;
-          msg << "timed_out=" << gres.timed_out << " expanded=" << gres.expanded_nodes
+          msg << "req_id=" << gres.request_id
+              << " source=" << (gres.source.empty() ? "unknown" : gres.source)
+              << " timed_out=" << gres.timed_out << " expanded=" << gres.expanded_nodes
               << " raw_score=" << gres.score << " candidates=" << dedup.size()
               << " best_pose=" << best.pose.x << "," << best.pose.y << "," << best.pose.theta
               << " best_score=" << best.eff_score << " inlier=" << best.inlier
               << " wall=" << best.wall_visibility << " frontier=" << best.frontier_visibility
               << " competing=" << competing_eff << " ambiguous=" << ambiguous
               << " timed_out_weak=" << timed_out_weak
+              << " timed_out_ambiguous=" << timed_out_ambiguous
               << " min_score=" << cfg_.hyp_min_score << " min_inlier=" << cfg_.hyp_min_inlier;
           log_message(LogLevel::kInfo, "GLOBAL_VERIFY", msg.str());
+        }
+        if (timed_out_ambiguous) {
+          clear_hypotheses();
+          if (has_odom_ && !first_fix_) {
+            odom_at_last_scan_ = last_odom_;
+          }
+          state_ = LocState::GLOBAL;
+          out.pose = last_pose_;
+          out.covariance = last_cov();
+          out.state = state_;
+          out.accepted = false;
+          out.score = best.eff_score;
+          out.inlier_ratio = best.inlier;
+          out.reject_streak = reject_streak_;
+          return true;
         }
         if (ambiguous || timed_out_weak) {
           clear_hypotheses();
@@ -804,6 +838,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
             h.eval_count = 1;
             h.seeded_ambiguous = true;
             h.from_timed_out_weak = timed_out_weak;
+            h.source_request_id = gres.request_id;
             hypotheses_.push_back(h);
           }
           if (has_odom_ && !first_fix_) {

@@ -1166,6 +1166,7 @@ GlobalResult LocalizerPipeline::run_global_locked(
         global_timeout_streak_, wres.result);
       if (wres.result.valid) {
         g = std::move(wres.result);
+        g.request_id = wres.request_id;
         Pose2 odom_delta{};
         bool has_delta = false;
         {
