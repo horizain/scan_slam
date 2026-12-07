@@ -140,7 +140,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
   const LoopJob & job,
   const Matcher & local_matcher,
   const Matcher & fine_matcher,
-  const PoseGraph2D * external_graph)
+  PoseGraph2D * external_graph)
 {
   const auto t0 = std::chrono::steady_clock::now();
   const ThreadCpuTimer cpu_timer;
@@ -647,11 +647,25 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       precheck_opt.enable_joint_calib_opt = false;
       const std::size_t min_kfs = static_cast<std::size_t>(
         std::max(32, precheck_opt.submap_opt_min_keyframes));
+      PoseGraphStats opt_stats;
       if (job.submap_anchor_kf_ids.size() >= 3u &&
         (precheck_opt.enable_submap_level_opt || g.numNodes() >= min_kfs)) {
-        (void)g.optimizeSubmapCondensed(job.submap_anchor_kf_ids, precheck_opt);
+        opt_stats = g.optimizeSubmapCondensed(job.submap_anchor_kf_ids, precheck_opt);
       } else {
-        (void)g.optimize(precheck_opt);
+        opt_stats = g.optimize(precheck_opt);
+      }
+      res.gnc_rejected_details = std::move(opt_stats.gnc_rejected_details);
+      if (external_graph != nullptr) {
+        external_graph->syncGncStateFrom(g);
+      }
+      if (!g.edges().empty()) {
+        const auto & last_e = g.edges().back();
+        if (last_e.is_loop_closure &&
+          last_e.from_id == res.edge.from_id && last_e.to_id == res.edge.to_id)
+        {
+          res.edge.gnc_reject_streak = last_e.gnc_reject_streak;
+          res.edge.gnc_dormant = last_e.gnc_dormant;
+        }
       }
       const std::size_t n_nodes = g.numNodes();
       res.optimized_poses.reserve(n_nodes);
@@ -861,7 +875,7 @@ void AsyncLoopWorker::worker_loop()
       }
       completed_.fetch_add(1, std::memory_order_relaxed);
     } else {
-      const PoseGraph2D * ext_graph =
+      PoseGraph2D * ext_graph =
         (worker_graph_valid && worker_graph.numNodes() >= 2u) ? &worker_graph : nullptr;
       res = evaluateJob(job, local_matcher, *fine, ext_graph);
       last_cpu_us_.store(
