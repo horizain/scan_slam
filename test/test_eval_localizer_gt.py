@@ -94,6 +94,62 @@ class TestEvalLocalizerGt(unittest.TestCase):
             ])
             self.assertEqual(rc, 1)
 
+    def test_unmatched_tracking_trips_ci_gate(self):
+        """Unmatched TRACKING frame (26.75 m off) must not silently pass CI gate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            est_csv = Path(tmp) / 'est.csv'
+            gt_csv = Path(tmp) / 'gt.csv'
+            est_csv.write_text(
+                'frame,stamp_s,x,y,theta,state\n'
+                '0,1.0,1.0,2.0,0.0,TRACKING\n'
+                '1,2.0,27.75,2.0,0.0,TRACKING\n',
+                encoding='utf-8',
+            )
+            gt_csv.write_text(
+                'stamp_s,x,y,theta\n'
+                '1.0,1.0,2.0,0.0\n',
+                encoding='utf-8',
+            )
+            rc = elg.main([
+                '--est-csv', str(est_csv),
+                '--gt', str(gt_csv),
+                '--ci-gate',
+                '--max-false-locks', '0',
+                '--min-matched-tracking-ratio', '0.95',
+            ])
+            self.assertEqual(rc, 1)
+
+    def test_legacy_pose_columns_and_missing_column_error(self):
+        """Legacy pose_x/pose_y/pose_theta GT columns parse accurately; missing cols raise."""
+        with tempfile.TemporaryDirectory() as tmp:
+            est_csv = Path(tmp) / 'est.csv'
+            gt_legacy = Path(tmp) / 'gt_legacy.csv'
+            gt_bad = Path(tmp) / 'gt_bad.csv'
+            est_csv.write_text(
+                'frame,stamp_s,pose_x,pose_y,pose_theta,state\n'
+                '0,1.0,12.5,-3.4,0.25,TRACKING\n',
+                encoding='utf-8',
+            )
+            gt_legacy.write_text(
+                'stamp_s,pose_x,pose_y,pose_theta\n'
+                '1.0,12.5,-3.4,0.25\n',
+                encoding='utf-8',
+            )
+            gt_bad.write_text(
+                'stamp_s,foo,bar\n'
+                '1.0,12.5,-3.4\n',
+                encoding='utf-8',
+            )
+            rc = elg.main([
+                '--est-csv', str(est_csv),
+                '--gt', str(gt_legacy),
+                '--ci-gate',
+                '--max-ate-p95', '0.01',
+                '--max-false-locks', '0',
+            ])
+            self.assertEqual(rc, 0)
+            with self.assertRaises(ValueError):
+                elg.load_ground_truth(str(gt_bad))
 
 if __name__ == '__main__':
     unittest.main()

@@ -49,16 +49,34 @@ def rmse(values):
     return math.sqrt(sum(v * v for v in values) / len(values))
 
 
+def _pick_column(fieldnames, candidates, label, path):
+    """Pick the first present column name from candidates or raise ValueError."""
+    cols = set(fieldnames or [])
+    for name in candidates:
+        if name in cols:
+            return name
+    raise ValueError(
+        f'missing required {label} column (expected one of {candidates}) in {path}'
+    )
+
+
 def load_localizer_csv(path):
     """Load scan_localizer_dataset_eval output CSV rows."""
     rows = []
     with open(path, 'r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
+        x_col = _pick_column(reader.fieldnames, ('x', 'pose_x'), 'x', path)
+        y_col = _pick_column(reader.fieldnames, ('y', 'pose_y'), 'y', path)
+        th_col = _pick_column(reader.fieldnames, ('theta', 'pose_theta'), 'theta', path)
+        cols = set(reader.fieldnames or [])
+        t_col = next(
+            (c for c in ('stamp_s', 'stamp', 'time_s', 'timestamp') if c in cols), None
+        )
         for idx, row in enumerate(reader):
-            stamp = float(row.get('stamp_s', row.get('stamp', idx)))
-            x = float(row.get('x', row.get('pose_x', 0.0)))
-            y = float(row.get('y', row.get('pose_y', 0.0)))
-            theta = float(row.get('theta', row.get('pose_theta', 0.0)))
+            stamp = float(row[t_col]) if t_col is not None else float(idx)
+            x = float(row[x_col])
+            y = float(row[y_col])
+            theta = float(row[th_col])
             state = row.get('state', 'TRACKING').strip().upper()
             rows.append({
                 'frame': int(row.get('frame', idx)),
@@ -84,12 +102,22 @@ def load_ground_truth(path):
         poses = []
         with open(p, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
+            x_col = _pick_column(reader.fieldnames, ('x', 'gt_x', 'pose_x'), 'x', path)
+            y_col = _pick_column(reader.fieldnames, ('y', 'gt_y', 'pose_y'), 'y', path)
+            th_col = _pick_column(
+                reader.fieldnames, ('theta', 'gt_theta', 'pose_theta'), 'theta', path
+            )
+            cols = set(reader.fieldnames or [])
+            t_col = next(
+                (c for c in ('stamp_s', 'stamp', 'time_s', 'timestamp') if c in cols), None
+            )
             for idx, row in enumerate(reader):
+                stamp = float(row[t_col]) if t_col is not None else float(idx)
                 poses.append((
-                    float(row.get('stamp_s', row.get('stamp', idx))),
-                    float(row.get('x', row.get('gt_x', 0.0))),
-                    float(row.get('y', row.get('gt_y', 0.0))),
-                    float(row.get('theta', row.get('gt_theta', 0.0))),
+                    stamp,
+                    float(row[x_col]),
+                    float(row[y_col]),
+                    float(row[th_col]),
                 ))
         return poses
     poses = []
@@ -177,11 +205,19 @@ def evaluate_localizer(
         prev_pair = (row, gt)
 
     total = len(est_rows)
-    tracking_ratio = (state_counts.get('TRACKING', 0) / total) if total > 0 else 0.0
+    tracking_total = state_counts.get('TRACKING', 0)
+    unmatched_tracking = max(0, tracking_total - tracking_matched)
+    tracking_ratio = (tracking_total / total) if total > 0 else 0.0
+    tracking_matched_ratio = (
+        (tracking_matched / tracking_total) if tracking_total > 0 else 0.0
+    )
     false_lock_rate = (false_locks / tracking_matched) if tracking_matched > 0 else 0.0
     return {
         'total_frames': total,
+        'tracking_total': tracking_total,
         'tracking_matched': tracking_matched,
+        'unmatched_tracking': unmatched_tracking,
+        'tracking_matched_ratio': tracking_matched_ratio,
         'tracking_ratio': tracking_ratio,
         'state_counts': state_counts,
         'false_locks': false_locks,
@@ -217,6 +253,8 @@ def format_markdown(metrics):
         '| :--- | :---: |',
         f"| Total Frames | {metrics['total_frames']} |",
         f"| TRACKING Ratio | {metrics['tracking_ratio'] * 100.0:.2f}% |",
+        f"| Matched TRACKING Ratio | {metrics['tracking_matched_ratio'] * 100.0:.2f}% "
+        f"({metrics['tracking_matched']}/{metrics['tracking_total']}) |",
         f"| False Locks | {metrics['false_locks']} "
         f"({metrics['false_lock_rate'] * 100.0:.3f}%) |",
         '| ATE Trans RMSE / P95 / Max (m) | '
@@ -249,6 +287,7 @@ def main(argv=None):
     parser.add_argument('--max-yaw-p95-deg', type=float, default=2.0)
     parser.add_argument('--max-false-locks', type=int, default=0)
     parser.add_argument('--min-tracking-ratio', type=float, default=0.95)
+    parser.add_argument('--min-matched-tracking-ratio', type=float, default=0.95)
     args = parser.parse_args(argv)
 
     est_rows = load_localizer_csv(args.est_csv)
@@ -286,6 +325,11 @@ def main(argv=None):
         if metrics['tracking_ratio'] < args.min_tracking_ratio:
             failures.append(
                 f"tracking_ratio={metrics['tracking_ratio']:.4f} < {args.min_tracking_ratio}"
+            )
+        if metrics['tracking_matched_ratio'] < args.min_matched_tracking_ratio:
+            failures.append(
+                f"matched_tracking_ratio={metrics['tracking_matched_ratio']:.4f} "
+                f'< {args.min_matched_tracking_ratio}'
             )
         if failures:
             sys.stderr.write('CI GATE FAILED: ' + '; '.join(failures) + '\n')
