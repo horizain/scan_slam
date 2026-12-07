@@ -167,6 +167,7 @@ struct GlobalResult
   bool valid{false};
   bool timed_out{false};
   std::int64_t expanded_nodes{0};
+  std::uint64_t request_id{0};
   // 重定位结果来源标签（atlas_bev | map_bev | bnb | external_hyp），用于冷启动与恢复归因
   std::string source{};
   // 重复结构环境（货架阵列等）会给出多个高分假设：交给后续帧确认

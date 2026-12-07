@@ -1962,6 +1962,71 @@ public:
   }
 }
 
+TEST(LocalizerCoreTest, TimedOutAmbiguousGlobalDropsIncompletePoolForRetry)
+{
+  struct FixedHighMatcher : public sloc::Matcher
+  {
+    sloc::MatchResult match(
+      const sloc::MapField &, const sloc::Pose2 & prior,
+      const sloc::Scan &, const sloc::MatchOptions &) const override
+    {
+      sloc::MatchResult r;
+      r.valid = true;
+      r.pose = prior;
+      r.score = (prior.x < 5.0) ? 0.903 : 0.900;
+      r.inlier_ratio = 0.90;
+      r.covariance = sloc::Cov3::Identity() * 1e-3;
+      return r;
+    }
+  };
+
+  const auto & wf = shared_warehouse();
+  sloc::Scan dummy;
+  dummy.points.emplace_back(1.0, 0.0);
+
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.min_score = 0.45;
+  cfg.min_inlier_ratio = 0.50;
+  cfg.hyp_min_score = 0.70;
+  cfg.hyp_min_inlier = 0.65;
+  cfg.hyp_ambiguity_margin = 0.03;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(std::make_shared<FixedHighMatcher>());
+  int calls = 0;
+  core.set_global_multi_fn([&](const sloc::Scan &) {
+    ++calls;
+    sloc::GlobalResult g;
+    g.valid = true;
+    g.timed_out = (calls == 1);
+    g.request_id = static_cast<std::uint64_t>(calls);
+    g.source = "bnb";
+    g.score = 0.90;
+    if (calls == 1) {
+      g.pose = sloc::Pose2(3.0, 5.0, 0.0);
+      g.alternates.push_back(sloc::Pose2(8.0, 5.0, 0.0));
+    } else {
+      g.pose = sloc::Pose2(12.0, 5.0, 0.0);
+    }
+    return g;
+  });
+
+  core.request_global();
+  const auto out1 = core.on_scan(dummy);
+  EXPECT_EQ(out1.state, sloc::LocState::GLOBAL);
+  EXPECT_FALSE(out1.accepted);
+  EXPECT_EQ(core.hypothesis_count(), 0u);
+
+  const auto out2 = core.on_scan(dummy);
+  EXPECT_EQ(calls, 2);
+  EXPECT_EQ(out2.state, sloc::LocState::TRACKING);
+  EXPECT_TRUE(out2.accepted);
+  EXPECT_NEAR(out2.pose.x, 12.0, 0.05);
+}
+
 TEST(LocalizerCoreTest, TimedOutWeakLowInlierDropsAndDoesNotBlockRetry)
 {
   struct FixedScoreMatcher : public sloc::Matcher

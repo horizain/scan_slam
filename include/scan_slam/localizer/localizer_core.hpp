@@ -248,6 +248,7 @@ private:
     Pose2 seed_pose{};
     bool seeded_ambiguous{false};
     bool from_timed_out_weak{false};
+    std::uint64_t source_request_id{0};
   };
 
   void compute_motion_delta(
