@@ -19,6 +19,7 @@
 #include <cmath>
 
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
@@ -631,6 +632,51 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
     const bool use_grazing = (cfg_.reproj_grazing_angle_deg > 10.0 &&
       cfg_.reproj_grazing_angle_deg < 89.5);
     SubmapGrid global_grid(-1, Pose2{}, reproj_cfg);
+    double min_wx = std::numeric_limits<double>::infinity();
+    double min_wy = std::numeric_limits<double>::infinity();
+    double max_wx = -std::numeric_limits<double>::infinity();
+    double max_wy = -std::numeric_limits<double>::infinity();
+    bool any_valid_ray = false;
+    const double max_r2 = reproj_cfg.max_ray_range * reproj_cfg.max_ray_range;
+    for (const auto & kf : keyframes_) {
+      const Pose2 p = graph_.nodePose(kf.id);
+      const double c = std::cos(p.theta);
+      const double s = std::sin(p.theta);
+      const std::size_t n_pts = kf.scan.pointCount();
+      bool kf_has_ray = false;
+      for (std::size_t i = 0; i < n_pts; ++i) {
+        const double lx = kf.scan.use_float_fallback ?
+          static_cast<double>(kf.scan.xy_f32[2u * i]) :
+          static_cast<double>(kf.scan.xy_mm[2u * i]) * 1e-3;
+        const double ly = kf.scan.use_float_fallback ?
+          static_cast<double>(kf.scan.xy_f32[2u * i + 1u]) :
+          static_cast<double>(kf.scan.xy_mm[2u * i + 1u]) * 1e-3;
+        if (!std::isfinite(lx) || !std::isfinite(ly)) {
+          continue;
+        }
+        const double r2 = lx * lx + ly * ly;
+        if (r2 < 1e-4 || r2 > max_r2) {
+          continue;
+        }
+        const double wx = p.x + c * lx - s * ly;
+        const double wy = p.y + s * lx + c * ly;
+        min_wx = std::min(min_wx, wx);
+        min_wy = std::min(min_wy, wy);
+        max_wx = std::max(max_wx, wx);
+        max_wy = std::max(max_wy, wy);
+        kf_has_ray = true;
+      }
+      if (kf_has_ray) {
+        min_wx = std::min(min_wx, p.x);
+        min_wy = std::min(min_wy, p.y);
+        max_wx = std::max(max_wx, p.x);
+        max_wy = std::max(max_wy, p.y);
+        any_valid_ray = true;
+      }
+    }
+    if (any_valid_ray) {
+      global_grid.reserveBounds(min_wx, min_wy, max_wx, max_wy);
+    }
     for (const auto & kf : keyframes_) {
       const Scan kf_scan = kf.scan.toScan();
       const Scan filtered = (use_grazing && kf_scan.points.size() >= 32u) ?

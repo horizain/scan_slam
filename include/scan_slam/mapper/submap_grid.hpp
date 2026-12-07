@@ -94,6 +94,9 @@ public:
   double originX() const {return origin_x_;}
   double originY() const {return origin_y_;}
 
+  // 按已知世界系包围盒一次性预分配栅格，避免终态全图重投影触发多次 2x swap 扩容峰值
+  void reserveBounds(double min_wx, double min_wy, double max_wx, double max_wy);
+
   // 以世界系位姿将一帧激光插入子图（Bresenham 射线 Hit/Miss 更新）
   void insertScan(const Pose2 & pose_in_world, const Scan & scan);
 

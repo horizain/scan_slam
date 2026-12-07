@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <cmath>
 #include <random>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "scan_slam/common/sim_world.hpp"
@@ -665,4 +667,103 @@ TEST(SubmapGridTest, CompressedSubmapSupportsQuantizedTsdfAndIeskf)
   EXPECT_GE(ir.posterior_P4(0, 0), 1.0e-3 - 1e-12);
   EXPECT_GE(ir.posterior_P4(1, 1), 1.0e-3 - 1e-12);
   EXPECT_GE(ir.posterior_P4(2, 2), 2.0e-4 - 1e-12);
+}
+
+TEST(SubmapGridTest, ReserveBoundsAndDisabledDynamicFilterMatchDynamicExpansion)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(7301);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 10.0;
+  scfg.noise_std = 0.002;
+
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  cfg.enable_dynamic_filter = false;
+  cfg.dedup_log_odds_per_scan = true;
+  cfg.use_tsdf_matching = false;
+  cfg.min_occ_hits = 2;
+
+  std::vector<Pose2> poses;
+  std::vector<Scan> scans;
+  double min_x = 1e9, min_y = 1e9, max_x = -1e9, max_y = -1e9;
+  for (int i = 0; i < 12; ++i) {
+    const Pose2 p(4.0 + 0.5 * i, 5.0 + 0.2 * std::sin(0.4 * i), 0.1 * i);
+    const Scan sc = sim::make_scan(wh, p, scfg, rng);
+    poses.push_back(p);
+    scans.push_back(sc);
+    min_x = std::min(min_x, p.x);
+    min_y = std::min(min_y, p.y);
+    max_x = std::max(max_x, p.x);
+    max_y = std::max(max_y, p.y);
+    const double c = std::cos(p.theta);
+    const double s = std::sin(p.theta);
+    for (const auto & pt : sc.points) {
+      const double wx = p.x + c * pt.x() - s * pt.y();
+      const double wy = p.y + s * pt.x() + c * pt.y();
+      min_x = std::min(min_x, wx);
+      min_y = std::min(min_y, wy);
+      max_x = std::max(max_x, wx);
+      max_y = std::max(max_y, wy);
+    }
+  }
+
+  SubmapGrid dynamic_grid(0, Pose2{}, cfg);
+  SubmapGrid reserved_grid(1, Pose2{}, cfg);
+  reserved_grid.reserveBounds(min_x, min_y, max_x, max_y);
+  const int init_w = reserved_grid.width();
+  const int init_h = reserved_grid.height();
+
+  for (std::size_t i = 0; i < poses.size(); ++i) {
+    dynamic_grid.insertScan(poses[i], scans[i]);
+    reserved_grid.insertScan(poses[i], scans[i]);
+  }
+  // 预分配后插入全部扫描不应触发二次扩容
+  EXPECT_EQ(reserved_grid.width(), init_w);
+  EXPECT_EQ(reserved_grid.height(), init_h);
+
+  const OccupancyGrid og_dyn = dynamic_grid.toOccupancyGrid();
+  const OccupancyGrid og_res = reserved_grid.toOccupancyGrid();
+  int compared_known_res = 0;
+  for (int y = 0; y < og_res.height; ++y) {
+    for (int x = 0; x < og_res.width; ++x) {
+      const std::int8_t v_res =
+        og_res.cells[static_cast<std::size_t>(y) * og_res.width + x];
+      const auto wp = og_res.gridToWorld(x, y);
+      const auto idx_d = og_dyn.worldToGridIndex(wp.x(), wp.y());
+      if (v_res == -1) {
+        if (og_dyn.inside(idx_d.x(), idx_d.y())) {
+          EXPECT_EQ(
+            og_dyn.cells[static_cast<std::size_t>(idx_d.y()) * og_dyn.width + idx_d.x()],
+            static_cast<std::int8_t>(-1));
+        }
+        continue;
+      }
+      ASSERT_TRUE(og_dyn.inside(idx_d.x(), idx_d.y()));
+      const std::int8_t v_dyn =
+        og_dyn.cells[static_cast<std::size_t>(idx_d.y()) * og_dyn.width + idx_d.x()];
+      EXPECT_EQ(v_res, v_dyn);
+      ++compared_known_res;
+    }
+  }
+  int compared_known_dyn = 0;
+  for (int y = 0; y < og_dyn.height; ++y) {
+    for (int x = 0; x < og_dyn.width; ++x) {
+      const std::int8_t v_dyn =
+        og_dyn.cells[static_cast<std::size_t>(y) * og_dyn.width + x];
+      if (v_dyn == -1) {
+        continue;
+      }
+      const auto wp = og_dyn.gridToWorld(x, y);
+      const auto idx_r = og_res.worldToGridIndex(wp.x(), wp.y());
+      ASSERT_TRUE(og_res.inside(idx_r.x(), idx_r.y()));
+      EXPECT_EQ(
+        og_res.cells[static_cast<std::size_t>(idx_r.y()) * og_res.width + idx_r.x()],
+        v_dyn);
+      ++compared_known_dyn;
+    }
+  }
+  EXPECT_GT(compared_known_res, 500);
+  EXPECT_EQ(compared_known_res, compared_known_dyn);
 }
