@@ -183,6 +183,7 @@ struct LoopWorkerResult
   double elapsed_ms{0.0};
   double cpu_ms{0.0};
   std::vector<Pose2> optimized_poses;
+  std::vector<GncRejectedEdge> gnc_rejected_details;
   bool deferred_opt{false};
   std::vector<std::pair<int, std::shared_ptr<MapField>>> built_fields;
   std::vector<BuiltSubmapFreezeData> built_freezes;
@@ -207,7 +208,7 @@ public:
     const LoopJob & job,
     const Matcher & local_matcher,
     const Matcher & fine_matcher,
-    const PoseGraph2D * external_graph = nullptr);
+    PoseGraph2D * external_graph = nullptr);
 
   // 前端线程提交异步闭环检测任务（Latest-Only 单槽覆盖）
   std::uint64_t submit(LoopJob job);

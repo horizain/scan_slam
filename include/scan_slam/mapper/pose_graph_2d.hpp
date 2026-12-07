@@ -150,6 +150,9 @@ public:
   // 唤醒全部休眠回环边（如新增大跨度全局回环后重新评估）
   void reviveDormantLoops();
 
+  // 将临时求解副本的 GNC 连续判拒计数与休眠状态同步回持久化位姿图
+  void syncGncStateFrom(const PoseGraph2D & other);
+
   void clear();
 
 private:

@@ -669,3 +669,63 @@ TEST(PoseGraph2DTest, GncTlsSubmapCondensedPropagatesDormancyAndRemapsDiagnostic
   EXPECT_EQ(st3.gnc_rejected_loops, 0u);
   EXPECT_TRUE(st3.gnc_rejected_details.empty());
 }
+
+TEST(PoseGraph2DTest, SyncGncStateFromPersistsDormancyAcrossCopiedGraphs)
+{
+  // 模拟后台异步线程每次从持久化 worker_graph 拷贝局部副本 g 并追加新边后优化，
+  // 验证 syncGncStateFrom 能将连续判拒计数与休眠状态写回持久化图
+  PoseGraph2D worker_graph;
+  std::vector<Pose2> gt;
+  for (int i = 0; i < 40; ++i) {
+    const double a = static_cast<double>(i) * (2.0 * 3.141592653589793 / 40.0);
+    gt.emplace_back(8.0 * std::cos(a), 8.0 * std::sin(a), wrap_angle(a + 1.5707963));
+    worker_graph.addNode(gt.back(), i == 0);
+  }
+  for (int i = 0; i < 39; ++i) {
+    PoseEdge2D oe;
+    oe.from_id = i;
+    oe.to_id = i + 1;
+    oe.measurement = gt[static_cast<std::size_t>(i)].inverse() *
+      gt[static_cast<std::size_t>(i + 1)];
+    oe.information = Eigen::Matrix3d::Identity() * 1000.0;
+    worker_graph.addEdge(oe);
+  }
+  PoseEdge2D bad;
+  bad.from_id = 6;
+  bad.to_id = 26;
+  bad.measurement = Pose2(5.0, -4.0, 1.1);
+  bad.information = Eigen::Matrix3d::Identity() * 20.0;
+  bad.is_loop_closure = true;
+  worker_graph.addEdge(bad);
+
+  const std::vector<int> anchors = {0, 10, 20, 30};
+  PoseGraphOptions opt;
+  opt.use_gnc_tls = true;
+  opt.gnc_barc2 = 9.0;
+  opt.gnc_dormant_after = 2;
+
+  for (int round = 1; round <= 3; ++round) {
+    PoseGraph2D local_copy = worker_graph;
+    PoseEdge2D good;
+    good.from_id = round;
+    good.to_id = 35 + round;
+    good.measurement = gt[static_cast<std::size_t>(good.from_id)].inverse() *
+      gt[static_cast<std::size_t>(good.to_id)];
+    good.information = Eigen::Matrix3d::Identity() * 200.0;
+    good.is_loop_closure = true;
+    local_copy.addEdge(good);
+
+    const auto st = local_copy.optimizeSubmapCondensed(anchors, opt);
+    worker_graph.syncGncStateFrom(local_copy);
+    if (round < 3) {
+      EXPECT_EQ(st.gnc_rejected_loops, 1u);
+      ASSERT_EQ(st.gnc_rejected_details.size(), 1u);
+      EXPECT_EQ(st.gnc_rejected_details[0].from_id, 6);
+      EXPECT_EQ(st.gnc_rejected_details[0].to_id, 26);
+      EXPECT_EQ(st.gnc_rejected_details[0].newly_dormant, round == 2);
+    } else {
+      EXPECT_EQ(st.gnc_rejected_loops, 0u);
+      EXPECT_TRUE(st.gnc_rejected_details.empty());
+    }
+  }
+}

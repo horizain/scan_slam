@@ -58,6 +58,21 @@ void PoseGraph2D::reviveDormantLoops()
   }
 }
 
+void PoseGraph2D::syncGncStateFrom(const PoseGraph2D & other)
+{
+  const std::size_t n = std::min(edges_.size(), other.edges_.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    auto & dst = edges_[i];
+    const auto & src = other.edges_[i];
+    if (dst.is_loop_closure && src.is_loop_closure &&
+      dst.from_id == src.from_id && dst.to_id == src.to_id)
+    {
+      dst.gnc_reject_streak = src.gnc_reject_streak;
+      dst.gnc_dormant = src.gnc_dormant;
+    }
+  }
+}
+
 bool PoseGraph2D::removeEdgeByIndex(std::size_t edge_index)
 {
   if (edge_index >= edges_.size()) {
@@ -694,6 +709,10 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
   std::vector<double> weights(active_loops.size(), 1.0);
   double mu = (2.0 * max_r2 > barc2) ? (barc2 / std::max(1e-6, 2.0 * max_r2 - barc2)) : 1.0;
   mu = std::clamp(mu, 1e-4, 1.0);
+  // 保证在 max_outer 预算内 mu 至少能退火至 >= 10.0，避免高初始残差时停在极小 mu 误杀内点
+  const double target_mu = 10.0;
+  const double min_step = std::pow(target_mu / mu, 1.0 / static_cast<double>(std::max(1, max_outer - 1)));
+  const double step_factor = std::max(div_factor, min_step);
   const int inner_iters = std::max(6, opt.max_iterations / 5);
 
   for (int outer = 0; outer < max_outer; ++outer) {
@@ -719,10 +738,10 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
         all_binary = false;
       }
     }
-    if (all_binary && outer >= 2) {
+    if (all_binary && outer >= 2 && mu >= 1.0) {
       break;
     }
-    mu = std::min(1e6, mu * div_factor);
+    mu = std::min(1e6, mu * step_factor);
   }
 
   // 最终按收敛权重精修（启用联合外参标定时回退至 optimize 同步更新标定后验协方差）
