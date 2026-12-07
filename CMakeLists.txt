@@ -72,6 +72,7 @@ set(SLOC_COMMON_SRCS
   src/common/map_io.cpp
   src/common/scan_filter.cpp
   src/common/intensity_layer.cpp
+  src/common/learned_descriptor.cpp
   src/common/control_ipc.cpp
   src/common/pipeline_ops_helper.cpp
   src/common/slocds_recorder.cpp
@@ -107,6 +108,7 @@ set(SLOC_MAPPER_SRCS
   src/mapper/mapper_pipeline.cpp
   src/mapper/mapper_session_io.cpp
   src/mapper/pose_graph_2d.cpp
+  src/mapper/sparse_tsdf_2d.cpp
   src/mapper/submap_grid.cpp
 )
 
@@ -401,6 +403,14 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_submap_grid
     test/test_submap_grid.cpp
     scan_slam_core scan_slam_sim_lib)
+  sloc_add_gtest(test_sparse_tsdf_2d
+    test/test_sparse_tsdf_2d.cpp
+    scan_slam_core
+  )
+  sloc_add_gtest(test_learned_descriptor
+    test/test_learned_descriptor.cpp
+    scan_slam_core
+  )
   sloc_add_gtest(test_pose_graph_2d
     test/test_pose_graph_2d.cpp
     scan_slam_core)
