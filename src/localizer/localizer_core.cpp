@@ -277,6 +277,16 @@ void LocalizerCore::on_imu_yaw(double integrated_yaw, double dt)
   }
 }
 
+void LocalizerCore::on_imu_tilt(double roll_rad, double pitch_rad)
+{
+  if (!std::isfinite(roll_rad) || !std::isfinite(pitch_rad)) {
+    return;
+  }
+  imu_roll_ = roll_rad;
+  imu_pitch_ = pitch_rad;
+  has_imu_tilt_ = true;
+}
+
 void LocalizerCore::on_imu_gyro(double wz, double dt)
 {
   if (!cfg_.use_imu_yaw || !std::isfinite(wz) || !std::isfinite(dt) || dt <= 0.0) {
@@ -835,8 +845,12 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   MatchResult mr;
   bool used_ieskf = false;
   FieldGnMatcher::IeskfResult ieskf_res;
+  const bool tilt_guarded =
+    has_imu_tilt_ &&
+    (cfg_.max_tilt_rad > 0.0) &&
+    (std::hypot(imu_roll_, imu_pitch_) > cfg_.max_tilt_rad);
   const bool try_ieskf =
-    cfg_.enable_ieskf_tracking && first_fix_ && !odom_jump &&
+    cfg_.enable_ieskf_tracking && first_fix_ && !odom_jump && !tilt_guarded &&
     state_ == LocState::TRACKING && raw_drot <= 0.15;
   if (try_ieskf && try_ieskf_fast_path(pred, P4_pred, *active_scan, active_opt, ieskf_res)) {
     mr = ieskf_res.match;
@@ -969,6 +983,13 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
           const double xy_max = es_xy.eigenvalues().maxCoeff();
           if (std::isfinite(xy_min) && std::isfinite(xy_max) && xy_min > 1e-12) {
             cov_cond = xy_max / xy_min;
+            out.diag.cov_max_trans_sigma_m = std::sqrt(std::max(0.0, xy_max));
+            if (cfg_.longitudinal_degrade_sigma_m > 0.0 &&
+              cov_cond > 4.0 &&
+              out.diag.cov_max_trans_sigma_m >= cfg_.longitudinal_degrade_sigma_m)
+            {
+              out.diag.longitudinal_degraded = true;
+            }
             if (cfg_.use_intensity_frontend && cov_cond > 12.5) {
               apply_intensity_corridor_refine(
                 intensity_layer_.get(), *active_scan, cfg_.intensity_frontend,
@@ -978,7 +999,11 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
         }
       }
     }
+    if (tilt_guarded) {
+      R *= 4.0;
+    }
   }
+  out.diag.tilt_guarded = tilt_guarded;
 
   Eigen::Vector3d innov = Eigen::Vector3d::Zero();
   Cov3 S = Cov3::Identity();

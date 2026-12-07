@@ -124,6 +124,9 @@ struct CoreConfig
   double lifelong_keyframe_dist_m{0.25};
   double lifelong_keyframe_ang_rad{0.15};
   double lifelong_fallback_min_score{0.58};
+  // 过坡/颠簸超倾角门控与纵向退化诊断阈值
+  double max_tilt_rad{0.1745};                 // 约 10°（<=0 关闭）：超限时膨胀观测协方差，信任里程计/IMU
+  double longitudinal_degrade_sigma_m{0.35};   // 协方差主轴标准差超限且各向异性比 >4 时标记纵向退化
   // 匹配器选项（跟踪窗口基准）
   MatchOptions match_opt{};
 };
@@ -153,6 +156,9 @@ struct FrameDiagnostics
   bool odom_jump{false};
   bool odom_jump_fallback{false};
   bool kidnap_triggered{false};
+  bool tilt_guarded{false};
+  bool longitudinal_degraded{false};
+  double cov_max_trans_sigma_m{0.0};
   bool ekf_solve_failed{false};
   bool ekf_update_clamped{false};
   bool gyro_bias_saturated{false};
@@ -216,6 +222,7 @@ public:
   void on_imu_yaw(double integrated_yaw, double dt);
   // IMU：原始角速度 wz (rad/s) 与步长 dt (s)
   void on_imu_gyro(double wz, double dt);
+  void on_imu_tilt(double roll_rad, double pitch_rad);
 
   // 每帧扫描处理；scan 为传感器系（= base 系，安装偏移由外层处理）
   CoreOutput on_scan(const Scan & scan);
@@ -311,6 +318,9 @@ private:
   Pose2 last_session_kf_pose_{};
   bool has_session_kf_{false};
   bool has_imu_{false};
+  bool has_imu_tilt_{false};
+  double imu_roll_{0.0};
+  double imu_pitch_{0.0};
   bool imu_consumed_{true};    // true=上一帧已消费，新帧需重新积累
   int reject_streak_{0};
   int stable_tracking_streak_{0};

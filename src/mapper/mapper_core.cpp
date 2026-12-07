@@ -1163,10 +1163,15 @@ MapperUpdate MapperCore::processScanWithDelta(
     (cfg_.rapid_rot_write_guard_rad > 0.0) &&
     (dth > cfg_.rapid_rot_write_guard_rad) &&
     (used_recovery || mr.inlier_ratio < cfg_.rapid_rot_min_inlier);
+  const bool tilt_guard_trip =
+    has_imu_tilt_ &&
+    (cfg_.max_tilt_write_guard_rad > 0.0) &&
+    (std::hypot(imu_roll_, imu_pitch_) > cfg_.max_tilt_write_guard_rad);
   const bool allow_map_write =
     match_ok &&
     (known_overlap >= cfg_.min_write_overlap_ratio) &&
-    !rapid_turn_guard_trip;
+    !rapid_turn_guard_trip &&
+    !tilt_guard_trip;
   out.fault_flags |= compute_match_fault_flags(
     mr, known_overlap, match_ok, rapid_turn_guard_trip, allow_map_write, cfg_);
   out.map_write_allowed = allow_map_write;

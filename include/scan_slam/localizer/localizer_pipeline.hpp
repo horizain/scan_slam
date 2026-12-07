@@ -174,7 +174,9 @@ public:
     const std::string & in_ssmap_path,
     const std::string & out_ssmap_path,
     std::string & err,
-    double blend_alpha = 0.65) const;
+    double blend_alpha = 0.65,
+    const SubmapGrid::LifelongMergeOptions & opt = SubmapGrid::LifelongMergeOptions{}) const;
+  void push_imu_tilt(double roll_rad, double pitch_rad);
 
   void set_initial_pose(const Pose2 & pose, const Cov3 & cov = Cov3::Zero());
   void add_hypotheses(const std::vector<Pose2> & poses);

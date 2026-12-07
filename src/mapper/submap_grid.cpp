@@ -1999,10 +1999,15 @@ std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
   const Pose2 & sm_to_world,
   const SubmapGrid & world_grid,
   double blend_alpha,
-  bool * changed_out) const
+  bool * changed_out,
+  const LifelongMergeOptions & opt,
+  bool * guard_tripped_out) const
 {
   if (changed_out != nullptr) {
     *changed_out = false;
+  }
+  if (guard_tripped_out != nullptr) {
+    *guard_tripped_out = false;
   }
   auto copy = createCompressedCopy();
   if (!copy || copy->empty() || world_grid.empty()) {
@@ -2028,6 +2033,8 @@ std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
   }
 
   bool any_changed = false;
+  std::size_t overlap_known = 0u;
+  std::size_t sig_changed = 0u;
   for (int cy = 0; cy < copy->height_; ++cy) {
     const double ly = copy->origin_y_ + (static_cast<double>(cy) + 0.5) * res;
     for (int cx = 0; cx < copy->width_; ++cx) {
@@ -2048,8 +2055,19 @@ std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
       const std::size_t idx = static_cast<std::size_t>(cy) * copy->width_ + cx;
       const std::uint8_t ou = copy->prob_u8_[idx];
       const double wp = static_cast<double>(wu) * (1.0 / 254.0);
-      const double np = (ou == 255u) ? wp :
-        ((1.0 - alpha) * (static_cast<double>(ou) * (1.0 / 254.0)) + alpha * wp);
+      const double op = (ou == 255u) ? wp : (static_cast<double>(ou) * (1.0 / 254.0));
+      double np = (ou == 255u) ? wp : ((1.0 - alpha) * op + alpha * wp);
+      // 静态硬锚点保护：原始高置信结构墙体/立柱禁止单次会话大幅擦除
+      if (ou != 255u && op >= opt.static_wall_protect_prob && wp < cfg_.free_thresh) {
+        const double max_drop = std::clamp(opt.static_wall_max_drop, 0.0, 1.0);
+        np = std::max(np, op - max_drop);
+      }
+      if (ou != 255u) {
+        ++overlap_known;
+        if (std::abs(wp - op) >= opt.significant_prob_delta) {
+          ++sig_changed;
+        }
+      }
       const std::uint8_t nu = static_cast<std::uint8_t>(
         std::clamp(std::lround(np * 254.0), 0L, 254L));
       if (nu != ou) {
@@ -2067,6 +2085,17 @@ std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
         }
       }
     }
+  }
+  // 漂移/大面积异常改写熔断：变化占比超阈值时拒绝本次融合，保留原始先验子图
+  if (opt.max_changed_ratio > 0.0 &&
+    overlap_known >= opt.min_overlap_cells_for_guard &&
+    (static_cast<double>(sig_changed) / static_cast<double>(overlap_known)) >
+    opt.max_changed_ratio)
+  {
+    if (guard_tripped_out != nullptr) {
+      *guard_tripped_out = true;
+    }
+    return createCompressedCopy();
   }
   if (changed_out != nullptr) {
     *changed_out = any_changed;

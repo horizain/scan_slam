@@ -767,3 +767,69 @@ TEST(SubmapGridTest, ReserveBoundsAndDisabledDynamicFilterMatchDynamicExpansion)
   EXPECT_GT(compared_known_res, 500);
   EXPECT_EQ(compared_known_res, compared_known_dyn);
 }
+
+TEST(SubmapGridTest, LifelongMergeProtectsStaticWallAndTripsOnMassiveDrift)
+{
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  cfg.enable_dynamic_filter = false;
+  SubmapGrid static_sm(0, Pose2(0.0, 0.0, 0.0), cfg);
+
+  // 多次命中建立高置信静态硬墙体 (x = 4.0, y in [-1.5, 1.5])
+  Scan wall_scan;
+  for (int i = -30; i <= 30; ++i) {
+    wall_scan.points.emplace_back(4.0, static_cast<double>(i) * 0.05);
+  }
+  for (int k = 0; k < 12; ++k) {
+    static_sm.insertScan(Pose2(0.0, 0.0, 0.0), wall_scan);
+  }
+  static_sm.compressOnFreeze();
+
+  // 会话子图尝试用更远的穿透射线扫空 x=4.0 处硬墙体
+  SubmapGrid carve_sm(1, Pose2(0.0, 0.0, 0.0), cfg);
+  Scan far_scan;
+  for (int i = -30; i <= 30; ++i) {
+    far_scan.points.emplace_back(6.0, static_cast<double>(i) * 0.05);
+  }
+  for (int k = 0; k < 12; ++k) {
+    carve_sm.insertScan(Pose2(0.0, 0.0, 0.0), far_scan);
+  }
+  carve_sm.compressOnFreeze();
+
+  // 1) 放宽改写占比阈值，验证硬墙体单次会话不会被直接擦穿
+  SubmapGrid::LifelongMergeOptions wall_opt;
+  wall_opt.static_wall_protect_prob = 0.80;
+  wall_opt.static_wall_max_drop = 0.08;
+  wall_opt.max_changed_ratio = 0.0;
+  bool changed = false;
+  bool tripped = false;
+  auto merged = static_sm.mergeWorldGridAndCompress(
+    Pose2(0.0, 0.0, 0.0), carve_sm, 0.85, &changed, wall_opt, &tripped);
+  ASSERT_TRUE(merged != nullptr);
+  EXPECT_FALSE(tripped);
+  const auto & p_before = static_sm.quantizedProbData();
+  const auto & p_after = merged->quantizedProbData();
+  ASSERT_EQ(p_before.size(), p_after.size());
+  int protected_walls = 0;
+  for (std::size_t i = 0; i < p_before.size(); ++i) {
+    if (p_before[i] != 255u && p_before[i] >= 204u) {
+      ++protected_walls;
+      EXPECT_GE(static_cast<int>(p_after[i]), static_cast<int>(p_before[i]) - 22);
+    }
+  }
+  EXPECT_GE(protected_walls, 10);
+
+  // 2) 开启严格改写占比熔断，构造大面积变化会话，验证触发熔断并保持原图不变
+  SubmapGrid::LifelongMergeOptions strict_opt;
+  strict_opt.max_changed_ratio = 0.01;
+  strict_opt.min_overlap_cells_for_guard = 10u;
+  strict_opt.significant_prob_delta = 0.15;
+  changed = false;
+  tripped = false;
+  auto guarded = static_sm.mergeWorldGridAndCompress(
+    Pose2(0.0, 0.0, 0.0), carve_sm, 0.85, &changed, strict_opt, &tripped);
+  ASSERT_TRUE(guarded != nullptr);
+  EXPECT_TRUE(tripped);
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(guarded->quantizedProbData(), static_sm.quantizedProbData());
+}
