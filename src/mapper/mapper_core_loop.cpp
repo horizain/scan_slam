@@ -59,10 +59,26 @@ Vec2 MapperCore::submapWorldCenter(std::size_t sm_idx) const
 
 void MapperCore::indexFinishedSubmap(std::size_t sm_idx)
 {
-  const Vec2 cw = submapWorldCenter(sm_idx);
-  const int bx = static_cast<int>(std::floor(cw.x() / spatial_cell_size_m_));
-  const int by = static_cast<int>(std::floor(cw.y() / spatial_cell_size_m_));
-  submap_spatial_hash_[spatialBucketKey(bx, by)].push_back(sm_idx);
+  auto add_point = [&](const Vec2 & pt) {
+      const int bx = static_cast<int>(std::floor(pt.x() / spatial_cell_size_m_));
+      const int by = static_cast<int>(std::floor(pt.y() / spatial_cell_size_m_));
+      auto & bucket = submap_spatial_hash_[spatialBucketKey(bx, by)];
+      if (std::find(bucket.begin(), bucket.end(), sm_idx) == bucket.end()) {
+        bucket.push_back(sm_idx);
+      }
+    };
+  add_point(submapWorldCenter(sm_idx));
+  const auto & sm = finished_submaps_[sm_idx];
+  if (sm.anchor_kf_id >= 0 && static_cast<std::size_t>(sm.anchor_kf_id) < graph_.numNodes()) {
+    add_point(graph_.nodePose(sm.anchor_kf_id).trans());
+  }
+  if (sm.member_kfs) {
+    for (const auto & mkf : *sm.member_kfs) {
+      if (mkf.kf_id >= 0 && static_cast<std::size_t>(mkf.kf_id) < graph_.numNodes()) {
+        add_point(graph_.nodePose(mkf.kf_id).trans());
+      }
+    }
+  }
 }
 
 void MapperCore::enforceLoopFieldLru(int keep_submap_id)
@@ -323,7 +339,12 @@ bool MapperCore::buildLoopJob(
     }
   }
 
+  std::vector<std::uint8_t> seen_sm(finished_submaps_.size(), 0u);
   for (std::size_t sm_idx : candidate_indices) {
+    if (sm_idx >= finished_submaps_.size() || seen_sm[sm_idx] != 0u) {
+      continue;
+    }
+    seen_sm[sm_idx] = 1u;
     const auto & sm = finished_submaps_[sm_idx];
     if (cur_sm_id - sm.id < cfg_.loop_min_submap_gap) {
       continue;
@@ -335,8 +356,20 @@ bool MapperCore::buildLoopJob(
 
     const Pose2 sm_anchor_opt = graph_.nodePose(sm.anchor_kf_id);
     const Vec2 sm_center_world = submapWorldCenter(sm_idx);
-    const double dist = (cur_pose.trans() - sm_center_world).norm();
-    const bool local_ok = (dist <= cfg_.loop_search_radius_m);
+    const double center_dist = (cur_pose.trans() - sm_center_world).norm();
+    double traj_dist = (cur_pose.trans() - sm_anchor_opt.trans()).norm();
+    if (sm.member_kfs) {
+      for (const auto & mkf : *sm.member_kfs) {
+        if (mkf.kf_id >= 0 && static_cast<std::size_t>(mkf.kf_id) < graph_.numNodes()) {
+          traj_dist = std::min(
+            traj_dist, (cur_pose.trans() - graph_.nodePose(mkf.kf_id).trans()).norm());
+        }
+      }
+    }
+    const bool traj_revisit_ok =
+      (cur_sm_id - sm.id >= 6) && (traj_dist <= 0.5 * cfg_.loop_search_radius_m);
+    const double dist = traj_revisit_ok ? std::min(center_dist, traj_dist) : center_dist;
+    const bool local_ok = (center_dist <= cfg_.loop_search_radius_m) || traj_revisit_ok;
     const bool global_ok =
       out.allow_global_fallback &&
       (cfg_.global_loop_search_radius_m <= 0.0 || dist <= cfg_.global_loop_search_radius_m);
