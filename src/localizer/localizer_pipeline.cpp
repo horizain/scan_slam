@@ -1177,7 +1177,9 @@ GlobalResult LocalizerPipeline::run_global_locked(
           OdomSyncBuffer::extrapolate_global_result(g, odom_delta);
         }
         std::ostringstream result_log;
-        result_log << "id=" << wres.request_id << " timed_out=" << g.timed_out
+        result_log << "id=" << wres.request_id
+                   << " source=" << (g.source.empty() ? "unknown" : g.source)
+                   << " timed_out=" << g.timed_out
                    << " expanded=" << g.expanded_nodes << " raw_score=" << g.score
                    << " raw_pose=" << raw_pose.x << "," << raw_pose.y << "," << raw_pose.theta
                    << " odom_ok=" << has_delta << " odom_delta=" << odom_delta.x << ","
@@ -1235,7 +1237,9 @@ GlobalResult LocalizerPipeline::run_global_locked(
   } else {
     const ThreadCpuTimer global_cpu;
     const double budget_ms = effective_global_budget_ms_locked();
-    if (atlas_ && !atlas_->empty() && cfg_.global_worker.enable_bev_recall) {
+    if (atlas_ && !atlas_->empty() && cfg_.global_worker.enable_bev_recall &&
+      cfg_.global_worker.enable_atlas_bev_single_scan)
+    {
       g = try_atlas_bev_relocalize(
         *atlas_, *field_, scan, std::min(80.0, budget_ms), cfg_.global_worker.bev_top_k);
     }

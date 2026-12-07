@@ -54,6 +54,8 @@ struct GlobalWorkerConfig
   int n_hypotheses{8};
   double max_time_ms{220.0};       // 墙钟熔断预算 (ms)，<=0 表示不限
   bool enable_bev_recall{true};    // 开启旋转不变 BEV 描述子 Top-K 快速召回（未命中无缝回退全图 B&B）
+  // 单帧冷启动默认跳过子图 HBST BEV（单帧稀疏特征与多帧子图分布差异大），直走 MapBevIndex
+  bool enable_atlas_bev_single_scan{false};
   int bev_top_k{6};
   std::vector<int> cpu_affinity;   // Linux 绑核列表（例如 RK3399 可设 {5} 或 {2, 3}）
   int nice_value{10};              // Linux 调度 nice 降权值（越大优先级越低，0 表示不调整）
