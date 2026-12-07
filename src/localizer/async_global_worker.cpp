@@ -107,11 +107,12 @@ GlobalResult try_atlas_bev_relocalize(
       return out;
     }
   }
-  if (verified.size() >= 2u) {
-    const auto & second = verified[1];
-    const double dxy = std::hypot(top.pose.x - second.pose.x, top.pose.y - second.pose.y);
-    const double dth = std::abs(wrap_angle(top.pose.theta - second.pose.theta));
-    if ((dxy > 0.50 || dth > 0.35) && (second.score * second.wall_vis >= top_eff - 0.04)) {
+  // 遍历全部候选检查所有空间分离的竞争峰，防止第 2 名与第 1 名重合时漏检第 3+ 名远距竞争峰
+  for (std::size_t i = 1u; i < verified.size(); ++i) {
+    const auto & cand = verified[i];
+    const double dxy = std::hypot(top.pose.x - cand.pose.x, top.pose.y - cand.pose.y);
+    const double dth = std::abs(wrap_angle(top.pose.theta - cand.pose.theta));
+    if ((dxy > 0.50 || dth > 0.35) && (cand.score * cand.wall_vis >= top_eff - 0.04)) {
       return out;
     }
   }
@@ -119,6 +120,7 @@ GlobalResult try_atlas_bev_relocalize(
   out.valid = true;
   out.pose = top.pose;
   out.score = top.score;
+  out.source = "atlas_bev";
   for (std::size_t i = 1; i < verified.size(); ++i) {
     out.alternates.push_back(verified[i].pose);
   }
@@ -321,7 +323,9 @@ void AsyncGlobalWorker::worker_loop()
         job.max_time_ms_override : local_cfg.max_time_ms;
       const bool allow_bev = local_cfg.enable_bev_recall &&
         (eff_max_time_ms <= 0.0 || eff_max_time_ms >= 60.0);
-      if (allow_bev && job.atlas && !job.atlas->empty()) {
+      if (allow_bev && local_cfg.enable_atlas_bev_single_scan &&
+        job.atlas && !job.atlas->empty())
+      {
         const double atlas_budget = (eff_max_time_ms > 0.0) ?
           std::min(80.0, 0.35 * eff_max_time_ms) : 80.0;
         gres = try_atlas_bev_relocalize(

@@ -784,6 +784,9 @@ GlobalResult global_correlative(
     out.alternates.push_back(dedup[i].pose);
   }
   out.valid = out.score > 0.10;
+  if (out.valid) {
+    out.source = "bnb";
+  }
   return out;
 }
 
@@ -1441,6 +1444,7 @@ GlobalResult global_relocalize_bev_first(
           bev_res.pose = top.pose;
           bev_res.score = top.score;
           bev_res.valid = true;
+          bev_res.source = "map_bev";
           const int max_alt = std::max(0, n_hypotheses - 1);
           for (std::size_t i = 1u; i < cands.size() && static_cast<int>(i - 1u) < max_alt; ++i) {
             bev_res.alternates.push_back(cands[i].pose);
