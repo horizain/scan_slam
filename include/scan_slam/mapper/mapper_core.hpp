@@ -73,6 +73,7 @@ struct MapperConfig
   double imu_rot_var_per_rad{2.0e-5};      // 陀螺角增量过程方差
   double imu_rot_var_floor{1.5e-3};        // 增量 4D EKF 航向过程方差下界（防激光航向观测饥饿）
   bool enable_tilt_projection{false};      // 默认关闭：开启后按 IMU 横滚/俯仰角做水平投影
+  double max_tilt_write_guard_rad{0.1745};  // 超倾角写图门控（约 10°，<=0 关闭；过坡/颠簸跳过写栅格）
   double gyro_bias_init_var{1.0};         // 初始陀螺零偏方差 (rad/s)^2（σ=0.20 rad/s）
   double gyro_bias_rw_var_per_s{1.0e-5};   // 陀螺零偏随机游走过程方差 (rad/s)^2/s
   bool enable_imu_scale_guard{true};       // 自动检测 IMU 陀螺尺度严重失配（如 1/4x 或反号）并熔断回退
@@ -487,7 +488,10 @@ public:
   // Lifelong 闭环更新：将定位端导出的世界系会话子图增量融合进重叠的历史先验子图
   int mergeSessionSubmap(
     const SubmapGrid & world_session_grid,
-    double blend_alpha = 0.65);
+    double blend_alpha = 0.65,
+    const SubmapGrid::LifelongMergeOptions & opt = SubmapGrid::LifelongMergeOptions{},
+    bool * guard_tripped_out = nullptr);
+  bool lastLoadUsedBackup() const {return last_load_used_backup_;}
 
   const Pose2 & currentPose() const {return current_pose_;}
   double gyroBias() const {return gyro_bias_;}
@@ -581,6 +585,12 @@ private:
   bool has_imu_tilt_{false};
   double imu_roll_{0.0};
   double imu_pitch_{0.0};
+  bool last_load_used_backup_{false};
+  bool loadSessionSingleFile(
+    const std::string & ssmap_path,
+    std::string & err,
+    const Pose2 & resume_pose_hint,
+    bool has_resume_hint);
   double gyro_bias_{0.0};
   ImuScaleGuard imu_scale_guard_{};
   Eigen::Matrix4d P4_{Eigen::Matrix4d::Identity()};

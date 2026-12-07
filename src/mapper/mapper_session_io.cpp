@@ -124,6 +124,18 @@ bool write_session_durable_atomic(
     }
   }
 #endif
+  if (fs::exists(dst, ec) && !ec && fs::is_regular_file(dst, ec) && !ec) {
+    const fs::path bak = dst.string() + ".bak";
+    std::error_code bak_ec;
+    fs::remove(bak, bak_ec);
+    bak_ec.clear();
+    fs::create_hard_link(dst, bak, bak_ec);
+    if (bak_ec) {
+      bak_ec.clear();
+      fs::copy_file(dst, bak, fs::copy_options::overwrite_existing, bak_ec);
+    }
+  }
+  ec.clear();
   fs::rename(tmp, dst, ec);
   if (ec) {
     fs::remove(tmp, ec);
@@ -290,6 +302,29 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
 }
 
 bool MapperCore::loadSession(
+  const std::string & ssmap_path,
+  std::string & err,
+  const Pose2 & resume_pose_hint,
+  bool has_resume_hint)
+{
+  last_load_used_backup_ = false;
+  if (loadSessionSingleFile(ssmap_path, err, resume_pose_hint, has_resume_hint)) {
+    return true;
+  }
+  const std::string bak_path = ssmap_path + ".bak";
+  std::error_code ec;
+  if (std::filesystem::exists(bak_path, ec) && !ec) {
+    std::string bak_err;
+    if (loadSessionSingleFile(bak_path, bak_err, resume_pose_hint, has_resume_hint)) {
+      last_load_used_backup_ = true;
+      return true;
+    }
+    err += " (backup fallback failed: " + bak_err + ")";
+  }
+  return false;
+}
+
+bool MapperCore::loadSessionSingleFile(
   const std::string & ssmap_path,
   std::string & err,
   const Pose2 & resume_pose_hint,
@@ -507,8 +542,13 @@ bool MapperCore::loadSession(
 
 int MapperCore::mergeSessionSubmap(
   const SubmapGrid & world_session_grid,
-  double blend_alpha)
+  double blend_alpha,
+  const SubmapGrid::LifelongMergeOptions & opt,
+  bool * guard_tripped_out)
 {
+  if (guard_tripped_out != nullptr) {
+    *guard_tripped_out = false;
+  }
   if (world_session_grid.empty()) {
     return 0;
   }
@@ -540,8 +580,12 @@ int MapperCore::mergeSessionSubmap(
       continue;
     }
     bool changed = false;
+    bool tripped = false;
     auto merged = sm.grid->mergeWorldGridAndCompress(
-      sm_to_w, world_session_grid, blend_alpha, &changed);
+      sm_to_w, world_session_grid, blend_alpha, &changed, opt, &tripped);
+    if (tripped && guard_tripped_out != nullptr) {
+      *guard_tripped_out = true;
+    }
     if (changed && merged) {
       sm.grid = std::move(merged);
       sm.field.reset();

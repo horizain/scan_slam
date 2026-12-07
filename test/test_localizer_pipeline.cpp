@@ -451,4 +451,63 @@ TEST(LocalizerPipelineTest, SubmapAtlasNativeIeskfAndLifelongSessionTracking)
   fs::remove(updated_ssmap, ec);
 }
 
+
+TEST(LocalizerPipelineTest, LoadSsmapFallsBackToBackupOnCorruptPrimary)
+{
+  namespace fs = std::filesystem;
+  const auto wh = sloc::sim::make_warehouse(0.05);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+
+  sloc::MapperConfig mcfg;
+  mcfg.async_loop_closure = false;
+  mcfg.enable_loop_closure = false;
+  sloc::MapperCore mapper(mcfg);
+  std::mt19937 rng(2028);
+  sloc::Pose2 gt(4.0, 5.0, 0.0);
+  sloc::Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 6; ++i) {
+    if (i > 0) {
+      gt = gt * sloc::Pose2(0.20, 0.0, 0.0);
+      odom = odom * sloc::Pose2(0.20, 0.0, 0.0);
+    }
+    (void)mapper.processScan(i * 0.1, sloc::sim::make_scan(wh, gt, scfg, rng), odom);
+  }
+
+  const std::string ssmap_path = "/tmp/test_p0_loc_fallback.ssmap";
+  const std::string bak_path = ssmap_path + ".bak";
+  std::error_code ec;
+  fs::remove(ssmap_path, ec);
+  fs::remove(bak_path, ec);
+
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(ssmap_path, err)) << err;
+  ASSERT_TRUE(mapper.saveSession(ssmap_path, err)) << err;
+  ASSERT_TRUE(fs::exists(bak_path));
+
+  {
+    std::ofstream ofs(ssmap_path, std::ios::binary | std::ios::trunc);
+    ofs.write("BROKEN_SSMAP", 12);
+  }
+
+  sloc::PipelineConfig pcfg;
+  pcfg.use_global_search = false;
+  sloc::LocalizerPipeline pipe(pcfg);
+  ASSERT_TRUE(pipe.load_ssmap(ssmap_path, false));
+  bool saw_warning = false;
+  for (const auto & ev : pipe.recent_faults()) {
+    if (ev.code == sloc::FaultCode::kLocMapLoadFailed &&
+      ev.severity == sloc::FaultSeverity::kWarn)
+    {
+      saw_warning = true;
+    }
+  }
+  EXPECT_TRUE(saw_warning);
+
+  fs::remove(ssmap_path, ec);
+  fs::remove(bak_path, ec);
+}
+
 }  // namespace

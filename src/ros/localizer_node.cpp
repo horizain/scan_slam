@@ -649,6 +649,9 @@ void LocalizerNode::onImu(const sensor_msgs::msg::Imu::SharedPtr m)
     imu_pitch_ = pitch_sample;
     has_imu_tilt_ = true;
   }
+  if (std::isfinite(roll_sample) && std::isfinite(pitch_sample)) {
+    pipe->push_imu_tilt(roll_sample, pitch_sample);
+  }
   if (!pipe->push_imu_gyro(stamp.seconds(), wz, max_dt, &bad_dt)) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 2000,

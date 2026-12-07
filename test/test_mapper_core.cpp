@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -1841,4 +1842,88 @@ TEST(MapperCoreTest, SsmapV2PreservesQuantizedTsdfAndLoadsIntoSubmapAtlas)
   auto field = atlas->buildGlobalMapField(0.20);
   ASSERT_TRUE(field != nullptr);
   EXPECT_TRUE(field->valid());
+}
+
+TEST(MapperCoreTest, SaveSessionPreservesBackupAndAutoRecoversOnCorruptPrimary)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+
+  MapperConfig cfg;
+  cfg.async_loop_closure = false;
+  cfg.enable_loop_closure = false;
+  MapperCore mapper(cfg);
+  std::mt19937 rng(2026);
+  Pose2 gt(4.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 6; ++i) {
+    if (i > 0) {
+      gt = gt * Pose2(0.20, 0.0, 0.0);
+      odom = odom * Pose2(0.20, 0.0, 0.0);
+    }
+    (void)mapper.processScan(i * 0.1, sim::make_scan(wh, gt, scfg, rng), odom);
+  }
+
+  const std::string path = "/tmp/test_p0_ssmap_backup.ssmap";
+  const std::string bak = path + ".bak";
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  std::filesystem::remove(bak, ec);
+
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(path, err)) << err;
+  // 第二次落盘自动生成 .bak
+  ASSERT_TRUE(mapper.saveSession(path, err)) << err;
+  ASSERT_TRUE(std::filesystem::exists(bak));
+
+  // 模拟掉电截断损坏主文件
+  {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write("SSMAP001CORRUPT", 15);
+  }
+
+  MapperCore loaded(cfg);
+  ASSERT_TRUE(loaded.loadSession(path, err)) << err;
+  EXPECT_TRUE(loaded.lastLoadUsedBackup());
+  EXPECT_GE(loaded.numFinishedSubmaps(), 1);
+
+  std::filesystem::remove(path, ec);
+  std::filesystem::remove(bak, ec);
+}
+
+TEST(MapperCoreTest, TiltGuardBlocksMapWriteOnExcessivePitchOrRoll)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+
+  MapperConfig cfg;
+  cfg.async_loop_closure = false;
+  cfg.enable_loop_closure = false;
+  cfg.max_tilt_write_guard_rad = 0.1745;
+  MapperCore mapper(cfg);
+  std::mt19937 rng(2027);
+  Pose2 gt(4.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  (void)mapper.processScan(0.0, sim::make_scan(wh, gt, scfg, rng), odom);
+
+  // 注入超限横滚角，验证禁止写图
+  gt = gt * Pose2(0.25, 0.0, 0.0);
+  odom = odom * Pose2(0.25, 0.0, 0.0);
+  mapper.onImuTilt(0.30, 0.0);
+  const auto out_tilted = mapper.processScan(0.1, sim::make_scan(wh, gt, scfg, rng), odom);
+  EXPECT_FALSE(out_tilted.map_write_allowed);
+  EXPECT_NE(out_tilted.fault_flags & MapFaultFlag::kWriteBlocked, 0u);
+
+  // 恢复水平后恢复正常写图
+  gt = gt * Pose2(0.25, 0.0, 0.0);
+  odom = odom * Pose2(0.25, 0.0, 0.0);
+  mapper.onImuTilt(0.02, 0.01);
+  const auto out_level = mapper.processScan(0.2, sim::make_scan(wh, gt, scfg, rng), odom);
+  EXPECT_TRUE(out_level.map_write_allowed);
 }

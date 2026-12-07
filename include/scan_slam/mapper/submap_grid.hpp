@@ -61,6 +61,16 @@ struct SubmapConfig
   int dynamic_recover_hit_streak{4};      // 连续命中帧数达到该阈值即解除动态抑制并保护为静态墙
 };
 
+// Lifelong 增量回写保护参数：硬墙体防擦除 + 单子图改写占比漂移熔断
+struct LifelongMergeOptions
+{
+  double static_wall_protect_prob{0.85};
+  double static_wall_max_drop{0.08};
+  double max_changed_ratio{0.35};
+  std::size_t min_overlap_cells_for_guard{20u};
+  double significant_prob_delta{0.20};
+};
+
 class SubmapGrid
 {
 public:
@@ -171,12 +181,16 @@ public:
   // 无副作用后台压缩拷贝：只读消费当前活跃栅格并生成等价已冻结压缩副本（零数据竞争）
   std::shared_ptr<SubmapGrid> createCompressedCopy() const;
 
+  using LifelongMergeOptions = sloc::LifelongMergeOptions;
+
   // Lifelong 闭环增量融合：将世界系局部会话子图（含变化障碍/扫空）融合进当前先验子图并输出新压缩副本
   std::shared_ptr<SubmapGrid> mergeWorldGridAndCompress(
     const Pose2 & sm_to_world,
     const SubmapGrid & world_grid,
     double blend_alpha = 0.65,
-    bool * changed_out = nullptr) const;
+    bool * changed_out = nullptr,
+    const LifelongMergeOptions & opt = LifelongMergeOptions{},
+    bool * guard_tripped_out = nullptr) const;
 
   // 冻结子图并构建完整 MapField（target_res <= 0 时沿用建图分辨率）
   std::shared_ptr<MapField> freezeToMapField(

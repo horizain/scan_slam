@@ -373,6 +373,23 @@ bool LocalizerPipeline::load_ssmap(
   std::string err;
   auto atlas = SubmapAtlas::loadFromSsmap(ssmap_path, err, true);
   if (!atlas || atlas->empty()) {
+    const std::string bak_path = ssmap_path + ".bak";
+    std::error_code ec;
+    if (std::filesystem::exists(bak_path, ec) && !ec) {
+      std::string bak_err;
+      auto bak_atlas = SubmapAtlas::loadFromSsmap(bak_path, bak_err, true);
+      if (bak_atlas && !bak_atlas->empty()) {
+        emit_fault(make_fault(
+          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kWarn,
+          FaultCode::kLocMapLoadFailed, 0.0, 0.0,
+          "load_ssmap primary failed (" + err + "), rolled back to backup: " + bak_path), true);
+        atlas = std::move(bak_atlas);
+      } else {
+        err += " (backup fallback failed: " + bak_err + ")";
+      }
+    }
+  }
+  if (!atlas || atlas->empty()) {
     {
       std::lock_guard<std::mutex> lk(state_mtx_);
       last_map_load_ok_ = false;
@@ -405,7 +422,8 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
   const std::string & in_ssmap_path,
   const std::string & out_ssmap_path,
   std::string & err,
-  double blend_alpha) const
+  double blend_alpha,
+  const SubmapGrid::LifelongMergeOptions & opt) const
 {
   auto sess = export_lifelong_session_submap();
   if (!sess || sess->empty()) {
@@ -418,8 +436,21 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
   if (!mapper.loadSession(in_ssmap_path, err)) {
     return false;
   }
-  (void)mapper.mergeSessionSubmap(*sess, blend_alpha);
+  bool guard_tripped = false;
+  const int updated = mapper.mergeSessionSubmap(*sess, blend_alpha, opt, &guard_tripped);
+  if (guard_tripped && updated == 0) {
+    err = "commit_lifelong_updates_to_ssmap: aborted by lifelong change-ratio circuit breaker";
+    return false;
+  }
   return mapper.saveSession(out_ssmap_path, err);
+}
+
+void LocalizerPipeline::push_imu_tilt(double roll_rad, double pitch_rad)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (core_) {
+    core_->on_imu_tilt(roll_rad, pitch_rad);
+  }
 }
 
 void LocalizerPipeline::set_initial_pose(const Pose2 & pose, const Cov3 & cov)

@@ -2371,3 +2371,62 @@ TEST(LocalizerCoreTest, IeskfTrackingHitsDirectPathAndFallsBackOnOdomJump)
   EXPECT_TRUE(res_jump.accepted);
   EXPECT_LT(std::hypot(res_jump.pose.x - gt.x, res_jump.pose.y - gt.y), 0.12);
 }
+
+TEST(LocalizerCoreTest, TiltGuardInflatesObservationCovAndLongitudinalDegeneracyFlagsDiag)
+{
+  struct AnisoMatcher : public sloc::Matcher
+  {
+    sloc::Pose2 target{3.20, 5.0, 0.0};
+    double var_x{0.25};
+    double var_y{0.01};
+    sloc::MatchResult match(
+      const sloc::MapField &, const sloc::Pose2 &,
+      const sloc::Scan &, const sloc::MatchOptions &) const override
+    {
+      sloc::MatchResult r;
+      r.valid = true;
+      r.pose = target;
+      r.score = 0.90;
+      r.inlier_ratio = 0.92;
+      r.covariance = sloc::Cov3::Zero();
+      r.covariance(0, 0) = var_x;
+      r.covariance(1, 1) = var_y;
+      r.covariance(2, 2) = 1e-3;
+      return r;
+    }
+  };
+
+  const auto & wf = shared_warehouse();
+  sloc::Scan dummy;
+  dummy.points.emplace_back(1.0, 0.0);
+
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.max_tilt_rad = 0.1745;
+  cfg.longitudinal_degrade_sigma_m = 0.35;
+  cfg.max_cov_eig = 5.0;
+
+  auto run_once = [&](double roll) {
+      sloc::LocalizerCore core(cfg);
+      core.set_map(wf.field);
+      core.set_matcher(std::make_shared<AnisoMatcher>());
+      core.set_initial_pose(sloc::Pose2(3.0, 5.0, 0.0), sloc::Cov3::Identity() * 0.04);
+      core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+      core.on_imu_tilt(roll, 0.0);
+      return core.on_scan(dummy);
+    };
+
+  const auto out_level = run_once(0.01);
+  const auto out_tilt = run_once(0.30);
+
+  EXPECT_TRUE(out_level.accepted);
+  EXPECT_FALSE(out_level.diag.tilt_guarded);
+  EXPECT_TRUE(out_level.diag.longitudinal_degraded);
+  EXPECT_GE(out_level.diag.cov_max_trans_sigma_m, 0.49);
+
+  EXPECT_TRUE(out_tilt.accepted);
+  EXPECT_TRUE(out_tilt.diag.tilt_guarded);
+  // 倾角门控膨胀观测协方差后，EKF 对倾斜扫描的拉动幅度应明显小于水平帧
+  EXPECT_LT(out_tilt.pose.x - 3.0, out_level.pose.x - 3.0);
+}
