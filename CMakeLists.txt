@@ -109,6 +109,7 @@ set(SLOC_MAPPER_SRCS
   src/mapper/mapper_pipeline.cpp
   src/mapper/mapper_session_io.cpp
   src/mapper/pose_graph_2d.cpp
+  src/mapper/pose_graph_2d_gnc.cpp
   src/mapper/sparse_tsdf_2d.cpp
   src/mapper/submap_grid.cpp
 )
