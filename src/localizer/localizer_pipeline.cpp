@@ -26,7 +26,6 @@
 #include "global_retry_budget.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/pipeline_ops_helper.hpp"
-#include "scan_slam/mapper/mapper_core.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 
 namespace sloc
@@ -40,11 +39,6 @@ constexpr double kExternalHypWindowAng = 0.20;
 constexpr double kExternalHypMinScore = 0.85;
 constexpr double kAlternateMinSepM = 0.30;
 constexpr int kStableTrackingClearFrames = 3;
-
-bool is_finite_positive(double v)
-{
-  return std::isfinite(v) && v > 0.0;
-}
 
 }  // namespace
 
@@ -114,548 +108,6 @@ LocalizerPipeline::~LocalizerPipeline()
   stop_lifelong_worker();
   global_worker_.reset();
   blackbox_.reset();
-}
-
-bool LocalizerPipeline::load_map(
-  const OccupancyGrid & grid, bool keep_pose,
-  const std::string & zones_json_path)
-{
-  auto copy = std::make_shared<OccupancyGrid>(grid);
-  return load_map(std::move(copy), keep_pose, zones_json_path, "");
-}
-
-bool LocalizerPipeline::load_map(
-  std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
-  const std::string & zones_json_path,
-  const std::string & map_yaml_hint)
-{
-  if (!grid || grid->width <= 0 || grid->height <= 0 ||
-    !is_finite_positive(grid->resolution))
-  {
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
-      FaultCode::kLocMapLoadFailed, 0.0, 0.0, "invalid map dimensions or resolution"), true);
-    return false;
-  }
-  const std::size_t expected_cells =
-    static_cast<std::size_t>(grid->width) *
-    static_cast<std::size_t>(grid->height);
-  if (grid->cells.size() != expected_cells) {
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
-      FaultCode::kLocMapLoadFailed, static_cast<double>(grid->cells.size()),
-      static_cast<double>(expected_cells), "map cell buffer size mismatch"), true);
-    return false;
-  }
-
-  double sigma = 0.20;
-  std::string matcher_name;
-  double ndt_voxel = 0.5;
-  std::string zones_cfg;
-  bool zones_strict_hash = false;
-  int pool_levels = 1;
-  std::size_t max_mem_mb = 0;
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    sigma = cfg_.likelihood_sigma;
-    matcher_name = cfg_.matcher_name;
-    ndt_voxel = cfg_.ndt_voxel;
-    zones_cfg = cfg_.semantic_zones_path;
-    zones_strict_hash = cfg_.semantic_zones_strict_hash;
-    pool_levels = cfg_.use_global_search ?
-      std::clamp(cfg_.map_max_pool_levels, 1, 16) : 1;
-    max_mem_mb = cfg_.map_max_memory_mb;
-    if (cfg_.map_release_before_load && field_ != nullptr) {
-      if (global_worker_) {global_worker_->invalidate();}
-      field_.reset();
-      grid_.reset();
-      matcher_.reset();
-      core_->set_map(nullptr);
-      core_->set_matcher(nullptr);
-    }
-  }
-
-  const ThreadCpuTimer mapbuild_cpu;
-  auto field = std::make_shared<MapField>();
-  if (!field->build(
-      grid, sigma, 65, 25, pool_levels, true, max_mem_mb))
-  {
-    {
-      std::lock_guard<std::mutex> lk(state_mtx_);
-      last_map_load_ok_ = false;
-      last_map_load_error_ =
-        "MapField::build failed (invalid map or memory limit exceeded)";
-    }
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
-      FaultCode::kLocMapLoadFailed, static_cast<double>(max_mem_mb), 0.0,
-      "MapField::build failed"), true);
-    return false;
-  }
-  auto matcher = make_matcher(matcher_name, grid.get(), ndt_voxel);
-  if (!matcher) {
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
-      FaultCode::kLocMapLoadFailed, 0.0, 0.0, "make_matcher failed: " + matcher_name), true);
-    return false;
-  }
-  const double mapbuild_cpu_ms = mapbuild_cpu.elapsed_ms();
-
-  std::string eff_zones_path =
-    zones_json_path.empty() ? zones_cfg : zones_json_path;
-  if (eff_zones_path.empty() && !map_yaml_hint.empty()) {
-    namespace fs = std::filesystem;
-    fs::path zp(map_yaml_hint);
-    zp.replace_extension(".zones.json");
-    std::error_code ec;
-    if (fs::exists(zp, ec) && !ec) {
-      eff_zones_path = zp.string();
-    }
-  }
-
-  std::shared_ptr<SemanticZoneMap> loaded_zones;
-  if (!eff_zones_path.empty()) {
-    auto zm = std::make_shared<SemanticZoneMap>();
-    std::string zerr;
-    if (load_semantic_zones_file(eff_zones_path, *zm, &zerr)) {
-      const auto hm = zm->validate_against(*field, zones_strict_hash);
-      if (hm == ZoneHashMatch::kExactHash || hm == ZoneHashMatch::kUnchecked ||
-        hm == ZoneHashMatch::kMetaOnly)
-      {
-        loaded_zones = std::move(zm);
-      } else {
-        emit_fault(make_fault(
-          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
-          FaultCode::kLocSemanticZoneLoadFailed, static_cast<double>(hm), 0.0,
-          "semantic zones hash validation failed: " + eff_zones_path));
-      }
-    } else {
-      emit_fault(make_fault(
-        active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
-        FaultCode::kLocSemanticZoneLoadFailed, 0.0, 0.0,
-        "load_semantic_zones_file failed: " + zerr));
-    }
-  }
-
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  const bool first = (field_ == nullptr);
-  grid_ = std::move(grid);
-  field_ = std::move(field);
-  invalidate_lifelong_worker_locked();
-  atlas_.reset();
-  core_->set_submap_atlas(nullptr);
-  matcher_ = std::move(matcher);
-  pending_hypotheses_.clear();
-  global_alternates_.clear();
-  stable_tracking_count_ = 0;
-  if (global_worker_) {global_worker_->invalidate();}
-  retry_gate_.reset();
-  global_timeout_streak_ = 0;
-  calib_monitor_.break_continuity();
-  core_->set_map(field_);
-  core_->set_matcher(matcher_);
-  zone_map_ = std::move(loaded_zones);
-  active_zone_mask_.clear();
-  active_zones_str_.clear();
-  last_zone_eval_state_ = core_->state();
-  last_zone_manual_global_ = core_->is_manual_global();
-  sync_effective_config_locked();
-  if (blackbox_) {
-    blackbox_->set_map_hash(field_->map_hash());
-    blackbox_->set_active_zones("");
-  }
-  last_mapbuild_cpu_ms_ = mapbuild_cpu_ms;
-  last_map_load_ok_ = true;
-  last_map_load_error_.clear();
-
-  if (first && !cfg_.pose_persist_path.empty() &&
-    core_->state() == LocState::UNINIT)
-  {
-    PersistedPose saved;
-    if (load_persisted_pose(cfg_.pose_persist_path, field_->map_hash(), saved)) {
-      pending_hypotheses_.push_back(saved.pose);
-    } else {
-      std::error_code pec;
-      if (std::filesystem::exists(cfg_.pose_persist_path, pec) && !pec) {
-        emit_fault(make_fault(
-          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kWarn,
-          FaultCode::kLocPosePersistLoadFailed, 0.0, 0.0,
-          "persisted pose load or hash check failed"));
-      }
-    }
-  }
-  if (!first && !keep_pose) {
-    core_->request_global(true);
-  }
-  return true;
-}
-
-
-bool LocalizerPipeline::register_zone_patch(
-  const std::string & zone_id,
-  const OccupancyGrid & patch_grid,
-  double likelihood_sigma)
-{
-  if (zone_id.empty() || patch_grid.width <= 0 || patch_grid.height <= 0 ||
-    patch_grid.resolution <= 0.0)
-  {
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
-      FaultCode::kLocZonePatchFailed, 0.0, 0.0, "invalid zone patch grid: " + zone_id));
-    return false;
-  }
-  auto f = std::make_shared<MapField>();
-  const double sigma = std::clamp(likelihood_sigma, 0.03, 0.50);
-  if (!f->build(patch_grid, sigma, cfg_.map_max_pool_levels, cfg_.map_max_memory_mb)) {
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
-      FaultCode::kLocZonePatchFailed, sigma, 0.0, "zone patch MapField::build failed: " + zone_id));
-    return false;
-  }
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  zone_patches_[zone_id] = std::move(f);
-  if (zone_map_ && active_zone_mask_.any()) {
-    sync_effective_config_locked();
-  }
-  return true;
-}
-
-bool LocalizerPipeline::register_zone_patch_yaml(
-  const std::string & zone_id,
-  const std::string & yaml_path,
-  double likelihood_sigma)
-{
-  OccupancyGrid g;
-  std::string err;
-  if (!sloc::load_map_yaml(yaml_path, g, err)) {
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
-      FaultCode::kLocZonePatchFailed, 0.0, 0.0, "zone patch yaml load failed: " + err));
-    return false;
-  }
-  return register_zone_patch(zone_id, g, likelihood_sigma);
-}
-
-void LocalizerPipeline::clear_zone_patches()
-{
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  zone_patches_.clear();
-  if (!active_patch_zone_.empty()) {
-    active_patch_zone_.clear();
-    if (core_ && field_) {
-      core_->set_map(field_);
-    }
-  }
-}
-
-bool LocalizerPipeline::load_map_yaml(
-  const std::string & yaml_path, bool keep_pose,
-  const std::string & zones_json_path)
-{
-  auto grid = std::make_shared<OccupancyGrid>();
-  std::string err;
-  if (!sloc::load_map_yaml(yaml_path, *grid, err)) {
-    {
-      std::lock_guard<std::mutex> lk(state_mtx_);
-      last_map_load_ok_ = false;
-      last_map_load_error_ = err;
-    }
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
-      FaultCode::kLocMapLoadFailed, 0.0, 0.0, "load_map_yaml failed: " + err), true);
-    return false;
-  }
-  return load_map(std::move(grid), keep_pose, zones_json_path, yaml_path);
-}
-
-bool LocalizerPipeline::load_ssmap(
-  const std::string & ssmap_path, bool keep_pose,
-  const std::string & zones_json_path)
-{
-  std::string err;
-  auto atlas = SubmapAtlas::loadFromSsmap(ssmap_path, err, true);
-  if (!atlas || atlas->empty()) {
-    const std::string bak_path = ssmap_path + ".bak";
-    std::error_code ec;
-    if (std::filesystem::exists(bak_path, ec) && !ec) {
-      std::string bak_err;
-      auto bak_atlas = SubmapAtlas::loadFromSsmap(bak_path, bak_err, true);
-      if (bak_atlas && !bak_atlas->empty()) {
-        emit_fault(make_fault(
-          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kWarn,
-          FaultCode::kLocMapLoadFailed, 0.0, 0.0,
-          "load_ssmap primary failed (" + err + "), rolled back to backup: " + bak_path), true);
-        atlas = std::move(bak_atlas);
-      } else {
-        err += " (backup fallback failed: " + bak_err + ")";
-      }
-    }
-  }
-  if (!atlas || atlas->empty()) {
-    {
-      std::lock_guard<std::mutex> lk(state_mtx_);
-      last_map_load_ok_ = false;
-      last_map_load_error_ = err.empty() ? "empty ssmap atlas" : err;
-    }
-    emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
-      FaultCode::kLocMapLoadFailed, 0.0, 0.0, "load_ssmap failed: " + err), true);
-    return false;
-  }
-  auto grid = std::make_shared<OccupancyGrid>(atlas->buildGlobalOccupancyGrid());
-  if (!load_map(std::move(grid), keep_pose, zones_json_path, ssmap_path)) {
-    return false;
-  }
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    invalidate_lifelong_worker_locked();
-    atlas_ = std::move(atlas);
-    core_->set_submap_atlas(atlas_);
-  }
-  return true;
-}
-
-bool LocalizerPipeline::switch_map(
-  const std::string & map_path,
-  bool has_init_pose,
-  const Pose2 & init_pose,
-  const std::string & zones_json_path)
-{
-  if (map_path.empty()) {
-    return false;
-  }
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    if (global_worker_) {global_worker_->invalidate();}
-    retry_gate_.reset();
-    global_timeout_streak_ = 0;
-    pending_hypotheses_.clear();
-    global_alternates_.clear();
-    stable_tracking_count_ = 0;
-    calib_monitor_.break_continuity();
-    if (core_) {
-      core_->clear_external_anchor();
-    }
-  }
-  const bool is_ssmap = map_path.size() >= 6u &&
-    map_path.compare(map_path.size() - 6u, 6u, ".ssmap") == 0;
-  const bool ok = is_ssmap ?
-    load_ssmap(map_path, false, zones_json_path) :
-    load_map_yaml(map_path, false, zones_json_path);
-  if (!ok) {
-    return false;
-  }
-  if (has_init_pose) {
-    set_initial_pose(init_pose);
-  } else if (cfg_.use_global_search) {
-    (void)request_global(true, 0.0);
-  }
-  return true;
-}
-
-void LocalizerPipeline::invalidate_lifelong_worker_locked()
-{
-  std::lock_guard<std::mutex> lk(lifelong_mtx_);
-  ++lifelong_epoch_;
-  lifelong_has_pending_ = false;
-  lifelong_pending_ = LifelongBuildJob{};
-  lifelong_ready_atlas_.reset();
-  lifelong_ready_field_.reset();
-  lifelong_ready_epoch_ = 0u;
-}
-
-void LocalizerPipeline::submit_lifelong_patch_locked(std::shared_ptr<const SubmapGrid> patch)
-{
-  if (!atlas_ || !patch || patch->empty()) {
-    return;
-  }
-  const int pool_levels = cfg_.use_global_search ?
-    std::max(1, cfg_.map_max_pool_levels) : 1;
-  LifelongBuildJob job;
-  job.base_atlas = atlas_;
-  job.patch = std::move(patch);
-  job.likelihood_sigma = cfg_.likelihood_sigma;
-  job.pool_levels = pool_levels;
-  job.max_memory_mb = cfg_.map_max_memory_mb;
-  {
-    std::lock_guard<std::mutex> lk(lifelong_mtx_);
-    if (!lifelong_worker_.joinable()) {
-      lifelong_stop_ = false;
-      lifelong_worker_ = std::thread(&LocalizerPipeline::lifelong_worker_loop, this);
-    }
-    job.epoch = lifelong_epoch_;
-    lifelong_pending_ = std::move(job);
-    lifelong_has_pending_ = true;
-  }
-  lifelong_cv_.notify_one();
-}
-
-void LocalizerPipeline::apply_ready_lifelong_patch_locked()
-{
-  std::shared_ptr<SubmapAtlas> ready_atlas;
-  std::shared_ptr<MapField> ready_field;
-  {
-    std::lock_guard<std::mutex> lk(lifelong_mtx_);
-    if (!lifelong_ready_atlas_ || lifelong_ready_epoch_ != lifelong_epoch_) {
-      lifelong_ready_atlas_.reset();
-      lifelong_ready_field_.reset();
-      return;
-    }
-    ready_atlas = std::move(lifelong_ready_atlas_);
-    ready_field = std::move(lifelong_ready_field_);
-  }
-  atlas_ = std::move(ready_atlas);
-  if (ready_field) {
-    field_ = std::move(ready_field);
-  }
-  if (core_) {
-    core_->hot_swap_lifelong_map(atlas_, field_);
-  }
-}
-
-void LocalizerPipeline::lifelong_worker_loop()
-{
-  const ScopedThreadName scoped_name("sloc_lifelong");
-  for (;;) {
-    LifelongBuildJob job;
-    {
-      std::unique_lock<std::mutex> lk(lifelong_mtx_);
-      lifelong_cv_.wait(lk, [this]() {return lifelong_stop_ || lifelong_has_pending_;});
-      if (lifelong_stop_) {
-        return;
-      }
-      job = std::move(lifelong_pending_);
-      lifelong_has_pending_ = false;
-      lifelong_busy_ = true;
-      // 连续补丁链式叠加：若同代际已有就绪的新图集，在其上继续融合防止丢弃前序补丁
-      if (lifelong_ready_atlas_ && lifelong_ready_epoch_ == job.epoch) {
-        job.base_atlas = lifelong_ready_atlas_;
-      }
-    }
-
-    int updated_sm = 0;
-    bool tripped = false;
-    std::shared_ptr<SubmapAtlas> next_atlas;
-    std::shared_ptr<MapField> next_field;
-    if (job.base_atlas && job.patch) {
-      next_atlas = job.base_atlas->withSessionSubmapPatch(
-        *job.patch, 0.55, SubmapGrid::LifelongMergeOptions{}, &updated_sm, &tripped);
-      if (next_atlas && updated_sm > 0) {
-        next_field = next_atlas->buildGlobalMapField(
-          job.likelihood_sigma, job.pool_levels, job.max_memory_mb);
-      }
-    }
-
-    {
-      std::lock_guard<std::mutex> lk(lifelong_mtx_);
-      lifelong_busy_ = false;
-      if (!lifelong_stop_ && next_atlas && updated_sm > 0 && job.epoch == lifelong_epoch_) {
-        lifelong_ready_atlas_ = std::move(next_atlas);
-        lifelong_ready_field_ = std::move(next_field);
-        lifelong_ready_epoch_ = job.epoch;
-      }
-    }
-    lifelong_cv_.notify_all();
-  }
-}
-
-void LocalizerPipeline::stop_lifelong_worker()
-{
-  {
-    std::lock_guard<std::mutex> lk(lifelong_mtx_);
-    lifelong_stop_ = true;
-    lifelong_has_pending_ = false;
-    lifelong_pending_ = LifelongBuildJob{};
-    lifelong_ready_atlas_.reset();
-    lifelong_ready_field_.reset();
-  }
-  lifelong_cv_.notify_all();
-  if (lifelong_worker_.joinable()) {
-    lifelong_worker_.join();
-  }
-}
-
-bool LocalizerPipeline::wait_lifelong_idle(int timeout_ms)
-{
-  bool idle = false;
-  {
-    std::unique_lock<std::mutex> lk(lifelong_mtx_);
-    auto pred = [this]() {return !lifelong_has_pending_ && !lifelong_busy_;};
-    if (timeout_ms <= 0) {
-      lifelong_cv_.wait(lk, pred);
-      idle = true;
-    } else {
-      idle = lifelong_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), pred);
-    }
-  }
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    apply_ready_lifelong_patch_locked();
-  }
-  return idle;
-}
-
-std::shared_ptr<const SubmapGrid> LocalizerPipeline::export_lifelong_session_submap() const
-{
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  return core_ ? core_->session_submap_snapshot() : nullptr;
-}
-
-bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
-  const std::string & in_ssmap_path,
-  const std::string & out_ssmap_path,
-  std::string & err,
-  double blend_alpha,
-  const SubmapGrid::LifelongMergeOptions & opt) const
-{
-  {
-    std::unique_lock<std::mutex> lk(lifelong_mtx_);
-    lifelong_cv_.wait_for(
-      lk, std::chrono::milliseconds(3000),
-      [this]() {return !lifelong_has_pending_ && !lifelong_busy_;});
-  }
-  std::shared_ptr<const SubmapAtlas> atlas_snap;
-  std::shared_ptr<const SubmapGrid> sess;
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    atlas_snap = atlas_;
-    {
-      std::lock_guard<std::mutex> llk(lifelong_mtx_);
-      if (lifelong_ready_atlas_ && lifelong_ready_epoch_ == lifelong_epoch_) {
-        atlas_snap = lifelong_ready_atlas_;
-      }
-    }
-    sess = core_ ? core_->session_submap_snapshot() : nullptr;
-  }
-  const bool has_dirty = atlas_snap && atlas_snap->hasDirtySubmaps();
-  if (!has_dirty && (!sess || sess->empty())) {
-    err = "commit_lifelong_updates_to_ssmap: no lifelong session submap available";
-    return false;
-  }
-  MapperConfig mcfg;
-  mcfg.async_loop_closure = false;
-  MapperCore mapper(mcfg);
-  if (!mapper.loadSession(in_ssmap_path, err)) {
-    return false;
-  }
-  int total_updated = 0;
-  if (has_dirty) {
-    for (int sid : atlas_snap->dirtySubmapIds()) {
-      const AtlasSubmap * sm = atlas_snap->findById(sid);
-      if (sm != nullptr && sm->grid && mapper.replaceFinishedSubmapGrid(sid, sm->grid)) {
-        ++total_updated;
-      }
-    }
-  }
-  bool guard_tripped = false;
-  if (sess && !sess->empty()) {
-    total_updated += mapper.mergeSessionSubmap(*sess, blend_alpha, opt, &guard_tripped);
-  }
-  if (guard_tripped && total_updated == 0) {
-    err = "commit_lifelong_updates_to_ssmap: aborted by lifelong change-ratio circuit breaker";
-    return false;
-  }
-  return mapper.saveSession(out_ssmap_path, err);
 }
 
 void LocalizerPipeline::push_imu_tilt(double roll_rad, double pitch_rad)
@@ -1194,150 +646,14 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
         submit_lifelong_patch_locked(std::move(patch));
       }
     }
-    if (recorder_.is_recording()) {
-      RecordedLocalizerResult lres{};
-      lres.stamp_s = stamp_s;
-      lres.pose = out.pose;
-      lres.map_to_odom = core_->map_to_odom();
-      lres.score = static_cast<float>(out.score);
-      lres.inlier_ratio = static_cast<float>(out.inlier_ratio);
-      lres.raw_score = static_cast<float>(out.diag.raw_score);
-      lres.raw_inlier = static_cast<float>(out.diag.raw_inlier);
-      lres.wall_visibility = static_cast<float>(out.diag.wall_visibility);
-      lres.frontier_visibility = static_cast<float>(out.diag.frontier_visibility);
-      lres.short_ratio = static_cast<float>(out.diag.short_ratio);
-      lres.frontier_ratio = static_cast<float>(out.diag.frontier_ratio);
-      lres.mahal_dist = static_cast<float>(out.diag.mahal_dist);
-      lres.match_cpu_ms = static_cast<float>(last_match_cpu_ms_);
-      lres.gyro_bias = static_cast<float>(core_->gyro_bias());
-      lres.reject_streak = out.reject_streak;
-      lres.reject_flags = out.diag.reject_flags;
-      lres.state = static_cast<std::uint8_t>(out.state);
-      lres.accepted = out.accepted;
-      lres.fine_on = fine_on_;
-      lres.odom_jump = out.diag.odom_jump;
-      lres.kidnap_triggered = out.diag.kidnap_triggered;
-      lres.ekf_solve_failed = out.diag.ekf_solve_failed;
-      lres.ekf_update_clamped = out.diag.ekf_update_clamped;
-      lres.gyro_bias_saturated = out.diag.gyro_bias_saturated;
-      lres.global_timeout_lost = out.diag.global_timeout_lost;
-      recorder_.record_localizer_result(lres);
-      if (last_sys_stat_stamp_s_ < -1e17 || (stamp_s - last_sys_stat_stamp_s_) >= 1.0) {
-        last_sys_stat_stamp_s_ = stamp_s;
-        RecordedSysStat st{};
-        st.stamp_s = stamp_s;
-        st.rss_mb = read_process_rss_mb();
-        st.match_cpu_ms = static_cast<float>(last_match_cpu_ms_);
-        st.worker_cpu_ms = static_cast<float>(
-          global_worker_ ? global_worker_->last_cpu_ms() : 0.0);
-        st.queue_depth = static_cast<std::uint32_t>(recorder_.queue_depth());
-        st.recorder_dropped = recorder_.dropped_records();
-        st.worker_dropped = global_worker_ ? global_worker_->dropped_count() : 0u;
-        st.total_faults = total_faults();
-        if (governor_) {
-          populate_sys_stat_from_governor(governor_->last_status(), st);
-        }
-        recorder_.record_sys_stat(st);
-      }
-    }
     const double scan_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t_scan0).count();
     if (scan_ms_out != nullptr) {
       *scan_ms_out = scan_ms;
     }
-    if (out.state == LocState::TRACKING && out.accepted) {
-      retry_gate_.reset();
-    }
-    calib_monitor_.update(
-      out.pose, odom_at_scan,
-      have_odom && out.state == LocState::TRACKING && out.accepted,
-      out.score, out.inlier_ratio);
-    const auto cstat = calib_monitor_.status();
-    if (cstat.alarm != last_calib_alarm_) {
-      if (cstat.alarm == CalibAlarm::kOdomScaleDrift || cstat.alarm == CalibAlarm::kBoth) {
-        emit_fault(make_fault(
-          stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
-          FaultCode::kCalibOdomScaleDrift, cstat.odom_linear_scale, cstat.odom_angular_scale,
-          "online calib alarm: odom scale drift"), true);
-      }
-      if (cstat.alarm == CalibAlarm::kExtrinsicLoosened || cstat.alarm == CalibAlarm::kBoth) {
-        emit_fault(make_fault(
-          stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
-          FaultCode::kCalibExtrinsicLoosened,
-          std::hypot(cstat.extrinsic_dx_m, cstat.extrinsic_dy_m), cstat.extrinsic_dyaw_rad,
-          "online calib alarm: lidar extrinsic loosened"), true);
-      }
-      last_calib_alarm_ = cstat.alarm;
-    }
-    if (global_worker_) {
-      const std::uint64_t wd = global_worker_->dropped_count();
-      if (wd > last_worker_dropped_) {
-        emit_fault(make_fault(
-          stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
-          FaultCode::kLocGlobalWorkerDropped, static_cast<double>(wd - last_worker_dropped_),
-          static_cast<double>(wd), "async global worker dropped request"));
-        last_worker_dropped_ = wd;
-      }
-    }
-    {
-      const std::uint64_t rd = recorder_.dropped_records();
-      if (rd > last_recorder_dropped_) {
-        emit_fault(make_fault(
-          stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
-          FaultCode::kRecorderDropped, static_cast<double>(rd - last_recorder_dropped_),
-          static_cast<double>(rd), "slocds recorder queue full dropped records"));
-        last_recorder_dropped_ = rd;
-      }
-      const std::uint64_t rw = recorder_.write_errors();
-      if (rw > last_recorder_write_errors_) {
-        emit_fault(make_fault(
-          stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
-          FaultCode::kRecorderWriteFailed, static_cast<double>(rw - last_recorder_write_errors_),
-          static_cast<double>(rw), "slocds recorder write error"));
-        last_recorder_write_errors_ = rw;
-      }
-    }
-    record_core_output_faults(stamp_s, out, last_reported_state_);
-    last_reported_state_ = out.state;
-    if (blackbox_) {
-      const bool recovering = out.state == LocState::GLOBAL || out.state == LocState::LOST;
-      if (recovering && (!global_capture_active_ || stamp_s < last_global_checkpoint_s_ ||
-        stamp_s - last_global_checkpoint_s_ >= 20.0))
-      {
-        blackbox_->checkpoint_global(stamp_s, true);
-        global_capture_active_ = true;
-        last_global_checkpoint_s_ = stamp_s;
-      }
-      blackbox_->record_scan(stamp_s, active_scan, out);
-      if (!recovering && global_capture_active_) {
-        blackbox_->checkpoint_global(stamp_s, false);
-        global_capture_active_ = false;
-      }
-    }
-    if (out.state == LocState::TRACKING && out.accepted &&
-      out.reject_streak == 0)
-    {
-      ++stable_tracking_count_;
-      if (stable_tracking_count_ >= kStableTrackingClearFrames) {
-        global_timeout_streak_ = 0;
-        if (!pending_hypotheses_.empty() || !global_alternates_.empty()) {
-          pending_hypotheses_.clear();
-          global_alternates_.clear();
-        }
-      }
-      if (!cfg_.pose_persist_path.empty() && out.score >= 0.65 &&
-        (stamp_s < last_pose_persist_s_ ||
-        (stamp_s - last_pose_persist_s_) >= cfg_.pose_persist_interval_s))
-      {
-        should_persist = true;
-        persist_path = cfg_.pose_persist_path;
-        persist_hash = field_->map_hash();
-        persist_pose = out.pose;
-        last_pose_persist_s_ = stamp_s;
-      }
-    } else {
-      stable_tracking_count_ = 0;
-    }
+    finalize_scan_telemetry_locked(
+      stamp_s, have_odom, odom_at_scan, active_scan, out,
+      should_persist, persist_path, persist_hash, persist_pose);
   }
   if (should_persist) {
     if (!save_persisted_pose(persist_path, persist_hash, persist_pose, stamp_s)) {
@@ -1348,6 +664,154 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     }
   }
   return out;
+}
+
+
+void LocalizerPipeline::finalize_scan_telemetry_locked(
+  double stamp_s, bool have_odom, const Pose2 & odom_at_scan,
+  const Scan & active_scan, const CoreOutput & out,
+  bool & should_persist, std::string & persist_path,
+  std::string & persist_hash, Pose2 & persist_pose)
+{
+  if (recorder_.is_recording()) {
+    RecordedLocalizerResult lres{};
+    lres.stamp_s = stamp_s;
+    lres.pose = out.pose;
+    lres.map_to_odom = core_->map_to_odom();
+    lres.score = static_cast<float>(out.score);
+    lres.inlier_ratio = static_cast<float>(out.inlier_ratio);
+    lres.raw_score = static_cast<float>(out.diag.raw_score);
+    lres.raw_inlier = static_cast<float>(out.diag.raw_inlier);
+    lres.wall_visibility = static_cast<float>(out.diag.wall_visibility);
+    lres.frontier_visibility = static_cast<float>(out.diag.frontier_visibility);
+    lres.short_ratio = static_cast<float>(out.diag.short_ratio);
+    lres.frontier_ratio = static_cast<float>(out.diag.frontier_ratio);
+    lres.mahal_dist = static_cast<float>(out.diag.mahal_dist);
+    lres.match_cpu_ms = static_cast<float>(last_match_cpu_ms_);
+    lres.gyro_bias = static_cast<float>(core_->gyro_bias());
+    lres.reject_streak = out.reject_streak;
+    lres.reject_flags = out.diag.reject_flags;
+    lres.state = static_cast<std::uint8_t>(out.state);
+    lres.accepted = out.accepted;
+    lres.fine_on = fine_on_;
+    lres.odom_jump = out.diag.odom_jump;
+    lres.kidnap_triggered = out.diag.kidnap_triggered;
+    lres.ekf_solve_failed = out.diag.ekf_solve_failed;
+    lres.ekf_update_clamped = out.diag.ekf_update_clamped;
+    lres.gyro_bias_saturated = out.diag.gyro_bias_saturated;
+    lres.global_timeout_lost = out.diag.global_timeout_lost;
+    recorder_.record_localizer_result(lres);
+    if (last_sys_stat_stamp_s_ < -1e17 || (stamp_s - last_sys_stat_stamp_s_) >= 1.0) {
+      last_sys_stat_stamp_s_ = stamp_s;
+      RecordedSysStat st{};
+      st.stamp_s = stamp_s;
+      st.rss_mb = read_process_rss_mb();
+      st.match_cpu_ms = static_cast<float>(last_match_cpu_ms_);
+      st.worker_cpu_ms = static_cast<float>(
+        global_worker_ ? global_worker_->last_cpu_ms() : 0.0);
+      st.queue_depth = static_cast<std::uint32_t>(recorder_.queue_depth());
+      st.recorder_dropped = recorder_.dropped_records();
+      st.worker_dropped = global_worker_ ? global_worker_->dropped_count() : 0u;
+      st.total_faults = total_faults();
+      if (governor_) {
+        populate_sys_stat_from_governor(governor_->last_status(), st);
+      }
+      recorder_.record_sys_stat(st);
+    }
+  }
+  if (out.state == LocState::TRACKING && out.accepted) {
+    retry_gate_.reset();
+  }
+  calib_monitor_.update(
+    out.pose, odom_at_scan,
+    have_odom && out.state == LocState::TRACKING && out.accepted,
+    out.score, out.inlier_ratio);
+  const auto cstat = calib_monitor_.status();
+  if (cstat.alarm != last_calib_alarm_) {
+    if (cstat.alarm == CalibAlarm::kOdomScaleDrift || cstat.alarm == CalibAlarm::kBoth) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+        FaultCode::kCalibOdomScaleDrift, cstat.odom_linear_scale, cstat.odom_angular_scale,
+        "online calib alarm: odom scale drift"), true);
+    }
+    if (cstat.alarm == CalibAlarm::kExtrinsicLoosened || cstat.alarm == CalibAlarm::kBoth) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+        FaultCode::kCalibExtrinsicLoosened,
+        std::hypot(cstat.extrinsic_dx_m, cstat.extrinsic_dy_m), cstat.extrinsic_dyaw_rad,
+        "online calib alarm: lidar extrinsic loosened"), true);
+    }
+    last_calib_alarm_ = cstat.alarm;
+  }
+  if (global_worker_) {
+    const std::uint64_t wd = global_worker_->dropped_count();
+    if (wd > last_worker_dropped_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kLocGlobalWorkerDropped, static_cast<double>(wd - last_worker_dropped_),
+        static_cast<double>(wd), "async global worker dropped request"));
+      last_worker_dropped_ = wd;
+    }
+  }
+  {
+    const std::uint64_t rd = recorder_.dropped_records();
+    if (rd > last_recorder_dropped_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kRecorderDropped, static_cast<double>(rd - last_recorder_dropped_),
+        static_cast<double>(rd), "slocds recorder queue full dropped records"));
+      last_recorder_dropped_ = rd;
+    }
+    const std::uint64_t rw = recorder_.write_errors();
+    if (rw > last_recorder_write_errors_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+        FaultCode::kRecorderWriteFailed, static_cast<double>(rw - last_recorder_write_errors_),
+        static_cast<double>(rw), "slocds recorder write error"));
+      last_recorder_write_errors_ = rw;
+    }
+  }
+  record_core_output_faults(stamp_s, out, last_reported_state_);
+  last_reported_state_ = out.state;
+  if (blackbox_) {
+    const bool recovering = out.state == LocState::GLOBAL || out.state == LocState::LOST;
+    if (recovering && (!global_capture_active_ || stamp_s < last_global_checkpoint_s_ ||
+      stamp_s - last_global_checkpoint_s_ >= 20.0))
+    {
+      blackbox_->checkpoint_global(stamp_s, true);
+      global_capture_active_ = true;
+      last_global_checkpoint_s_ = stamp_s;
+    }
+    blackbox_->record_scan(stamp_s, active_scan, out);
+    if (!recovering && global_capture_active_) {
+      blackbox_->checkpoint_global(stamp_s, false);
+      global_capture_active_ = false;
+    }
+  }
+  if (out.state == LocState::TRACKING && out.accepted &&
+    out.reject_streak == 0)
+  {
+    ++stable_tracking_count_;
+    if (stable_tracking_count_ >= kStableTrackingClearFrames) {
+      global_timeout_streak_ = 0;
+      if (!pending_hypotheses_.empty() || !global_alternates_.empty()) {
+        pending_hypotheses_.clear();
+        global_alternates_.clear();
+      }
+    }
+    if (!cfg_.pose_persist_path.empty() && out.score >= 0.65 &&
+      (stamp_s < last_pose_persist_s_ ||
+      (stamp_s - last_pose_persist_s_) >= cfg_.pose_persist_interval_s))
+    {
+      should_persist = true;
+      persist_path = cfg_.pose_persist_path;
+      persist_hash = field_->map_hash();
+      persist_pose = out.pose;
+      last_pose_persist_s_ = stamp_s;
+    }
+  } else {
+    stable_tracking_count_ = 0;
+  }
 }
 
 bool LocalizerPipeline::nomotion_update(

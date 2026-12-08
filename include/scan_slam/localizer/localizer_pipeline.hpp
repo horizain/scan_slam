@@ -253,6 +253,11 @@ private:
   void apply_ready_lifelong_patch_locked();
   void lifelong_worker_loop();
   void stop_lifelong_worker();
+  void finalize_scan_telemetry_locked(
+    double stamp_s, bool have_odom, const Pose2 & odom_at_scan,
+    const Scan & active_scan, const CoreOutput & out,
+    bool & should_persist, std::string & persist_path,
+    std::string & persist_hash, Pose2 & persist_pose);
 
   PipelineConfig cfg_;
   // 严格锁序：state_mtx_ -> sensor_mtx_
