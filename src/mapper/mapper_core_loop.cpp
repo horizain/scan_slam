@@ -536,6 +536,115 @@ std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds()
   return out;
 }
 
+bool MapperCore::verifySubmapOverlapConsistency(
+  const PoseEdge2D & edge, int matched_submap_id, bool is_global) const
+{
+  if (matched_submap_id < 0 || active_submaps_.empty()) {
+    return true;
+  }
+  const auto & act = active_submaps_.front();
+  if (!act.grid || act.grid->numInserts() < 6) {
+    return true;
+  }
+  const SubmapRecord * target_sm = nullptr;
+  for (const auto & sm : finished_submaps_) {
+    if (sm.id == matched_submap_id && sm.field && sm.field->valid()) {
+      target_sm = &sm;
+      break;
+    }
+  }
+  if (target_sm == nullptr) {
+    return true;
+  }
+  if (edge.from_id < 0 || edge.to_id < 0 ||
+    static_cast<std::size_t>(edge.from_id) >= graph_.numNodes() ||
+    static_cast<std::size_t>(edge.to_id) >= graph_.numNodes() ||
+    static_cast<std::size_t>(act.anchor_kf_id) >= graph_.numNodes())
+  {
+    return true;
+  }
+
+  Pose2 from_in_target = target_sm->anchor_pose_at_creation;
+  bool found_ref = (edge.from_id == target_sm->anchor_kf_id);
+  if (!found_ref && target_sm->member_kfs) {
+    for (const auto & mk : *target_sm->member_kfs) {
+      if (mk.kf_id == edge.from_id) {
+        from_in_target = mk.pose_in_sm;
+        found_ref = true;
+        break;
+      }
+    }
+  }
+  if (!found_ref) {
+    return true;
+  }
+
+  const Pose2 to_in_target = from_in_target * edge.measurement;
+  const Pose2 to_in_active = act.anchor_pose_at_creation *
+    (graph_.nodePose(act.anchor_kf_id).inverse() * graph_.nodePose(edge.to_id));
+  const Pose2 T_act_to_tgt = to_in_target * to_in_active.inverse();
+
+  const auto & prob = act.grid->quantizedProbData();
+  const int aw = act.grid->width();
+  const int ah = act.grid->height();
+  if (aw <= 0 || ah <= 0 || prob.size() != static_cast<std::size_t>(aw) * ah) {
+    return true;
+  }
+  const double a_res = act.grid->resolution();
+  const double a_ox = act.grid->originX();
+  const double a_oy = act.grid->originY();
+
+  const OccupancyGrid & tgrid = target_sm->field->grid();
+  const double t_inv_res = 1.0 / tgrid.resolution;
+  const double c_t = std::cos(T_act_to_tgt.theta);
+  const double s_t = std::sin(T_act_to_tgt.theta);
+
+  int known_cnt = 0;
+  int hit_cnt = 0;
+  int conflict_cnt = 0;
+  for (int y = 0; y < ah; y += 2) {
+    const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(aw);
+    const double ay = a_oy + (static_cast<double>(y) + 0.5) * a_res;
+    for (int x = 0; x < aw; x += 2) {
+      const std::uint8_t p = prob[row + static_cast<std::size_t>(x)];
+      if (p == 255u || p < 165u) {
+        continue;
+      }
+      const double ax = a_ox + (static_cast<double>(x) + 0.5) * a_res;
+      const double tx = c_t * ax - s_t * ay + T_act_to_tgt.x;
+      const double ty = s_t * ax + c_t * ay + T_act_to_tgt.y;
+      const double gx = (tx - tgrid.origin_x) * t_inv_res - 0.5;
+      const double gy = (ty - tgrid.origin_y) * t_inv_res - 0.5;
+      const int ix = static_cast<int>(std::floor(gx + 0.5));
+      const int iy = static_cast<int>(std::floor(gy + 0.5));
+      if (ix < 0 || iy < 0 || ix >= tgrid.width || iy >= tgrid.height) {
+        continue;
+      }
+      const std::int8_t occ = tgrid.cells[
+        static_cast<std::size_t>(iy) * static_cast<std::size_t>(tgrid.width) +
+        static_cast<std::size_t>(ix)];
+      if (occ < 0) {
+        continue;
+      }
+      ++known_cnt;
+      const double lik = target_sm->field->likelihoodAtF(gx, gy);
+      if (lik >= 0.30) {
+        ++hit_cnt;
+      } else if (occ <= 25 && lik <= 0.05) {
+        ++conflict_cnt;
+      }
+    }
+  }
+  if (known_cnt < 40) {
+    return true;
+  }
+  const double hit_ratio = static_cast<double>(hit_cnt) / static_cast<double>(known_cnt);
+  const double conflict_ratio = static_cast<double>(conflict_cnt) / static_cast<double>(known_cnt);
+  const double min_hit = is_global ? 0.58 : 0.48;
+  const double max_conflict = is_global ? 0.25 : 0.34;
+  return (hit_ratio >= min_hit) && (conflict_ratio <= max_conflict);
+}
+
 bool MapperCore::verifyGlobalLoopConsistency(const PoseEdge2D & edge, int submap_id)
 {
   // 全局闭环兜底要求至少两条近邻关键帧闭环成对几何一致
@@ -744,6 +853,11 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       static_cast<std::size_t>(e.to_id) < graph_.numNodes() &&
       e.from_id != e.to_id)
     {
+      if (!verifySubmapOverlapConsistency(e, r.matched_submap_id, r.used_global_fallback)) {
+        last_async_loop_fault_flags_ |= r.used_global_fallback ?
+          MapFaultFlag::kGlobalLoopConsistencyRejected : MapFaultFlag::kLocalLoopPcmRejected;
+        continue;
+      }
       std::vector<PoseEdge2D> edges_to_add;
       if (r.used_global_fallback) {
         if (!verifyGlobalLoopConsistency(e, r.matched_submap_id)) {
@@ -860,6 +974,11 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
     }
   }
   if (!res.found) {
+    return 0;
+  }
+  if (!verifySubmapOverlapConsistency(res.edge, res.matched_submap_id, res.used_global_fallback)) {
+    last_loop_fault_flags_ |= res.used_global_fallback ?
+      MapFaultFlag::kGlobalLoopConsistencyRejected : MapFaultFlag::kLocalLoopPcmRejected;
     return 0;
   }
   std::vector<PoseEdge2D> edges_to_add;
