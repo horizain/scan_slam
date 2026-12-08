@@ -93,6 +93,7 @@ set(SLOC_LOCALIZER_SRCS
   src/localizer/localizer_core_tracking.cpp
   src/localizer/submap_atlas.cpp
   src/localizer/localizer_pipeline.cpp
+  src/localizer/localizer_pipeline_map.cpp
   src/localizer/localizer_pipeline_ipc.cpp
   src/localizer/online_calib_monitor.cpp
   src/localizer/pose_persistence.cpp
