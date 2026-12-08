@@ -114,6 +114,8 @@ void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
   field_ = std::move(f);
   session_submap_.reset();
   prev_session_submap_.reset();
+  completed_session_patch_.reset();
+  degraded_streak_ = 0;
   has_session_kf_ = false;
   has_mahal_soft_cand_ = false;
   clear_hypotheses();
@@ -125,7 +127,20 @@ void LocalizerCore::set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas)
   atlas_ = std::move(atlas);
   session_submap_.reset();
   prev_session_submap_.reset();
+  completed_session_patch_.reset();
+  degraded_streak_ = 0;
   has_session_kf_ = false;
+}
+
+void LocalizerCore::hot_swap_lifelong_map(
+  std::shared_ptr<const SubmapAtlas> atlas, std::shared_ptr<const MapField> field)
+{
+  if (atlas) {
+    atlas_ = std::move(atlas);
+  }
+  if (field) {
+    field_ = std::move(field);
+  }
 }
 
 void LocalizerCore::set_matcher(std::shared_ptr<const Matcher> m)
@@ -137,6 +152,7 @@ void LocalizerCore::set_options(const CoreConfig & cfg)
 {
   cfg_ = cfg;
   if (cfg_.anomaly_window <= 0) {
+    degraded_streak_ = 0;
     anomaly_window_.clear();
   } else {
     while (static_cast<int>(anomaly_window_.size()) > cfg_.anomaly_window) {
@@ -618,18 +634,36 @@ bool LocalizerCore::try_ieskf_fast_path(
 
 std::shared_ptr<const SubmapGrid> LocalizerCore::session_submap_snapshot() const
 {
-  if (session_submap_ && session_submap_->numInserts() >= 2) {
-    return session_submap_->createCompressedCopy();
+  auto clean_copy = [](const std::shared_ptr<SubmapGrid> & g) -> std::shared_ptr<const SubmapGrid> {
+      if (!g || g->numInserts() < 2) {
+        return nullptr;
+      }
+      SubmapGrid tmp = *g;
+      tmp.compressOnFreeze();
+      return tmp.createCompressedCopy();
+    };
+  if (auto snap = clean_copy(session_submap_)) {
+    return snap;
   }
-  if (prev_session_submap_ && prev_session_submap_->numInserts() >= 2) {
-    return prev_session_submap_->createCompressedCopy();
-  }
-  return nullptr;
+  return clean_copy(prev_session_submap_);
 }
 
-void LocalizerCore::update_session_submap(const Pose2 & pose, const Scan & scan)
+std::shared_ptr<const SubmapGrid> LocalizerCore::take_completed_session_patch()
 {
-  if (!cfg_.enable_lifelong_session_submap || state_ != LocState::TRACKING || scan.points.empty()) {
+  auto out = std::move(completed_session_patch_);
+  completed_session_patch_.reset();
+  return out;
+}
+
+void LocalizerCore::update_session_submap(
+  const Pose2 & pose, const Scan & scan, bool verified_by_static_map,
+  double raw_score, double raw_inlier, double wall_vis, bool odom_jump)
+{
+  // 严格门控：仅在静态先验锚定、无里程计跳变且高置信 TRACKING 帧写入，杜绝绑架错位自强化
+  if (!cfg_.enable_lifelong_session_submap || state_ != LocState::TRACKING ||
+    scan.points.empty() || !verified_by_static_map || odom_jump || reject_streak_ > 0 ||
+    raw_score < 0.60 || raw_inlier < 0.50 || wall_vis < 0.62)
+  {
     return;
   }
   const int max_scans = std::max(5, cfg_.lifelong_submap_max_scans);
@@ -647,7 +681,9 @@ void LocalizerCore::update_session_submap(const Pose2 & pose, const Scan & scan)
   }
   if (need_new) {
     if (session_submap_) {
-      // 双缓冲轮转：旧窗口退位为只读兜底，消除满窗重建时的冷启动空档
+      // 满窗轮转前执行动态鬼影净化，并生成在线补丁供 Pipeline 热更新 SubmapAtlas
+      session_submap_->compressOnFreeze();
+      completed_session_patch_ = session_submap_->createCompressedCopy();
       prev_session_submap_ = std::move(session_submap_);
     }
     SubmapConfig scfg;
@@ -868,6 +904,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     has_imu_tilt_ &&
     (cfg_.max_tilt_rad > 0.0) &&
     (std::hypot(imu_roll_, imu_pitch_) > cfg_.max_tilt_rad);
+  const std::uint64_t prev_lifelong_frames = lifelong_session_frames_;
   const bool try_ieskf =
     cfg_.enable_ieskf_tracking && first_fix_ && !odom_jump && !tilt_guarded &&
     state_ == LocState::TRACKING && raw_drot <= 0.15;
@@ -1109,8 +1146,16 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   record_anomaly(is_anomaly);
 
   if (accept && used_ieskf) {
+    const bool used_sess_only = (lifelong_session_frames_ > prev_lifelong_frames);
     CoreOutput res = apply_ieskf_posterior(pred, ieskf_res, out);
-    update_session_submap(last_pose_, *active_scan);
+    if (res.state == LocState::TRACKING) {
+      degraded_streak_ = 0;
+    } else if (res.state == LocState::DEGRADED) {
+      ++degraded_streak_;
+    }
+    update_session_submap(
+      last_pose_, *active_scan, !used_sess_only,
+      out.diag.raw_score, out.diag.raw_inlier, out.diag.wall_visibility, odom_jump);
     return res;
   }
 
@@ -1184,7 +1229,14 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       out.accepted = true;
       out.reject_streak = 0;
       first_fix_ = true;
-      update_session_submap(last_pose_, *active_scan);
+      if (state_ == LocState::TRACKING) {
+        degraded_streak_ = 0;
+      } else if (state_ == LocState::DEGRADED) {
+        ++degraded_streak_;
+      }
+      update_session_submap(
+        last_pose_, *active_scan, true,
+        out.diag.raw_score, out.diag.raw_inlier, out.diag.wall_visibility, odom_jump);
       return out;
     }
     out.diag.ekf_solve_failed = true;
@@ -1231,9 +1283,19 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     }
   }
 
-  // 主动绑架检测：滑动窗口内连续/高比例极低分或匹配失效异常 → 加速触发 GLOBAL
-  if (cfg_.anomaly_window > 0 && cfg_.anomaly_bad_threshold > 0 &&
-    anomaly_count() >= cfg_.anomaly_bad_threshold)
+  if (state_ == LocState::DEGRADED) {
+    ++degraded_streak_;
+  } else {
+    degraded_streak_ = 0;
+  }
+  const bool degraded_stuck = (state_ == LocState::DEGRADED &&
+    cfg_.degraded_to_global_frames > 0 &&
+    degraded_streak_ >= cfg_.degraded_to_global_frames);
+
+  // 主动绑架检测：滑动窗口异常超限或持续 DEGRADED 无法自愈 → 加速触发 GLOBAL
+  if (degraded_stuck ||
+    (cfg_.anomaly_window > 0 && cfg_.anomaly_bad_threshold > 0 &&
+    anomaly_count() >= cfg_.anomaly_bad_threshold))
   {
     state_ = LocState::GLOBAL;
     out.diag.kidnap_triggered = true;

@@ -463,8 +463,15 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
   double blend_alpha,
   const SubmapGrid::LifelongMergeOptions & opt) const
 {
-  auto sess = export_lifelong_session_submap();
-  if (!sess || sess->empty()) {
+  std::shared_ptr<const SubmapAtlas> atlas_snap;
+  std::shared_ptr<const SubmapGrid> sess;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    atlas_snap = atlas_;
+    sess = core_ ? core_->session_submap_snapshot() : nullptr;
+  }
+  const bool has_dirty = atlas_snap && atlas_snap->hasDirtySubmaps();
+  if (!has_dirty && (!sess || sess->empty())) {
     err = "commit_lifelong_updates_to_ssmap: no lifelong session submap available";
     return false;
   }
@@ -474,9 +481,20 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
   if (!mapper.loadSession(in_ssmap_path, err)) {
     return false;
   }
+  int total_updated = 0;
+  if (has_dirty) {
+    for (int sid : atlas_snap->dirtySubmapIds()) {
+      const AtlasSubmap * sm = atlas_snap->findById(sid);
+      if (sm != nullptr && sm->grid && mapper.replaceFinishedSubmapGrid(sid, sm->grid)) {
+        ++total_updated;
+      }
+    }
+  }
   bool guard_tripped = false;
-  const int updated = mapper.mergeSessionSubmap(*sess, blend_alpha, opt, &guard_tripped);
-  if (guard_tripped && updated == 0) {
+  if (sess && !sess->empty()) {
+    total_updated += mapper.mergeSessionSubmap(*sess, blend_alpha, opt, &guard_tripped);
+  }
+  if (guard_tripped && total_updated == 0) {
     err = "commit_lifelong_updates_to_ssmap: aborted by lifelong change-ratio circuit breaker";
     return false;
   }
@@ -1013,6 +1031,25 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       out = core_->on_scan(active_scan);
     }
     last_match_cpu_ms_ = match_cpu.elapsed_ms();
+    if (atlas_) {
+      if (auto patch = core_->take_completed_session_patch()) {
+        int updated_sm = 0;
+        bool tripped = false;
+        auto next_atlas = atlas_->withSessionSubmapPatch(
+          *patch, 0.55, SubmapGrid::LifelongMergeOptions{}, &updated_sm, &tripped);
+        if (next_atlas && updated_sm > 0) {
+          atlas_ = std::move(next_atlas);
+          const int pool_levels = cfg_.use_global_search ?
+            std::max(1, cfg_.map_max_pool_levels) : 1;
+          auto next_field = atlas_->buildGlobalMapField(
+            cfg_.likelihood_sigma, pool_levels, cfg_.map_max_memory_mb);
+          if (next_field) {
+            field_ = std::move(next_field);
+          }
+          core_->hot_swap_lifelong_map(atlas_, field_);
+        }
+      }
+    }
     if (recorder_.is_recording()) {
       RecordedLocalizerResult lres{};
       lres.stamp_s = stamp_s;
@@ -1482,6 +1519,7 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
   diag.ieskf_fallback_frames = core_->ieskf_fallback_frames();
   diag.submap_ieskf_frames = core_->submap_ieskf_frames();
   diag.lifelong_session_frames = core_->lifelong_session_frames();
+  diag.lifelong_atlas_patches = atlas_ ? atlas_->lifelongPatchCount() : 0u;
   diag.atlas_submap_count = atlas_ ? atlas_->numSubmaps() : 0u;
   if (global_worker_) {
     diag.worker_busy = global_worker_->is_busy();

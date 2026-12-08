@@ -106,6 +106,7 @@ struct CoreConfig
   int anomaly_window{10};          // 滑动窗口长度（<=0 关闭）
   int anomaly_bad_threshold{8};    // 窗口内异常帧数达到阈值即主动触发 GLOBAL
   double anomaly_low_score{0.25};  // 极低分异常阈值
+  int degraded_to_global_frames{10};  // 连续停留在 DEGRADED 无法恢复 TRACKING 时升级 GLOBAL
   // 自动全局重定位远距离跳变安全保护（防对称走廊误跳）
   double global_jump_min_dist{1.0};       // 远距离跳变判定阈值 (m)
   double global_jump_score_margin{0.10};  // 远距离候选需显著优于当前局部匹配的得分裕度
@@ -189,6 +190,9 @@ public:
 
   void set_map(std::shared_ptr<const MapField> field);
   void set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas);
+  // Lifelong 在线热更新：仅切换 atlas_ 与 field_，保留跟踪状态与会话双缓冲
+  void hot_swap_lifelong_map(
+    std::shared_ptr<const SubmapAtlas> atlas, std::shared_ptr<const MapField> field);
   void set_intensity_layer(std::shared_ptr<const IntensityLayer2D> layer);
   void set_matcher(std::shared_ptr<const Matcher> m);
   void set_initial_pose(const Pose2 & p);
@@ -250,6 +254,8 @@ public:
   std::uint64_t submap_ieskf_frames() const {return submap_ieskf_frames_;}
   std::uint64_t lifelong_session_frames() const {return lifelong_session_frames_;}
   std::shared_ptr<const SubmapGrid> session_submap_snapshot() const;
+  // 取出刚满窗轮转且已动态鬼影净化的会话子图补丁（供 Pipeline 在线热更新 Atlas）
+  std::shared_ptr<const SubmapGrid> take_completed_session_patch();
   // map→odom TF（供 ROS 层发布；基于上一帧扫描时刻锚定的 odom，不受帧间 odom 抖动影响）
   Pose2 map_to_odom() const;
 
@@ -282,7 +288,9 @@ private:
   bool try_ieskf_fast_path(
     const Pose2 & pred, const Cov4 & P4_pred, const Scan & scan, const MatchOptions & opt,
     FieldGnMatcher::IeskfResult & out_res);
-  void update_session_submap(const Pose2 & pose, const Scan & scan);
+  void update_session_submap(
+    const Pose2 & pose, const Scan & scan, bool verified_by_static_map,
+    double raw_score, double raw_inlier, double wall_vis, bool odom_jump);
   void check_imu_scale_anomaly(
     double prev_theta, double matched_theta, double raw_imu_dyaw,
     double dt_imu, double raw_odom_dyaw, double inlier_ratio,
@@ -325,6 +333,8 @@ private:
   std::uint64_t lifelong_session_frames_{0};
   std::shared_ptr<SubmapGrid> session_submap_;
   std::shared_ptr<SubmapGrid> prev_session_submap_;
+  std::shared_ptr<const SubmapGrid> completed_session_patch_;
+  int degraded_streak_{0};
   Pose2 last_session_kf_pose_{};
   bool has_session_kf_{false};
   bool has_imu_{false};

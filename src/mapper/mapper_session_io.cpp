@@ -598,6 +598,23 @@ int MapperCore::mergeSessionSubmap(
   return updated_count;
 }
 
+bool MapperCore::replaceFinishedSubmapGrid(
+  int submap_id, std::shared_ptr<const SubmapGrid> new_grid)
+{
+  if (!new_grid || new_grid->empty()) {
+    return false;
+  }
+  for (auto & sm : finished_submaps_) {
+    if (sm.id == submap_id) {
+      sm.grid = new_grid->createCompressedCopy();
+      sm.field.reset();
+      ++map_version_;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool MapperCore::removeLoopEdgeAndReoptimize(std::size_t edge_index)
 {
   if (edge_index >= graph_.numEdges()) {

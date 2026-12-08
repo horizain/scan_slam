@@ -412,6 +412,83 @@ std::vector<Pose2> SubmapAtlas::queryGlobalCandidates(
   return out;
 }
 
+std::shared_ptr<SubmapAtlas> SubmapAtlas::withSessionSubmapPatch(
+  const SubmapGrid & world_session_grid,
+  double blend_alpha,
+  const SubmapGrid::LifelongMergeOptions & opt,
+  int * updated_count_out,
+  bool * guard_tripped_out) const
+{
+  if (updated_count_out != nullptr) {
+    *updated_count_out = 0;
+  }
+  if (guard_tripped_out != nullptr) {
+    *guard_tripped_out = false;
+  }
+  if (submaps_.empty() || world_session_grid.empty()) {
+    return nullptr;
+  }
+
+  const double wx_min = world_session_grid.originX();
+  const double wy_min = world_session_grid.originY();
+  const double wx_max = wx_min + world_session_grid.width() * world_session_grid.resolution();
+  const double wy_max = wy_min + world_session_grid.height() * world_session_grid.resolution();
+  const double wcx = 0.5 * (wx_min + wx_max);
+  const double wcy = 0.5 * (wy_min + wy_max);
+  const double wr = 0.5 * std::hypot(wx_max - wx_min, wy_max - wy_min);
+
+  auto next = std::make_shared<SubmapAtlas>();
+  next->resolution_ = resolution_;
+  next->spatial_cell_size_m_ = spatial_cell_size_m_;
+  next->submaps_ = submaps_;
+  next->dirty_submap_ids_ = dirty_submap_ids_;
+  next->lifelong_patch_count_ = lifelong_patch_count_;
+
+  int updated = 0;
+  bool any_tripped = false;
+  for (auto & sm : next->submaps_) {
+    if (!sm.grid || sm.grid->empty()) {
+      continue;
+    }
+    if (std::hypot(sm.center_world.x() - wcx, sm.center_world.y() - wcy) > sm.radius_m + wr + 0.5) {
+      continue;
+    }
+    bool changed = false;
+    bool tripped = false;
+    auto merged = sm.grid->mergeWorldGridAndCompress(
+      sm.sm_to_world, world_session_grid, blend_alpha, &changed, opt, &tripped);
+    if (tripped) {
+      any_tripped = true;
+    }
+    if (changed && merged) {
+      sm.grid = std::move(merged);
+      if (std::find(next->dirty_submap_ids_.begin(), next->dirty_submap_ids_.end(), sm.id) ==
+        next->dirty_submap_ids_.end())
+      {
+        next->dirty_submap_ids_.push_back(sm.id);
+      }
+      ++updated;
+    }
+  }
+  if (guard_tripped_out != nullptr) {
+    *guard_tripped_out = any_tripped;
+  }
+  if (updated_count_out != nullptr) {
+    *updated_count_out = updated;
+  }
+  if (updated == 0) {
+    return nullptr;
+  }
+  next->buildSpatialHash();
+  for (const auto & sm : next->submaps_) {
+    if (sm.grid && !sm.grid->empty()) {
+      next->bev_index_.addSubmap(sm.id, *sm.grid);
+    }
+  }
+  ++next->lifelong_patch_count_;
+  return next;
+}
+
 OccupancyGrid SubmapAtlas::buildGlobalOccupancyGrid() const
 {
   GlobalMapSnapshot snap;
@@ -437,14 +514,15 @@ OccupancyGrid SubmapAtlas::buildGlobalOccupancyGrid() const
   return MapperCore::buildGlobalMapFromSnapshot(snap);
 }
 
-std::shared_ptr<MapField> SubmapAtlas::buildGlobalMapField(double sigma_m) const
+std::shared_ptr<MapField> SubmapAtlas::buildGlobalMapField(
+  double sigma_m, int max_pool_levels, std::size_t max_memory_mb) const
 {
   auto occ = std::make_shared<OccupancyGrid>(buildGlobalOccupancyGrid());
   if (occ->width <= 0 || occ->height <= 0 || occ->cells.empty()) {
     return nullptr;
   }
   auto field = std::make_shared<MapField>();
-  if (!field->build(occ, sigma_m)) {
+  if (!field->build(*occ, sigma_m, max_pool_levels, max_memory_mb)) {
     return nullptr;
   }
   return field;

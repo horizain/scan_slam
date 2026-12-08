@@ -493,6 +493,8 @@ public:
     double blend_alpha = 0.65,
     const SubmapGrid::LifelongMergeOptions & opt = SubmapGrid::LifelongMergeOptions{},
     bool * guard_tripped_out = nullptr);
+  // 用定位端在线更新后的历史子图栅格直接替换指定 ID 子图（供整班次 Lifelong 落盘）
+  bool replaceFinishedSubmapGrid(int submap_id, std::shared_ptr<const SubmapGrid> new_grid);
   bool lastLoadUsedBackup() const {return last_load_used_backup_;}
   bool removeLoopEdgeAndReoptimize(std::size_t edge_index);
 
