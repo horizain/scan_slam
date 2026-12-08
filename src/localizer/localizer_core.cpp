@@ -1242,6 +1242,17 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     out.diag.ekf_solve_failed = true;
   }
 
+  return finalize_rejected_frame(
+    pred, P4_pred, *active_scan, delta, high_geom_conf, gate_mahal,
+    innov, max_local_xy, max_local_th, mr.pose, out);
+}
+
+CoreOutput LocalizerCore::finalize_rejected_frame(
+  const Pose2 & pred, const Cov4 & P4_pred, const Scan & active_scan,
+  const Pose2 & delta, bool high_geom_conf, bool gate_mahal,
+  const Eigen::Vector3d & innov, double max_local_xy, double max_local_th,
+  const Pose2 & mr_pose, CoreOutput & out)
+{
   // ---------- 拒绝分支：纯预测外推 + 状态降级 + 多假设/绑架检测 ----------
   last_pose_ = pred;
   P4_ = P4_pred;
@@ -1253,7 +1264,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     std::abs(innov(2)) <= max_local_th)
   {
     has_mahal_soft_cand_ = true;
-    mahal_soft_cand_pose_ = mr.pose;
+    mahal_soft_cand_pose_ = mr_pose;
   } else {
     has_mahal_soft_cand_ = false;
   }
@@ -1276,7 +1287,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   if ((state_ == LocState::DEGRADED || state_ == LocState::LOST) &&
     !hypotheses_.empty())
   {
-    if (try_promote_hypotheses(*active_scan, delta, out)) {
+    if (try_promote_hypotheses(active_scan, delta, out)) {
       has_mahal_soft_cand_ = false;
       first_fix_ = true;
       return out;

@@ -288,6 +288,11 @@ private:
   bool try_ieskf_fast_path(
     const Pose2 & pred, const Cov4 & P4_pred, const Scan & scan, const MatchOptions & opt,
     FieldGnMatcher::IeskfResult & out_res);
+  CoreOutput finalize_rejected_frame(
+    const Pose2 & pred, const Cov4 & P4_pred, const Scan & active_scan,
+    const Pose2 & delta, bool high_geom_conf, bool gate_mahal,
+    const Eigen::Vector3d & innov, double max_local_xy, double max_local_th,
+    const Pose2 & mr_pose, CoreOutput & out);
   void update_session_submap(
     const Pose2 & pose, const Scan & scan, bool verified_by_static_map,
     double raw_score, double raw_inlier, double wall_vis, bool odom_jump);
