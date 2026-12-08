@@ -90,6 +90,7 @@ set(SLOC_LOCALIZER_SRCS
   src/localizer/blackbox_recorder.cpp
   src/localizer/hypothesis_tracker.cpp
   src/localizer/localizer_core.cpp
+  src/localizer/localizer_core_tracking.cpp
   src/localizer/submap_atlas.cpp
   src/localizer/localizer_pipeline.cpp
   src/localizer/localizer_pipeline_ipc.cpp

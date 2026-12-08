@@ -281,8 +281,27 @@ private:
   MatchOptions build_adaptive_match_options(
     bool odom_jump, bool imu_used, double dt_imu,
     double raw_dtrans, double raw_drot, const Cov4 & P4_pred) const;
+  struct PredictionStep
+  {
+    Pose2 delta{};
+    Pose2 pred{};
+    Cov4 P4_pred{Cov4::Identity()};
+    bool imu_used{false};
+    double dt_imu{0.0};
+    double raw_odom_dyaw{0.0};
+    double raw_imu_dyaw{0.0};
+    double raw_dtrans{0.0};
+    double raw_drot{0.0};
+    double prev_theta{0.0};
+    bool odom_jump{false};
+  };
+  PredictionStep predict_pose_and_cov();
   CoreOutput apply_ieskf_posterior(
     const Pose2 & pred, const FieldGnMatcher::IeskfResult & ieskf_res, CoreOutput & out);
+  bool apply_ekf_posterior(
+    const Pose2 & pred, const Cov4 & P4_pred, const Eigen::Vector3d & innov,
+    const Cov3 & R, const Eigen::LDLT<Cov3> & ldlt, bool odom_jump,
+    const Scan & active_scan, CoreOutput & out);
   bool try_submap_native_ieskf(
     const Pose2 & pred, const Cov4 & P4_pred, const Scan & scan, const MatchOptions & opt,
     FieldGnMatcher::IeskfResult & out_res, bool & used_session_submap) const;
