@@ -685,7 +685,7 @@ bool SubmapGrid::tsdfAtWorld(
   const std::size_t stride = static_cast<std::size_t>(width_);
   const double i8_scale = static_cast<double>(tsdf_trunc_) / 127.0;
 
-  if (ix >= 1 && iy >= 1 && ix + 2 < width_ && iy + 2 < height_) {
+  if (cfg_.resolution >= 0.04 && ix >= 1 && iy >= 1 && ix + 2 < width_ && iy + 2 < height_) {
     double v[4][4];
     bool all_valid = true;
     for (int r = 0; r < 4 && all_valid; ++r) {
