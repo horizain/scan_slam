@@ -111,6 +111,7 @@ LocalizerPipeline::~LocalizerPipeline()
   }
   stop_control_ipc();
   stop_recording();
+  stop_lifelong_worker();
   global_worker_.reset();
   blackbox_.reset();
 }
@@ -406,6 +407,7 @@ bool LocalizerPipeline::load_ssmap(
   }
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
+    invalidate_lifelong_worker_locked();
     atlas_ = std::move(atlas);
     core_->set_submap_atlas(atlas_);
   }
@@ -450,6 +452,144 @@ bool LocalizerPipeline::switch_map(
   return true;
 }
 
+void LocalizerPipeline::invalidate_lifelong_worker_locked()
+{
+  std::lock_guard<std::mutex> lk(lifelong_mtx_);
+  ++lifelong_epoch_;
+  lifelong_has_pending_ = false;
+  lifelong_pending_ = LifelongBuildJob{};
+  lifelong_ready_atlas_.reset();
+  lifelong_ready_field_.reset();
+  lifelong_ready_epoch_ = 0u;
+}
+
+void LocalizerPipeline::submit_lifelong_patch_locked(std::shared_ptr<const SubmapGrid> patch)
+{
+  if (!atlas_ || !patch || patch->empty()) {
+    return;
+  }
+  const int pool_levels = cfg_.use_global_search ?
+    std::max(1, cfg_.map_max_pool_levels) : 1;
+  LifelongBuildJob job;
+  job.base_atlas = atlas_;
+  job.patch = std::move(patch);
+  job.likelihood_sigma = cfg_.likelihood_sigma;
+  job.pool_levels = pool_levels;
+  job.max_memory_mb = cfg_.map_max_memory_mb;
+  {
+    std::lock_guard<std::mutex> lk(lifelong_mtx_);
+    if (!lifelong_worker_.joinable()) {
+      lifelong_stop_ = false;
+      lifelong_worker_ = std::thread(&LocalizerPipeline::lifelong_worker_loop, this);
+    }
+    job.epoch = lifelong_epoch_;
+    lifelong_pending_ = std::move(job);
+    lifelong_has_pending_ = true;
+  }
+  lifelong_cv_.notify_one();
+}
+
+void LocalizerPipeline::apply_ready_lifelong_patch_locked()
+{
+  std::shared_ptr<SubmapAtlas> ready_atlas;
+  std::shared_ptr<MapField> ready_field;
+  {
+    std::lock_guard<std::mutex> lk(lifelong_mtx_);
+    if (!lifelong_ready_atlas_ || lifelong_ready_epoch_ != lifelong_epoch_) {
+      lifelong_ready_atlas_.reset();
+      lifelong_ready_field_.reset();
+      return;
+    }
+    ready_atlas = std::move(lifelong_ready_atlas_);
+    ready_field = std::move(lifelong_ready_field_);
+  }
+  atlas_ = std::move(ready_atlas);
+  if (ready_field) {
+    field_ = std::move(ready_field);
+  }
+  if (core_) {
+    core_->hot_swap_lifelong_map(atlas_, field_);
+  }
+}
+
+void LocalizerPipeline::lifelong_worker_loop()
+{
+  const ScopedThreadName scoped_name("sloc_lifelong");
+  for (;;) {
+    LifelongBuildJob job;
+    {
+      std::unique_lock<std::mutex> lk(lifelong_mtx_);
+      lifelong_cv_.wait(lk, [this]() {return lifelong_stop_ || lifelong_has_pending_;});
+      if (lifelong_stop_) {
+        return;
+      }
+      job = std::move(lifelong_pending_);
+      lifelong_has_pending_ = false;
+      lifelong_busy_ = true;
+    }
+
+    int updated_sm = 0;
+    bool tripped = false;
+    std::shared_ptr<SubmapAtlas> next_atlas;
+    std::shared_ptr<MapField> next_field;
+    if (job.base_atlas && job.patch) {
+      next_atlas = job.base_atlas->withSessionSubmapPatch(
+        *job.patch, 0.55, SubmapGrid::LifelongMergeOptions{}, &updated_sm, &tripped);
+      if (next_atlas && updated_sm > 0) {
+        next_field = next_atlas->buildGlobalMapField(
+          job.likelihood_sigma, job.pool_levels, job.max_memory_mb);
+      }
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(lifelong_mtx_);
+      lifelong_busy_ = false;
+      if (!lifelong_stop_ && next_atlas && updated_sm > 0 && job.epoch == lifelong_epoch_) {
+        lifelong_ready_atlas_ = std::move(next_atlas);
+        lifelong_ready_field_ = std::move(next_field);
+        lifelong_ready_epoch_ = job.epoch;
+      }
+    }
+    lifelong_cv_.notify_all();
+  }
+}
+
+void LocalizerPipeline::stop_lifelong_worker()
+{
+  {
+    std::lock_guard<std::mutex> lk(lifelong_mtx_);
+    lifelong_stop_ = true;
+    lifelong_has_pending_ = false;
+    lifelong_pending_ = LifelongBuildJob{};
+    lifelong_ready_atlas_.reset();
+    lifelong_ready_field_.reset();
+  }
+  lifelong_cv_.notify_all();
+  if (lifelong_worker_.joinable()) {
+    lifelong_worker_.join();
+  }
+}
+
+bool LocalizerPipeline::wait_lifelong_idle(int timeout_ms)
+{
+  bool idle = false;
+  {
+    std::unique_lock<std::mutex> lk(lifelong_mtx_);
+    auto pred = [this]() {return !lifelong_has_pending_ && !lifelong_busy_;};
+    if (timeout_ms <= 0) {
+      lifelong_cv_.wait(lk, pred);
+      idle = true;
+    } else {
+      idle = lifelong_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), pred);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    apply_ready_lifelong_patch_locked();
+  }
+  return idle;
+}
+
 std::shared_ptr<const SubmapGrid> LocalizerPipeline::export_lifelong_session_submap() const
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
@@ -463,11 +603,23 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
   double blend_alpha,
   const SubmapGrid::LifelongMergeOptions & opt) const
 {
+  {
+    std::unique_lock<std::mutex> lk(lifelong_mtx_);
+    lifelong_cv_.wait_for(
+      lk, std::chrono::milliseconds(3000),
+      [this]() {return !lifelong_has_pending_ && !lifelong_busy_;});
+  }
   std::shared_ptr<const SubmapAtlas> atlas_snap;
   std::shared_ptr<const SubmapGrid> sess;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     atlas_snap = atlas_;
+    {
+      std::lock_guard<std::mutex> llk(lifelong_mtx_);
+      if (lifelong_ready_atlas_ && lifelong_ready_epoch_ == lifelong_epoch_) {
+        atlas_snap = lifelong_ready_atlas_;
+      }
+    }
     sess = core_ ? core_->session_submap_snapshot() : nullptr;
   }
   const bool has_dirty = atlas_snap && atlas_snap->hasDirtySubmaps();
@@ -1031,23 +1183,10 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       out = core_->on_scan(active_scan);
     }
     last_match_cpu_ms_ = match_cpu.elapsed_ms();
+    apply_ready_lifelong_patch_locked();
     if (atlas_) {
       if (auto patch = core_->take_completed_session_patch()) {
-        int updated_sm = 0;
-        bool tripped = false;
-        auto next_atlas = atlas_->withSessionSubmapPatch(
-          *patch, 0.55, SubmapGrid::LifelongMergeOptions{}, &updated_sm, &tripped);
-        if (next_atlas && updated_sm > 0) {
-          atlas_ = std::move(next_atlas);
-          const int pool_levels = cfg_.use_global_search ?
-            std::max(1, cfg_.map_max_pool_levels) : 1;
-          auto next_field = atlas_->buildGlobalMapField(
-            cfg_.likelihood_sigma, pool_levels, cfg_.map_max_memory_mb);
-          if (next_field) {
-            field_ = std::move(next_field);
-          }
-          core_->hot_swap_lifelong_map(atlas_, field_);
-        }
+        submit_lifelong_patch_locked(std::move(patch));
       }
     }
     if (recorder_.is_recording()) {

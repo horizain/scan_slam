@@ -25,7 +25,9 @@
 #include <deque>
 #include <cstdint>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -175,8 +177,9 @@ public:
     bool has_init_pose = false,
     const Pose2 & init_pose = Pose2{},
     const std::string & zones_json_path = "");
-  // Lifelong 定位-建图闭环：导出会话子图快照并将半静态变化增量合并回 .ssmap
+  // Lifelong 定位-建图闭环：导出会话子图快照、等待后台热更新空闲并将半静态变化增量合并回 .ssmap
   std::shared_ptr<const SubmapGrid> export_lifelong_session_submap() const;
+  bool wait_lifelong_idle(int timeout_ms = 5000);
   bool commit_lifelong_updates_to_ssmap(
     const std::string & in_ssmap_path,
     const std::string & out_ssmap_path,
@@ -245,6 +248,11 @@ private:
   GlobalResult run_global_locked(const Scan & scan, double cur_stamp_s);
   double effective_global_budget_ms_locked() const;
   void sync_effective_config_locked();
+  void invalidate_lifelong_worker_locked();
+  void submit_lifelong_patch_locked(std::shared_ptr<const SubmapGrid> patch);
+  void apply_ready_lifelong_patch_locked();
+  void lifelong_worker_loop();
+  void stop_lifelong_worker();
 
   PipelineConfig cfg_;
   // 严格锁序：state_mtx_ -> sensor_mtx_
@@ -329,6 +337,28 @@ private:
   double last_match_cpu_ms_{0.0};
   double last_sync_global_cpu_ms_{0.0};
   double last_mapbuild_cpu_ms_{0.0};
+
+  // 后台异步 Lifelong Atlas + MapField 热更新线程（严格锁序：state_mtx_ -> lifelong_mtx_）
+  struct LifelongBuildJob
+  {
+    std::uint64_t epoch{0};
+    std::shared_ptr<const SubmapAtlas> base_atlas;
+    std::shared_ptr<const SubmapGrid> patch;
+    double likelihood_sigma{0.20};
+    int pool_levels{1};
+    std::size_t max_memory_mb{0};
+  };
+  mutable std::mutex lifelong_mtx_;
+  mutable std::condition_variable lifelong_cv_;
+  std::thread lifelong_worker_;
+  bool lifelong_stop_{false};
+  bool lifelong_busy_{false};
+  bool lifelong_has_pending_{false};
+  std::uint64_t lifelong_epoch_{0};
+  LifelongBuildJob lifelong_pending_{};
+  std::uint64_t lifelong_ready_epoch_{0};
+  std::shared_ptr<SubmapAtlas> lifelong_ready_atlas_;
+  std::shared_ptr<MapField> lifelong_ready_field_;
 };
 
 }  // namespace sloc
