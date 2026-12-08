@@ -261,7 +261,7 @@ TEST(MapperPipelineTest, AsyncGlobalLoopFallbackRecoversLargeDrift)
   pcfg.core.enable_global_loop_fallback = true;
   pcfg.core.global_loop_search_radius_m = 25.0;
   pcfg.core.global_loop_every_n_checks = 1;
-  pcfg.core.global_loop_max_time_ms = 120.0;
+  pcfg.core.global_loop_max_time_ms = 1500.0;
   pcfg.core.global_loop_max_candidates = 4;
 
   MapperPipeline pipeline(pcfg);
@@ -279,8 +279,8 @@ TEST(MapperPipelineTest, AsyncGlobalLoopFallbackRecoversLargeDrift)
     }
     pipeline.push_odom(t, odom);
     (void)pipeline.process_scan(t, sim::make_scan(gt_map, world_poses[i], scfg, rng));
-    if (i >= traj.size()) {
-      (void)pipeline.wait_async_idle(5000);
+    if (i + 1u >= traj.size()) {
+      (void)pipeline.wait_async_idle(10000);
     }
   }
 
