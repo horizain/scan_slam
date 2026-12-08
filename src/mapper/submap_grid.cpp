@@ -680,9 +680,70 @@ bool SubmapGrid::tsdfAtWorld(
   if (ix < 0 || iy < 0 || ix + 1 >= width_ || iy + 1 >= height_) {
     return false;
   }
-  const std::size_t i00 = static_cast<std::size_t>(iy) * width_ + ix;
+  const double fx = gx - ix;
+  const double fy = gy - iy;
+  const std::size_t stride = static_cast<std::size_t>(width_);
+  const double i8_scale = static_cast<double>(tsdf_trunc_) / 127.0;
+
+  if (ix >= 1 && iy >= 1 && ix + 2 < width_ && iy + 2 < height_) {
+    double v[4][4];
+    bool all_valid = true;
+    for (int r = 0; r < 4 && all_valid; ++r) {
+      const std::size_t row_off = static_cast<std::size_t>(iy - 1 + r) * stride +
+        static_cast<std::size_t>(ix - 1);
+      if (use_f32) {
+        for (int c = 0; c < 4; ++c) {
+          if (tsdf_w_[row_off + static_cast<std::size_t>(c)] <= 0.0f) {
+            all_valid = false;
+            break;
+          }
+          v[r][c] = static_cast<double>(tsdf_[row_off + static_cast<std::size_t>(c)]);
+        }
+      } else {
+        for (int c = 0; c < 4; ++c) {
+          const std::int8_t q = tsdf_i8_[row_off + static_cast<std::size_t>(c)];
+          if (q == -128) {
+            all_valid = false;
+            break;
+          }
+          v[r][c] = static_cast<double>(q) * i8_scale;
+        }
+      }
+    }
+    if (all_valid) {
+      auto cr_val = [](const double p[4], double t) {
+          const double t2 = t * t;
+          const double t3 = t2 * t;
+          return 0.5 * (
+            2.0 * p[1] + (-p[0] + p[2]) * t +
+            (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3]) * t2 +
+            (-p[0] + 3.0 * p[1] - 3.0 * p[2] + p[3]) * t3);
+        };
+      auto cr_der = [](const double p[4], double t) {
+          const double t2 = t * t;
+          return 0.5 * (
+            (-p[0] + p[2]) +
+            2.0 * (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3]) * t +
+            3.0 * (-p[0] + 3.0 * p[1] - 3.0 * p[2] + p[3]) * t2);
+        };
+      double row_v[4];
+      for (int r = 0; r < 4; ++r) {
+        row_v[r] = cr_val(v[r], fx);
+      }
+      dist_m = cr_val(row_v, fy);
+      if (grad) {
+        double row_dx[4];
+        for (int r = 0; r < 4; ++r) {
+          row_dx[r] = cr_der(v[r], fx);
+        }
+        (*grad) << cr_val(row_dx, fy) * inv_res, cr_der(row_v, fy) * inv_res;
+      }
+      return true;
+    }
+  }
+  const std::size_t i00 = static_cast<std::size_t>(iy) * stride + static_cast<std::size_t>(ix);
   const std::size_t i10 = i00 + 1u;
-  const std::size_t i01 = i00 + static_cast<std::size_t>(width_);
+  const std::size_t i01 = i00 + stride;
   const std::size_t i11 = i01 + 1u;
   double d00 = 0.0, d10 = 0.0, d01 = 0.0, d11 = 0.0;
   if (use_f32) {
@@ -703,19 +764,15 @@ bool SubmapGrid::tsdfAtWorld(
     if (q00 == -128 || q10 == -128 || q01 == -128 || q11 == -128) {
       return false;
     }
-    const double scale = static_cast<double>(tsdf_trunc_) / 127.0;
-    d00 = static_cast<double>(q00) * scale;
-    d10 = static_cast<double>(q10) * scale;
-    d01 = static_cast<double>(q01) * scale;
-    d11 = static_cast<double>(q11) * scale;
+    d00 = static_cast<double>(q00) * i8_scale;
+    d10 = static_cast<double>(q10) * i8_scale;
+    d01 = static_cast<double>(q01) * i8_scale;
+    d11 = static_cast<double>(q11) * i8_scale;
   }
-  const double fx = gx - ix;
-  const double fy = gy - iy;
   dist_m = (1.0 - fx) * (1.0 - fy) * d00 + fx * (1.0 - fy) * d10 +
     (1.0 - fx) * fy * d01 + fx * fy * d11;
   if (grad) {
-    (*grad) <<
-      ((1.0 - fy) * (d10 - d00) + fy * (d11 - d01)) * inv_res,
+    (*grad) << ((1.0 - fy) * (d10 - d00) + fy * (d11 - d01)) * inv_res,
       ((1.0 - fx) * (d01 - d00) + fx * (d11 - d10)) * inv_res;
   }
   return true;
@@ -1247,6 +1304,10 @@ MatchResult SubmapGrid::matchScan(
       if (!dx.allFinite()) {
         break;
       }
+      if (std::hypot(dx(0), dx(1)) > 0.25 || std::abs(dx(2)) > 0.25) {
+        lambda = std::min(1e4, lambda * 5.0);
+        continue;
+      }
 
       const Pose2 cand(cur.x + dx(0), cur.y + dx(1), wrap_angle(cur.theta + dx(2)));
       double cand_cost = 0.0;
@@ -1266,7 +1327,8 @@ MatchResult SubmapGrid::matchScan(
         ++cand_used;
       }
 
-      if (cand_used >= 12 &&
+      const int min_support = std::max(12, static_cast<int>(0.85 * used_pts));
+      if (cand_used >= min_support &&
         (cand_cost / static_cast<double>(cand_used)) <=
         (cost / static_cast<double>(used_pts)) + 1e-9)
       {
@@ -1444,6 +1506,31 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     width_ < 2 || height_ < 2) {
     return out;
   }
+  // 1D 走廊退化拦截：与 matchScan 保持一致，避免无特征直廊中 TSDF 切向梯度把位姿向后回吸
+  if (scan.points.size() >= 16u) {
+    Eigen::Matrix2d M_scan = Eigen::Matrix2d::Zero();
+    int chord_used = 0;
+    for (std::size_t i = 0; i + 1u < scan.points.size(); ++i) {
+      const Eigen::Vector2d d = scan.points[i + 1u] - scan.points[i];
+      const double len = d.norm();
+      if (len < 0.02 || len > 0.35) {
+        continue;
+      }
+      const Eigen::Vector2d n(-d.y() / len, d.x() / len);
+      M_scan.noalias() += n * n.transpose();
+      ++chord_used;
+    }
+    if (chord_used >= 12) {
+      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_sc(M_scan);
+      if (eig_sc.info() == Eigen::Success) {
+        const double lmin = std::max(0.0, eig_sc.eigenvalues()(0));
+        const double lmax = std::max(1e-6, eig_sc.eigenvalues()(1));
+        if (lmin / lmax < 0.095) {
+          return out;
+        }
+      }
+    }
+  }
 
   Eigen::Matrix4d P_sym = 0.5 * (P4_prior_sm + P4_prior_sm.transpose());
   P_sym.diagonal().array() += 1e-9;
@@ -1575,6 +1662,19 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
 
     if (used_pts < 12) {
       return out;
+    }
+    // 观测 Hessian 走廊退化检查：若 2D 平移信息矩阵条件数过大，放弃纯 TSDF-IESKF 直通，
+    // 交由外层 matchScan 走概率/退化保护路径，防止弱约束方向被局部 TSDF 梯度回吸
+    if (iter == 0) {
+      const Eigen::Matrix2d H_xy = H_lidar.topLeftCorner<2, 2>();
+      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_h(H_xy);
+      if (eig_h.info() == Eigen::Success) {
+        const double lmin = std::max(1e-6, eig_h.eigenvalues()(0));
+        const double lmax = eig_h.eigenvalues()(1);
+        if (lmax / lmin > 15.0) {
+          return out;
+        }
+      }
     }
     ++valid_iters;
     out.iterations = valid_iters;

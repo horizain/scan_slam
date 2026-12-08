@@ -608,6 +608,8 @@ private:
   };
 
   bool verifyGlobalLoopConsistency(const PoseEdge2D & edge, int submap_id = -1);
+  bool verifySubmapOverlapConsistency(
+    const PoseEdge2D & edge, int matched_submap_id, bool is_global) const;
 
   int next_submap_id_{0};
   int loop_check_counter_{0};
