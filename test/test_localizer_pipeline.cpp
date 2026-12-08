@@ -620,6 +620,9 @@ TEST(LocalizerPipelineTest, LifelongOnlineAtlasHotReloadAndFullShiftCommit)
   int lap1_n = 0;
   int lap2_n = 0;
   for (std::size_t i = 0; i < traj2.size(); ++i) {
+    if (i == per_lap) {
+      ASSERT_TRUE(loc.wait_lifelong_idle(5000));
+    }
     const double t = static_cast<double>(i) * 0.1;
     loc.push_odom(t, T_m_from_w * traj2[i]);
     const auto res = loc.process_scan(t, sloc::sim::make_scan(map_t1, traj2[i], scfg, rng));
@@ -635,6 +638,7 @@ TEST(LocalizerPipelineTest, LifelongOnlineAtlasHotReloadAndFullShiftCommit)
   }
   ASSERT_GT(lap1_n, 100);
   ASSERT_GT(lap2_n, 100);
+  ASSERT_TRUE(loc.wait_lifelong_idle(5000));
   const auto diag = loc.diagnostics_snapshot();
   EXPECT_GE(diag.lifelong_atlas_patches, 1u);
   EXPECT_GT(lap2_score / lap2_n, lap1_score / lap1_n);
