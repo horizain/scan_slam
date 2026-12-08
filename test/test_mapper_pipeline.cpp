@@ -279,7 +279,7 @@ TEST(MapperPipelineTest, AsyncGlobalLoopFallbackRecoversLargeDrift)
     }
     pipeline.push_odom(t, odom);
     (void)pipeline.process_scan(t, sim::make_scan(gt_map, world_poses[i], scfg, rng));
-    if (i + 1u >= traj.size()) {
+    if (i >= jump_idx) {
       (void)pipeline.wait_async_idle(10000);
     }
   }
