@@ -42,8 +42,20 @@ void PoseGraph2D::addEdge(const PoseEdge2D & edge)
   edges_.push_back(edge);
   if (edge.is_loop_closure) {
     ++num_loop_edges_;
-    if (edge.multi_frame_confirmed && std::abs(edge.to_id - edge.from_id) >= 50) {
-      reviveDormantLoops();
+    if (edge.multi_frame_confirmed && std::abs(edge.to_id - edge.from_id) >= 50 &&
+      (edge.to_id - last_gnc_revive_to_id_) >= 50)
+    {
+      bool has_dormant = false;
+      for (const auto & e : edges_) {
+        if (e.is_loop_closure && e.gnc_dormant) {
+          has_dormant = true;
+          break;
+        }
+      }
+      if (has_dormant) {
+        reviveDormantLoops();
+        last_gnc_revive_to_id_ = edge.to_id;
+      }
     }
   }
 }
@@ -113,6 +125,7 @@ void PoseGraph2D::clear()
   nodes_.clear();
   edges_.clear();
   num_loop_edges_ = 0;
+  last_gnc_revive_to_id_ = -1000;
   calib_state_ = JointCalibState{};
 }
 
@@ -358,32 +371,30 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
   std::vector<std::size_t> active_loops;
   all_loops.reserve(numLoopEdges());
   active_loops.reserve(numLoopEdges());
-  double max_r2 = 0.0;
   for (std::size_t i = 0; i < edges_.size(); ++i) {
     if (!edges_[i].is_loop_closure) {
       continue;
     }
     const bool is_dormant = dormancy_enabled && edges_[i].gnc_dormant;
     all_loops.push_back({i, is_dormant});
-    if (is_dormant) {
-      continue;
+    if (!is_dormant) {
+      active_loops.push_back(i);
     }
-    active_loops.push_back(i);
-    const Eigen::Vector3d e = edgeError(
-      nodes_[static_cast<std::size_t>(edges_[i].from_id)].pose,
-      nodes_[static_cast<std::size_t>(edges_[i].to_id)].pose,
-      edges_[i].measurement);
-    max_r2 = std::max(max_r2, std::max(0.0, e.dot(edges_[i].information * e)));
   }
 
-  // 快路径：无活跃回环或所有活跃回环初始残差均在截断门限内时，直接单次求解
-  if (active_loops.empty() || max_r2 <= barc2) {
+  // 两阶段稳态快路径：先以标准 Cauchy + PCM 求解（跳过休眠边）；
+  // 若求解后所有活跃回环残差均在各自 GNC 终态门限内，直接返回（零精度回退、零退火开销）。
+  std::vector<Pose2> saved_init_poses(nodes_.size());
+  for (std::size_t i = 0; i < nodes_.size(); ++i) {
+    saved_init_poses[i] = nodes_[i].pose;
+  }
+  const JointCalibState saved_init_calib = calib_state_;
+  {
     PoseGraphOptions fast_opt = opt;
     fast_opt.use_gnc_tls = false;
     std::vector<Eigen::Matrix3d> saved_dormant_info;
     saved_dormant_info.reserve(all_loops.size());
     for (const auto & lm : all_loops) {
-      edges_[lm.idx].is_loop_closure = false;
       if (lm.dormant) {
         saved_dormant_info.push_back(edges_[lm.idx].information);
         edges_[lm.idx].information.setZero();
@@ -392,14 +403,46 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
     total_stats = optimize(fast_opt);
     std::size_t di = 0;
     for (const auto & lm : all_loops) {
-      edges_[lm.idx].is_loop_closure = true;
       if (lm.dormant) {
         edges_[lm.idx].information = saved_dormant_info[di++];
-      } else {
-        edges_[lm.idx].gnc_reject_streak = 0u;
       }
     }
+  }
+
+  bool has_post_outlier = false;
+  for (std::size_t ei : active_loops) {
+    const Eigen::Vector3d e = edgeError(
+      nodes_[static_cast<std::size_t>(edges_[ei].from_id)].pose,
+      nodes_[static_cast<std::size_t>(edges_[ei].to_id)].pose,
+      edges_[ei].measurement);
+    const double r2 = std::max(0.0, e.dot(edges_[ei].information * e));
+    const double edge_barc2 = edges_[ei].multi_frame_confirmed ?
+      std::max(barc2 * 2.5, 36.0) : barc2;
+    if (r2 > edge_barc2) {
+      has_post_outlier = true;
+      break;
+    }
+  }
+  if (active_loops.empty() || !has_post_outlier) {
+    for (std::size_t ei : active_loops) {
+      edges_[ei].gnc_reject_streak = 0u;
+    }
     return total_stats;
+  }
+
+  // 存在求解后仍越界的冲突/离群回环：回退至初始位姿进入 GNC-TLS 渐进非凸判拒
+  for (std::size_t i = 0; i < nodes_.size(); ++i) {
+    nodes_[i].pose = saved_init_poses[i];
+  }
+  calib_state_ = saved_init_calib;
+  total_stats = PoseGraphStats{};
+  double max_r2 = 0.0;
+  for (std::size_t ei : active_loops) {
+    const Eigen::Vector3d e = edgeError(
+      nodes_[static_cast<std::size_t>(edges_[ei].from_id)].pose,
+      nodes_[static_cast<std::size_t>(edges_[ei].to_id)].pose,
+      edges_[ei].measurement);
+    max_r2 = std::max(max_r2, std::max(0.0, e.dot(edges_[ei].information * e)));
   }
 
   // 构建紧凑自由节点映射，供全退火阶段复用单次稀疏符号分解
@@ -732,13 +775,13 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
       const double r2 = std::max(0.0, e.dot(edge.information * e));
       // 经 PCM 多帧确认的大环路回环放宽截断尺度，防止位姿尚未拉回前被提前截断归零
       const double eff_barc2 = edge.multi_frame_confirmed ?
-        (early_stage ? std::max(barc2 * 16.0, 144.0) : std::max(barc2 * 4.0, 36.0)) : barc2;
+        (early_stage ? std::max(barc2 * 4.0, 100.0) : std::max(barc2 * 2.5, 36.0)) : barc2;
       weights[k] = gncTlsWeight(r2, eff_barc2, mu);
       if (weights[k] > 1e-3 && weights[k] < 1.0 - 1e-3) {
         all_binary = false;
       }
     }
-    if (all_binary && outer >= 2 && mu >= 1.0) {
+    if (all_binary && !early_stage && mu >= 1.0) {
       break;
     }
     mu = std::min(1e6, mu * step_factor);
@@ -749,14 +792,18 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
     weights[k] = (weights[k] < 1e-3) ? 0.0 : weights[k];
     edge_weight[active_loops[k]] = weights[k];
   }
-  const int polish_iters = std::max(10, opt.max_iterations / 2);
-  if (has_calib_edges) {
+  const int polish_iters = std::max(10, opt.max_iterations);
+  {
     std::vector<Eigen::Matrix3d> saved_infos(all_loops.size());
     for (std::size_t i = 0; i < all_loops.size(); ++i) {
       const std::size_t ei = all_loops[i].idx;
       saved_infos[i] = edges_[ei].information;
-      edges_[ei].is_loop_closure = false;
-      edges_[ei].information = (all_loops[i].dormant ? 0.0 : edge_weight[ei]) * saved_infos[i];
+      const double w = all_loops[i].dormant ? 0.0 : edge_weight[ei];
+      if (w <= 0.0) {
+        edges_[ei].information.setZero();
+      } else if (w < 1.0) {
+        edges_[ei].information = w * saved_infos[i];
+      }
     }
     PoseGraphOptions polish_opt = opt;
     polish_opt.use_gnc_tls = false;
@@ -767,11 +814,8 @@ PoseGraphStats PoseGraph2D::optimizeGncTls(const PoseGraphOptions & opt)
     total_stats.converged = final_st.converged;
     for (std::size_t i = 0; i < all_loops.size(); ++i) {
       const std::size_t ei = all_loops[i].idx;
-      edges_[ei].is_loop_closure = true;
       edges_[ei].information = saved_infos[i];
     }
-  } else {
-    run_weighted_lm(polish_iters, false);
   }
 
   // 更新连续判拒休眠状态并记录判拒边诊断明细

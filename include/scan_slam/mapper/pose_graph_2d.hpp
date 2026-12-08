@@ -82,8 +82,8 @@ struct PoseGraphOptions
   bool enable_submap_level_opt{false};      // 强制启用子图锚点级凝聚优化
   int submap_opt_min_keyframes{400};        // 后台在线优化自动切换子图级求解的最小关键帧数
   // GNC-TLS（渐进非凸截断最小二乘）鲁棒后端：将误回环权重严格退火至 0
-  bool use_gnc_tls{false};
-  double gnc_barc2{9.0};                    // 截断马氏残差平方门限 c_bar^2（默认 3-sigma -> 9.0）
+  bool use_gnc_tls{true};
+  double gnc_barc2{25.0};                   // 截断马氏残差平方门限 c_bar^2（默认 5-sigma -> 25.0）
   double gnc_div_factor{1.4};               // 外层退火倍率 mu <- mu * div_factor
   int gnc_max_outer_iters{12};              // 外层退火最大轮数
   int gnc_dormant_after{2};                 // 同一回环连续判拒 N 次后休眠（<=0 关闭休眠）
@@ -170,6 +170,7 @@ private:
   std::vector<Node> nodes_;
   std::vector<PoseEdge2D> edges_;
   std::size_t num_loop_edges_{0};
+  int last_gnc_revive_to_id_{-1000};
   JointCalibState calib_state_{};
 };
 

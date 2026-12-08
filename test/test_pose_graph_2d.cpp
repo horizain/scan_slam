@@ -729,3 +729,80 @@ TEST(PoseGraph2DTest, SyncGncStateFromPersistsDormancyAcrossCopiedGraphs)
     }
   }
 }
+
+TEST(PoseGraph2DTest, GncTlsDefaultSteadyStateFastPathAndReviveCooldown)
+{
+  // 验证默认配置已启用 GNC-TLS（barc2 = 25.0），大漂移真回环经两阶段快路径零误杀，
+  // 且连续密集重访回环在 50 关键帧冷却窗口内不会反复唤醒已休眠离群边。
+  const PoseGraphOptions def_opt;
+  EXPECT_TRUE(def_opt.use_gnc_tls);
+  EXPECT_DOUBLE_EQ(def_opt.gnc_barc2, 25.0);
+
+  PoseGraph2D g;
+  std::vector<Pose2> gt;
+  for (int i = 0; i < 120; ++i) {
+    const double a = static_cast<double>(i) * (2.0 * 3.141592653589793 / 120.0);
+    gt.emplace_back(12.0 * std::cos(a), 12.0 * std::sin(a), wrap_angle(a + 1.5707963));
+    g.addNode(gt.back(), i == 0);
+  }
+  for (int i = 0; i < 119; ++i) {
+    PoseEdge2D oe;
+    oe.from_id = i;
+    oe.to_id = i + 1;
+    oe.measurement = gt[static_cast<std::size_t>(i)].inverse() *
+      gt[static_cast<std::size_t>(i + 1)];
+    oe.information = Eigen::Matrix3d::Identity() * 100.0;
+    g.addEdge(oe);
+  }
+  // 注入 1 条 6m 级离群回环，2 次优化后应进入休眠
+  PoseEdge2D bad;
+  bad.from_id = 5;
+  bad.to_id = 55;
+  bad.measurement = Pose2(6.0, -5.0, 1.4);
+  bad.information = Eigen::Matrix3d::Identity() * 200.0;
+  bad.is_loop_closure = true;
+  g.addEdge(bad);
+
+  const auto st1 = g.optimize(def_opt);
+  EXPECT_EQ(st1.gnc_rejected_loops, 1u);
+  const auto st2 = g.optimize(def_opt);
+  EXPECT_EQ(st2.gnc_rejected_loops, 1u);
+  ASSERT_EQ(st2.gnc_rejected_details.size(), 1u);
+  EXPECT_TRUE(st2.gnc_rejected_details[0].newly_dormant);
+
+  // 首条大跨度确认真回环（to_id = 60）允许唤醒一次重评
+  PoseEdge2D good1;
+  good1.from_id = 2;
+  good1.to_id = 60;
+  good1.measurement = gt[2].inverse() * gt[60];
+  good1.information = Eigen::Matrix3d::Identity() * 200.0;
+  good1.is_loop_closure = true;
+  good1.multi_frame_confirmed = true;
+  g.addEdge(good1);
+  EXPECT_EQ(g.optimize(def_opt).gnc_rejected_loops, 1u);
+  EXPECT_EQ(g.optimize(def_opt).gnc_rejected_loops, 1u);  // 再次进入休眠
+
+  // 冷却窗口内（to_id = 65，距上次唤醒 < 50）新增大跨度真回环不应反复唤醒休眠离群边
+  PoseEdge2D good2;
+  good2.from_id = 4;
+  good2.to_id = 65;
+  good2.measurement = gt[4].inverse() * gt[65];
+  good2.information = Eigen::Matrix3d::Identity() * 200.0;
+  good2.is_loop_closure = true;
+  good2.multi_frame_confirmed = true;
+  g.addEdge(good2);
+  const auto st_cool = g.optimize(def_opt);
+  EXPECT_TRUE(st_cool.converged);
+  EXPECT_EQ(st_cool.gnc_rejected_loops, 0u);
+
+  // 超过 50 关键帧冷却窗口（to_id = 115）后再次允许唤醒重评
+  PoseEdge2D good3;
+  good3.from_id = 10;
+  good3.to_id = 115;
+  good3.measurement = gt[10].inverse() * gt[115];
+  good3.information = Eigen::Matrix3d::Identity() * 200.0;
+  good3.is_loop_closure = true;
+  good3.multi_frame_confirmed = true;
+  g.addEdge(good3);
+  EXPECT_EQ(g.optimize(def_opt).gnc_rejected_loops, 1u);
+}
