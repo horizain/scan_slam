@@ -107,6 +107,7 @@ struct CoreConfig
   int anomaly_bad_threshold{8};    // 窗口内异常帧数达到阈值即主动触发 GLOBAL
   double anomaly_low_score{0.25};  // 极低分异常阈值
   int degraded_to_global_frames{10};  // 连续停留在 DEGRADED 无法恢复 TRACKING 时升级 GLOBAL
+  int severe_kidnap_frames{5};        // 连续极低分且穿墙硬矛盾（wvis<0.25）达到该帧数立即触发 GLOBAL
   // 自动全局重定位远距离跳变安全保护（防对称走廊误跳）
   double global_jump_min_dist{1.0};       // 远距离跳变判定阈值 (m)
   double global_jump_score_margin{0.10};  // 远距离候选需显著优于当前局部匹配的得分裕度
@@ -340,6 +341,7 @@ private:
   std::shared_ptr<SubmapGrid> prev_session_submap_;
   std::shared_ptr<const SubmapGrid> completed_session_patch_;
   int degraded_streak_{0};
+  int severe_kidnap_streak_{0};
   Pose2 last_session_kf_pose_{};
   bool has_session_kf_{false};
   bool has_imu_{false};
