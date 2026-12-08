@@ -1959,7 +1959,10 @@ TEST(MapperCoreTest, RemoveBadLoopEdgeAndReoptimizeRestoresTrajectory)
   g.addEdge(bad_loop);
   EXPECT_EQ(g.numLoopEdges(), 1u);
 
-  g.optimize();
+  // 关闭 GNC-TLS 以复现传统图优化被离群边拉偏的场景，进而验证手动剔边恢复能力
+  PoseGraphOptions no_gnc;
+  no_gnc.use_gnc_tls = false;
+  g.optimize(no_gnc);
   EXPECT_GT(std::abs(g.nodePose(2).y), 0.005);
 
   // 剔除错误回环边并重优化，轨迹恢复到 y=0 直线
