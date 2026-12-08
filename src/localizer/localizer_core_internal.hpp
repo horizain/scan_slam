@@ -109,5 +109,23 @@ inline ScanObservation evaluate_observation(
   return obs;
 }
 
+inline void clamp_cov_upper_spd(Cov4 & P, const CoreConfig & cfg)
+{
+  const double cap_t = (cfg.max_pred_trans_var > 0.0 &&
+    cfg.max_pred_trans_var >= cfg.min_pred_trans_var) ? cfg.max_pred_trans_var : 0.0;
+  const double cap_r = (cfg.max_pred_rot_var > 0.0 &&
+    cfg.max_pred_rot_var >= cfg.min_pred_rot_var) ? cfg.max_pred_rot_var : 0.0;
+  const bool need_x = cap_t > 0.0 && P(0, 0) > cap_t;
+  const bool need_y = cap_t > 0.0 && P(1, 1) > cap_t;
+  const bool need_th = cap_r > 0.0 && P(2, 2) > cap_r;
+  if (!need_x && !need_y && !need_th) {return;}
+  Eigen::Vector4d d(1.0, 1.0, 1.0, 1.0);
+  if (need_x) {d(0) = std::sqrt(cap_t / P(0, 0));}
+  if (need_y) {d(1) = std::sqrt(cap_t / P(1, 1));}
+  if (need_th) {d(2) = std::sqrt(cap_r / P(2, 2));}
+  P = d.asDiagonal() * P * d.asDiagonal();
+  P = 0.5 * (P + P.transpose());
+}
+
 }  // namespace detail
 }  // namespace sloc
