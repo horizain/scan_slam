@@ -241,6 +241,7 @@ bool LocalizerPipeline::load_map(
   const bool first = (field_ == nullptr);
   grid_ = std::move(grid);
   field_ = std::move(field);
+  invalidate_lifelong_worker_locked();
   atlas_.reset();
   core_->set_submap_atlas(nullptr);
   matcher_ = std::move(matcher);
@@ -526,6 +527,10 @@ void LocalizerPipeline::lifelong_worker_loop()
       job = std::move(lifelong_pending_);
       lifelong_has_pending_ = false;
       lifelong_busy_ = true;
+      // 连续补丁链式叠加：若同代际已有就绪的新图集，在其上继续融合防止丢弃前序补丁
+      if (lifelong_ready_atlas_ && lifelong_ready_epoch_ == job.epoch) {
+        job.base_atlas = lifelong_ready_atlas_;
+      }
     }
 
     int updated_sm = 0;

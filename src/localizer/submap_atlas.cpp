@@ -522,7 +522,7 @@ std::shared_ptr<MapField> SubmapAtlas::buildGlobalMapField(
     return nullptr;
   }
   auto field = std::make_shared<MapField>();
-  if (!field->build(*occ, sigma_m, max_pool_levels, max_memory_mb)) {
+  if (!field->build(occ, sigma_m, 65, 25, max_pool_levels, true, max_memory_mb)) {
     return nullptr;
   }
   return field;
