@@ -113,6 +113,8 @@ set(SLOC_MAPPER_SRCS
   src/mapper/pose_graph_2d_gnc.cpp
   src/mapper/sparse_tsdf_2d.cpp
   src/mapper/submap_grid.cpp
+  src/mapper/submap_grid_matching.cpp
+  src/mapper/submap_grid_export.cpp
 )
 
 set(SLOC_GOVERNOR_SRCS
