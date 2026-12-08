@@ -21,8 +21,8 @@
 #include <cmath>
 #include <vector>
 
-#include <Eigen/SparseCholesky>
-#include <Eigen/SparseCore>
+#include "Eigen/SparseCholesky"
+#include "Eigen/SparseCore"
 
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 

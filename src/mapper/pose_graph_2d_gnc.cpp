@@ -18,7 +18,7 @@
 #include <cmath>
 #include <vector>
 
-#include <Eigen/SparseCholesky>
+#include "Eigen/SparseCholesky"
 
 #include "pose_graph_2d_internal.hpp"
 
