@@ -2158,7 +2158,9 @@ std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
       const double op = (ou == 255u) ? wp : (static_cast<double>(ou) * (1.0 / 254.0));
       double np = (ou == 255u) ? wp : ((1.0 - alpha) * op + alpha * wp);
       // 静态硬锚点保护：原始高置信结构墙体/立柱禁止单次会话大幅擦除
-      if (ou != 255u && op >= opt.static_wall_protect_prob && wp < cfg_.free_thresh) {
+      const bool wall_protected =
+        (ou != 255u && op >= opt.static_wall_protect_prob && wp < cfg_.free_thresh);
+      if (wall_protected) {
         const double max_drop = std::clamp(opt.static_wall_max_drop, 0.0, 1.0);
         np = std::max(np, op - max_drop);
       }
@@ -2174,10 +2176,16 @@ std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
         copy->prob_u8_[idx] = nu;
         any_changed = true;
       }
-      if (!copy->tsdf_i8_.empty() && has_w_tsdf && tau > 1e-6f) {
+      if (!copy->tsdf_i8_.empty() && has_w_tsdf && tau > 1e-6f && !wall_protected) {
         double wd = 0.0;
         if (world_grid.tsdfAtWorld(wx, wy, wd, nullptr)) {
-          const int q = static_cast<int>(std::lround((wd * 127.0) / static_cast<double>(tau)));
+          const std::int8_t old_q = copy->tsdf_i8_[idx];
+          double nd = wd;
+          if (old_q != static_cast<std::int8_t>(-128)) {
+            const double od = (static_cast<double>(old_q) / 127.0) * static_cast<double>(tau);
+            nd = (1.0 - alpha) * od + alpha * wd;
+          }
+          const int q = static_cast<int>(std::lround((nd * 127.0) / static_cast<double>(tau)));
           copy->tsdf_i8_[idx] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
         } else if (nu != ou && np < cfg_.free_thresh) {
           // 已被扫空的旧障碍清除过期 TSDF，避免残留零距离误导后续定位

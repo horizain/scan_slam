@@ -111,6 +111,7 @@ struct PipelineDiagnostics
   std::uint64_t ieskf_fallback_frames{0};
   std::uint64_t submap_ieskf_frames{0};
   std::uint64_t lifelong_session_frames{0};
+  std::uint64_t lifelong_atlas_patches{0};
   std::size_t atlas_submap_count{0};
 };
 

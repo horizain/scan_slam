@@ -83,9 +83,21 @@ public:
   std::vector<Pose2> queryGlobalCandidates(
     const Scan & scan, int max_results = 5) const;
 
+  // 在线 Lifelong 热更新：基于写时复制将净化后的会话子图融合进重叠先验子图并刷新 BEV 索引
+  std::shared_ptr<SubmapAtlas> withSessionSubmapPatch(
+    const SubmapGrid & world_session_grid,
+    double blend_alpha = 0.55,
+    const SubmapGrid::LifelongMergeOptions & opt = SubmapGrid::LifelongMergeOptions{},
+    int * updated_count_out = nullptr,
+    bool * guard_tripped_out = nullptr) const;
+  bool hasDirtySubmaps() const {return !dirty_submap_ids_.empty();}
+  const std::vector<int> & dirtySubmapIds() const {return dirty_submap_ids_;}
+  std::uint64_t lifelongPatchCount() const {return lifelong_patch_count_;}
+
   // 合成全局 OccupancyGrid 与 MapField（用于射线物理校验、语义区与 B&B 全局重定位兜底）
   OccupancyGrid buildGlobalOccupancyGrid() const;
-  std::shared_ptr<MapField> buildGlobalMapField(double sigma_m = 0.20) const;
+  std::shared_ptr<MapField> buildGlobalMapField(
+    double sigma_m = 0.20, int max_pool_levels = 1, std::size_t max_memory_mb = 0) const;
 
 private:
   static std::int64_t bucketKey(int bx, int by);
@@ -97,6 +109,8 @@ private:
   std::unordered_map<int, std::size_t> id_to_idx_;
   std::unordered_map<std::int64_t, std::vector<std::size_t>> spatial_hash_;
   BevFeatureIndex bev_index_{};
+  std::vector<int> dirty_submap_ids_;
+  std::uint64_t lifelong_patch_count_{0};
 };
 
 }  // namespace sloc

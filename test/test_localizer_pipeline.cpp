@@ -562,3 +562,101 @@ TEST(LocalizerPipelineTest, SwitchMapHotSwapsSsmapWithOptionalInitialPose)
 }
 
 }  // namespace
+
+TEST(LocalizerPipelineTest, LifelongOnlineAtlasHotReloadAndFullShiftCommit)
+{
+  const auto map_t0 = sloc::sim::make_warehouse(0.05);
+  sloc::OccupancyGrid map_t1 = map_t0;
+  // 模拟仓库内部局部货架变动（移除旧货架区并新增托盘轮廓）
+  for (int y = 0; y < map_t1.height; ++y) {
+    const double wy = map_t1.origin_y + (y + 0.5) * map_t1.resolution;
+    for (int x = 0; x < map_t1.width; ++x) {
+      const double wx = map_t1.origin_x + (x + 0.5) * map_t1.resolution;
+      if (wx > 4.0 && wx < 12.0 && wy > 16.0 && wy < 25.0) {
+        map_t1.cells[static_cast<std::size_t>(y) * map_t1.width + x] = 0;
+      }
+      const double dx = std::abs(wx - 6.0);
+      const double dy = std::abs(wy - 18.0);
+      if (dx <= 1.4 && dy <= 0.5 && (dx >= 1.25 || dy >= 0.35)) {
+        map_t1.cells[static_cast<std::size_t>(y) * map_t1.width + x] = 100;
+      }
+    }
+  }
+
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+  std::mt19937 rng(777);
+
+  const auto traj = sloc::sim::make_warehouse_trajectory(1, 0.25);
+  const sloc::Pose2 T_m_from_w = traj[0].inverse();
+  sloc::MapperConfig mcfg;
+  mcfg.async_loop_closure = false;
+  mcfg.submap_num_scans = 35;
+  sloc::MapperCore mapper(mcfg);
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1,
+      sloc::sim::make_scan(map_t0, traj[i], scfg, rng),
+      T_m_from_w * traj[i]);
+  }
+  const std::string ssmap_t0 = "/tmp/test_lifelong_online_t0.ssmap";
+  const std::string ssmap_t1 = "/tmp/test_lifelong_online_t1.ssmap";
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(ssmap_t0, err)) << err;
+
+  sloc::PipelineConfig pcfg;
+  pcfg.core.enable_lifelong_session_submap = true;
+  pcfg.core.lifelong_submap_max_scans = 35;
+  sloc::LocalizerPipeline loc(pcfg);
+  ASSERT_TRUE(loc.load_ssmap(ssmap_t0));
+
+  const auto traj2 = sloc::sim::make_warehouse_trajectory(2, 0.25);
+  const std::size_t per_lap = traj2.size() / 2;
+  loc.set_initial_pose(T_m_from_w * traj2[0]);
+  double lap1_score = 0.0;
+  double lap2_score = 0.0;
+  int lap1_n = 0;
+  int lap2_n = 0;
+  for (std::size_t i = 0; i < traj2.size(); ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    loc.push_odom(t, T_m_from_w * traj2[i]);
+    const auto res = loc.process_scan(t, sloc::sim::make_scan(map_t1, traj2[i], scfg, rng));
+    if (res.accepted) {
+      if (i < per_lap) {
+        lap1_score += res.diag.raw_score;
+        ++lap1_n;
+      } else {
+        lap2_score += res.diag.raw_score;
+        ++lap2_n;
+      }
+    }
+  }
+  ASSERT_GT(lap1_n, 100);
+  ASSERT_GT(lap2_n, 100);
+  const auto diag = loc.diagnostics_snapshot();
+  EXPECT_GE(diag.lifelong_atlas_patches, 1u);
+  EXPECT_GT(lap2_score / lap2_n, lap1_score / lap1_n);
+
+  // 整班次脏子图落盘并在全新定位器中复载，首圈即享更新后先验
+  ASSERT_TRUE(loc.commit_lifelong_updates_to_ssmap(ssmap_t0, ssmap_t1, err)) << err;
+  sloc::LocalizerPipeline loc2(pcfg);
+  ASSERT_TRUE(loc2.load_ssmap(ssmap_t1));
+  loc2.set_initial_pose(T_m_from_w * traj[0]);
+  double reload_score = 0.0;
+  int reload_n = 0;
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    loc2.push_odom(t, T_m_from_w * traj[i]);
+    const auto res = loc2.process_scan(t, sloc::sim::make_scan(map_t1, traj[i], scfg, rng));
+    if (res.accepted) {
+      reload_score += res.diag.raw_score;
+      ++reload_n;
+    }
+  }
+  ASSERT_GT(reload_n, 100);
+  EXPECT_GT(reload_score / reload_n, 0.90);
+  std::remove(ssmap_t0.c_str());
+  std::remove(ssmap_t1.c_str());
+}

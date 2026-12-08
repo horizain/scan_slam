@@ -72,7 +72,9 @@ GlobalResult try_atlas_bev_relocalize(
     double wall_vis{0.0};
   };
   std::vector<VerifiedCand> verified;
+  std::vector<VerifiedCand> soft_verified;
   verified.reserve(cands_pose.size());
+  soft_verified.reserve(cands_pose.size());
   for (const Pose2 & p0 : cands_pose) {
     const double elapsed = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
@@ -87,42 +89,60 @@ GlobalResult try_atlas_bev_relocalize(
     const double wvis = beam_visibility_consistency(field, r.pose, scan, true);
     if (r.score >= 0.78 && r.inlier_ratio >= 0.62 && wvis >= 0.72) {
       verified.push_back(VerifiedCand{r.pose, r.score, r.inlier_ratio, wvis});
+    } else if (r.score >= 0.58 && r.inlier_ratio >= 0.48 && wvis >= 0.56) {
+      soft_verified.push_back(VerifiedCand{r.pose, r.score, r.inlier_ratio, wvis});
     }
   }
-  if (verified.empty()) {
+  auto by_eff = [](const VerifiedCand & a, const VerifiedCand & b) {
+      return (a.score * a.wall_vis) > (b.score * b.wall_vis);
+    };
+  std::sort(verified.begin(), verified.end(), by_eff);
+  std::sort(soft_verified.begin(), soft_verified.end(), by_eff);
+
+  if (!verified.empty()) {
+    const auto & top = verified[0];
+    // 180° 对称孪生探针与次优峰裕度校验（0.06 裕度防止对称走廊/变动场景单帧误锁）
+    const Pose2 flip_prior(top.pose.x, top.pose.y, wrap_angle(top.pose.theta + kPi));
+    const MatchResult flip_r = matcher.match(field, flip_prior, scan, wopt);
+    const double top_eff = top.score * top.wall_vis;
+    bool ambiguous = false;
+    if (flip_r.valid && std::isfinite(flip_r.score)) {
+      const double flip_vis = beam_visibility_consistency(field, flip_r.pose, scan, true);
+      if (flip_r.score * flip_vis >= top_eff - 0.06) {
+        ambiguous = true;
+      }
+    }
+    for (std::size_t i = 1u; i < verified.size() && !ambiguous; ++i) {
+      const auto & cand = verified[i];
+      const double dxy = std::hypot(top.pose.x - cand.pose.x, top.pose.y - cand.pose.y);
+      const double dth = std::abs(wrap_angle(top.pose.theta - cand.pose.theta));
+      if ((dxy > 0.50 || dth > 0.35) && (cand.score * cand.wall_vis >= top_eff - 0.06)) {
+        ambiguous = true;
+      }
+    }
+    if (!ambiguous) {
+      out.valid = true;
+      out.pose = top.pose;
+      out.score = top.score;
+      out.source = "atlas_bev";
+      for (std::size_t i = 1; i < verified.size(); ++i) {
+        out.alternates.push_back(verified[i].pose);
+      }
+      return out;
+    }
+  }
+
+  // 环境变动 20%–30% 时单帧得分常落在 [0.58, 0.78)，保留为多帧假设交由 HypothesisTracker 运动确认
+  if (!soft_verified.empty()) {
+    const auto & top = soft_verified[0];
+    out.valid = true;
+    out.pose = top.pose;
+    out.score = top.score;
+    out.source = "atlas_bev_hyp";
+    for (std::size_t i = 1u; i < soft_verified.size(); ++i) {
+      out.alternates.push_back(soft_verified[i].pose);
+    }
     return out;
-  }
-  std::sort(verified.begin(), verified.end(), [](const VerifiedCand & a, const VerifiedCand & b) {
-    return (a.score * a.wall_vis) > (b.score * b.wall_vis);
-  });
-
-  const auto & top = verified[0];
-  // 180° 对称孪生探针与次优峰裕度校验，防止对称走廊过早收敛
-  const Pose2 flip_prior(top.pose.x, top.pose.y, wrap_angle(top.pose.theta + kPi));
-  const MatchResult flip_r = matcher.match(field, flip_prior, scan, wopt);
-  const double top_eff = top.score * top.wall_vis;
-  if (flip_r.valid && std::isfinite(flip_r.score)) {
-    const double flip_vis = beam_visibility_consistency(field, flip_r.pose, scan, true);
-    if (flip_r.score * flip_vis >= top_eff - 0.04) {
-      return out;
-    }
-  }
-  // 遍历全部候选检查所有空间分离的竞争峰，防止第 2 名与第 1 名重合时漏检第 3+ 名远距竞争峰
-  for (std::size_t i = 1u; i < verified.size(); ++i) {
-    const auto & cand = verified[i];
-    const double dxy = std::hypot(top.pose.x - cand.pose.x, top.pose.y - cand.pose.y);
-    const double dth = std::abs(wrap_angle(top.pose.theta - cand.pose.theta));
-    if ((dxy > 0.50 || dth > 0.35) && (cand.score * cand.wall_vis >= top_eff - 0.04)) {
-      return out;
-    }
-  }
-
-  out.valid = true;
-  out.pose = top.pose;
-  out.score = top.score;
-  out.source = "atlas_bev";
-  for (std::size_t i = 1; i < verified.size(); ++i) {
-    out.alternates.push_back(verified[i].pose);
   }
   return out;
 }
