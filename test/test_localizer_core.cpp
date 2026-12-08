@@ -2593,3 +2593,43 @@ TEST(LocalizerCoreTest, ReflectorAndExternalAnchorBreakColdStartSymmetry)
     EXPECT_NEAR(out.pose.x, 10.0, 0.05);
   }
 }
+
+TEST(LocalizerCoreTest, SevereWallContradictionTriggersFastGlobalKidnap)
+{
+  // 验证连续 5 帧出现极低分且穿墙硬矛盾（wvis < 0.25）时，无需等待 8 帧常规异常窗，
+  // 立即触发 GLOBAL 绑架自愈，防止绑架后继续盲走撞入对称区假锁。
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  auto field = std::make_shared<sloc::MapField>();
+  ASSERT_TRUE(field->build(grid, 0.20));
+
+  sloc::CoreConfig cfg;
+  cfg.anomaly_window = 10;
+  cfg.anomaly_bad_threshold = 8;
+  cfg.severe_kidnap_frames = 5;
+  sloc::LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(std::make_shared<sloc::ComposedMatcher>(
+    std::make_shared<sloc::CorrelativeMatcher>(), std::make_shared<sloc::FieldGnMatcher>()));
+
+  const sloc::Pose2 true_pose(13.5, 26.75, 1.57);
+  const sloc::Pose2 wrong_pose(2.0, 14.75, -1.57);
+  core.set_initial_pose(wrong_pose);
+
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  std::mt19937 rng(42);
+  const sloc::Scan scan = sloc::sim::make_scan(grid, true_pose, scfg, rng);
+
+  int kidnap_frame = -1;
+  for (int i = 0; i < 6; ++i) {
+    core.on_odom(wrong_pose);
+    const auto out = core.on_scan(scan);
+    if (out.diag.kidnap_triggered && out.state == sloc::LocState::GLOBAL) {
+      kidnap_frame = i;
+      break;
+    }
+  }
+  EXPECT_GE(kidnap_frame, 0);
+  EXPECT_LT(kidnap_frame, 5);  // 第 5 帧（0-indexed 为 4）即触发，早于 8 帧常规异常窗
+}

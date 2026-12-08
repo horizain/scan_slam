@@ -116,6 +116,7 @@ void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
   prev_session_submap_.reset();
   completed_session_patch_.reset();
   degraded_streak_ = 0;
+  severe_kidnap_streak_ = 0;
   has_session_kf_ = false;
   has_mahal_soft_cand_ = false;
   clear_hypotheses();
@@ -129,6 +130,7 @@ void LocalizerCore::set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas)
   prev_session_submap_.reset();
   completed_session_patch_.reset();
   degraded_streak_ = 0;
+  severe_kidnap_streak_ = 0;
   has_session_kf_ = false;
 }
 
@@ -153,6 +155,7 @@ void LocalizerCore::set_options(const CoreConfig & cfg)
   cfg_ = cfg;
   if (cfg_.anomaly_window <= 0) {
     degraded_streak_ = 0;
+  severe_kidnap_streak_ = 0;
     anomaly_window_.clear();
   } else {
     while (static_cast<int>(anomaly_window_.size()) > cfg_.anomaly_window) {
@@ -1148,8 +1151,10 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   if (accept && used_ieskf) {
     const bool used_sess_only = (lifelong_session_frames_ > prev_lifelong_frames);
     CoreOutput res = apply_ieskf_posterior(pred, ieskf_res, out);
+    severe_kidnap_streak_ = 0;
     if (res.state == LocState::TRACKING) {
       degraded_streak_ = 0;
+  severe_kidnap_streak_ = 0;
     } else if (res.state == LocState::DEGRADED) {
       ++degraded_streak_;
     }
@@ -1229,8 +1234,10 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       out.accepted = true;
       out.reject_streak = 0;
       first_fix_ = true;
+      severe_kidnap_streak_ = 0;
       if (state_ == LocState::TRACKING) {
         degraded_streak_ = 0;
+  severe_kidnap_streak_ = 0;
       } else if (state_ == LocState::DEGRADED) {
         ++degraded_streak_;
       }
@@ -1299,12 +1306,19 @@ CoreOutput LocalizerCore::finalize_rejected_frame(
   } else {
     degraded_streak_ = 0;
   }
+  if (out.diag.raw_score < cfg_.anomaly_low_score && out.diag.wall_visibility < 0.25) {
+    ++severe_kidnap_streak_;
+  } else {
+    severe_kidnap_streak_ = 0;
+  }
+  const bool severe_kidnap = (cfg_.severe_kidnap_frames > 0 &&
+    severe_kidnap_streak_ >= cfg_.severe_kidnap_frames);
   const bool degraded_stuck = (state_ == LocState::DEGRADED &&
     cfg_.degraded_to_global_frames > 0 &&
     degraded_streak_ >= cfg_.degraded_to_global_frames);
 
-  // 主动绑架检测：滑动窗口异常超限或持续 DEGRADED 无法自愈 → 加速触发 GLOBAL
-  if (degraded_stuck ||
+  // 主动绑架检测：连续穿墙硬矛盾、持续 DEGRADED 无法自愈或滑动窗口异常超限 → 触发 GLOBAL
+  if (severe_kidnap || degraded_stuck ||
     (cfg_.anomaly_window > 0 && cfg_.anomaly_bad_threshold > 0 &&
     anomaly_count() >= cfg_.anomaly_bad_threshold))
   {
