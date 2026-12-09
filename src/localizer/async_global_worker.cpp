@@ -343,13 +343,26 @@ void AsyncGlobalWorker::worker_loop()
         job.max_time_ms_override : local_cfg.max_time_ms;
       const bool allow_bev = local_cfg.enable_bev_recall &&
         (eff_max_time_ms <= 0.0 || eff_max_time_ms >= 60.0);
+      GlobalResult atlas_soft_fallback;
+      double bnb_max_time_ms = eff_max_time_ms;
       if (allow_bev && local_cfg.enable_atlas_bev_single_scan &&
         job.atlas && !job.atlas->empty())
       {
         const double atlas_budget = (eff_max_time_ms > 0.0) ?
           std::min(80.0, 0.35 * eff_max_time_ms) : 80.0;
-        gres = try_atlas_bev_relocalize(
+        GlobalResult atlas_res = try_atlas_bev_relocalize(
           *job.atlas, *job.field, job.scan, atlas_budget, local_cfg.bev_top_k);
+        if (atlas_res.valid && atlas_res.source == "atlas_bev_hyp") {
+          // 仅命中弱候选时不短路全图 B&B，留作兜底交由下游多假设队列确认
+          atlas_soft_fallback = std::move(atlas_res);
+        } else if (atlas_res.valid) {
+          gres = std::move(atlas_res);
+        }
+        if (!gres.valid && eff_max_time_ms > 0.0) {
+          const double elapsed_atlas_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+          bnb_max_time_ms = std::max(20.0, eff_max_time_ms - elapsed_atlas_ms);
+        }
       }
       if (!gres.valid && allow_bev) {
         if (cached_bev_field_ != job.field.get()) {
@@ -361,7 +374,7 @@ void AsyncGlobalWorker::worker_loop()
           local_cfg.beams_subsample,
           ang_step,
           local_cfg.n_hypotheses,
-          eff_max_time_ms,
+          bnb_max_time_ms,
           local_cfg.bev_top_k);
       } else if (!gres.valid) {
         gres = global_correlative(
@@ -369,7 +382,15 @@ void AsyncGlobalWorker::worker_loop()
           local_cfg.beams_subsample,
           ang_step,
           local_cfg.n_hypotheses,
-          eff_max_time_ms);
+          bnb_max_time_ms);
+      }
+      if (atlas_soft_fallback.valid) {
+        if (!gres.valid || (gres.timed_out && gres.score < atlas_soft_fallback.score)) {
+          atlas_soft_fallback.expanded_nodes += gres.expanded_nodes;
+          gres = std::move(atlas_soft_fallback);
+        } else {
+          gres.expanded_nodes += atlas_soft_fallback.expanded_nodes;
+        }
       }
     }
     const auto t1 = std::chrono::steady_clock::now();

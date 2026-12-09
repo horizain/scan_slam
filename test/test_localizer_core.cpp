@@ -2633,3 +2633,150 @@ TEST(LocalizerCoreTest, SevereWallContradictionTriggersFastGlobalKidnap)
   EXPECT_GE(kidnap_frame, 0);
   EXPECT_LT(kidnap_frame, 5);  // 第 5 帧（0-indexed 为 4）即触发，早于 8 帧常规异常窗
 }
+
+namespace
+{
+class GlobalGuardStubMatcher : public sloc::Matcher
+{
+public:
+  double score{0.5};
+  double inlier{0.5};
+  sloc::MatchResult match(
+    const sloc::MapField &, const sloc::Pose2 & prior,
+    const sloc::Scan &, const sloc::MatchOptions &) const override
+  {
+    sloc::MatchResult r;
+    r.valid = true;
+    r.pose = prior;
+    r.score = score;
+    r.inlier_ratio = inlier;
+    r.covariance = sloc::Cov3::Identity() * 0.01;
+    return r;
+  }
+};
+}  // namespace
+
+TEST(LocalizerCoreTest, GlobalRecoveryRejectsBelowMinFloorWithoutTimeout)
+{
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<GlobalGuardStubMatcher>();
+  sm->score = 0.48;
+  sm->inlier = 0.44;
+  sloc::Scan dummy;
+  dummy.points.emplace_back(1.0, 0.0);
+
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.min_score = 0.55;
+  cfg.min_inlier_ratio = 0.60;
+  cfg.global_timeout_scans = 2;
+  cfg.anomaly_window = 0;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(sm);
+  core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+  ASSERT_TRUE(core.request_global(true));
+  core.set_global_multi_fn([](const sloc::Scan &) {
+      sloc::GlobalResult g;
+      g.valid = true;
+      g.timed_out = false;
+      g.pose = sloc::Pose2(6.7, -10.6, 1.55);
+      g.score = 0.48;
+      return g;
+    });
+
+  const auto out1 = core.on_scan(dummy);
+  EXPECT_FALSE(out1.accepted);
+  EXPECT_EQ(out1.state, sloc::LocState::GLOBAL);
+  EXPECT_TRUE(core.hypothesis_poses().empty());
+
+  const auto out2 = core.on_scan(dummy);
+  EXPECT_FALSE(out2.accepted);
+  EXPECT_EQ(out2.state, sloc::LocState::LOST);
+  EXPECT_TRUE(out2.diag.global_timeout_lost);
+}
+
+TEST(LocalizerCoreTest, EmptySeededHypothesesStillAdvanceGlobalTimeoutToLost)
+{
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<GlobalGuardStubMatcher>();
+  sm->score = 0.40;
+  sm->inlier = 0.20;
+  sloc::Scan dummy;
+  dummy.points.emplace_back(1.0, 0.0);
+
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.min_score = 0.35;
+  cfg.min_inlier_ratio = 0.45;
+  cfg.hyp_min_score = 0.70;
+  cfg.hyp_min_inlier = 0.65;
+  cfg.global_timeout_scans = 2;
+  cfg.anomaly_window = 0;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(sm);
+  core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+  ASSERT_TRUE(core.request_global(true));
+  core.set_global_multi_fn([](const sloc::Scan &) {
+      sloc::GlobalResult g;
+      g.valid = true;
+      g.timed_out = true;
+      g.pose = sloc::Pose2(6.7, -10.6, 1.55);
+      g.score = 0.40;
+      return g;
+    });
+
+  const auto out1 = core.on_scan(dummy);
+  EXPECT_FALSE(out1.accepted);
+  EXPECT_EQ(out1.state, sloc::LocState::GLOBAL);
+  EXPECT_TRUE(core.hypothesis_poses().empty());
+
+  const auto out2 = core.on_scan(dummy);
+  EXPECT_FALSE(out2.accepted);
+  EXPECT_EQ(out2.state, sloc::LocState::LOST);
+  EXPECT_TRUE(out2.diag.global_timeout_lost);
+}
+
+TEST(LocalizerCoreTest, AtlasBevHypForcesMultiHypothesisConfirmationInsteadOfDirectLock)
+{
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<GlobalGuardStubMatcher>();
+  sm->score = 0.68;
+  sm->inlier = 0.62;
+  sloc::Scan dummy;
+  dummy.points.emplace_back(1.0, 0.0);
+
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.min_score = 0.35;
+  cfg.min_inlier_ratio = 0.45;
+  cfg.hyp_min_score = 0.70;
+  cfg.hyp_min_inlier = 0.65;
+  cfg.anomaly_window = 0;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(sm);
+  core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+  ASSERT_TRUE(core.request_global(true));
+  core.set_global_multi_fn([](const sloc::Scan &) {
+      sloc::GlobalResult g;
+      g.valid = true;
+      g.timed_out = false;
+      g.source = "atlas_bev_hyp";
+      g.pose = sloc::Pose2(6.7, -10.6, 1.55);
+      g.score = 0.68;
+      return g;
+    });
+
+  const auto out = core.on_scan(dummy);
+  EXPECT_FALSE(out.accepted);
+  EXPECT_EQ(out.state, sloc::LocState::GLOBAL);
+  EXPECT_FALSE(core.hypothesis_poses().empty());
+}
