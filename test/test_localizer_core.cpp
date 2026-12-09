@@ -1740,14 +1740,40 @@ TEST(LocalizerCoreTest, EmbeddedVersionStringAndBannerAreWellFormed)
   const std::string ver(sloc::version_string());
   const std::string banner(sloc::version_banner());
   const std::string semver(sloc::semver_string());
+  const std::string branch(sloc::git_branch_string());
+  const std::string commit(sloc::git_commit_string());
+  const std::string btype(sloc::build_type_string());
+  const std::string arch(sloc::target_arch_string());
+  const std::string compiler(sloc::compiler_string());
+  const std::string bdate(sloc::build_date_string());
+  const std::string schemas(sloc::schema_versions_string());
+
   EXPECT_FALSE(semver.empty());
+  EXPECT_FALSE(branch.empty());
+  EXPECT_FALSE(commit.empty());
+  EXPECT_FALSE(btype.empty());
+  EXPECT_FALSE(arch.empty());
+  EXPECT_FALSE(compiler.empty());
+  EXPECT_FALSE(bdate.empty());
+  EXPECT_FALSE(schemas.empty());
+
   EXPECT_NE(ver.find(semver + "+"), std::string::npos);
-  EXPECT_EQ(banner, "scan_localizer_version=" + ver);
+  EXPECT_NE(ver.find("." + commit), std::string::npos);
+  EXPECT_EQ(banner.rfind("@(#)scan_slam_build:", 0u), 0u);
+  EXPECT_NE(banner.find("version=" + semver), std::string::npos);
+  EXPECT_NE(banner.find("branch=" + branch), std::string::npos);
+  EXPECT_NE(banner.find("commit=" + commit), std::string::npos);
+  EXPECT_NE(banner.find("build_type=" + btype), std::string::npos);
+  EXPECT_NE(banner.find("arch=" + arch), std::string::npos);
+  EXPECT_NE(banner.find("compiler=" + compiler), std::string::npos);
+  EXPECT_NE(banner.find("schema=" + schemas), std::string::npos);
   if (sloc::is_dirty_build()) {
     EXPECT_EQ(std::string(sloc::dirty_hash_string()).size(), 7u);
-    EXPECT_NE(ver.find("-dirty."), std::string::npos);
+    EXPECT_NE(ver.find(".dirty."), std::string::npos);
+    EXPECT_NE(banner.find("dirty=dirty."), std::string::npos);
   } else {
     EXPECT_TRUE(std::string(sloc::dirty_hash_string()).empty());
+    EXPECT_NE(banner.find("dirty=clean"), std::string::npos);
   }
 }
 

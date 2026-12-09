@@ -41,6 +41,7 @@
 #include "scan_slam/common/replay_pacer.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
+#include "scan_slam/common/version.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
 #include "scan_slam/mapper/mapper_pipeline.hpp"
 
@@ -779,6 +780,10 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
 
 int main(int argc, char ** argv)
 {
+  if (argc > 1 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
+    std::cout << sloc::version_banner() << "\n";
+    return 0;
+  }
   EvalArgs args;
   if (!parse_args(argc, argv, args)) {
     return 1;

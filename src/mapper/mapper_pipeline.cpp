@@ -24,6 +24,7 @@
 
 #include "scan_slam/common/thread_utils.hpp"
 #include "scan_slam/common/pipeline_ops_helper.hpp"
+#include "scan_slam/common/version.hpp"
 
 namespace sloc
 {
@@ -1042,6 +1043,9 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(5)
         << "{\"ok\":true"
+        << ",\"version\":\"" << json_escape(version_string()) << "\""
+        << ",\"branch\":\"" << json_escape(git_branch_string()) << "\""
+        << ",\"commit\":\"" << json_escape(git_commit_string()) << "\""
         << ",\"pose\":[" << d.pose.x << "," << d.pose.y << "," << d.pose.theta << "]"
         << ",\"num_keyframes\":" << d.num_keyframes
         << ",\"num_finished_submaps\":" << d.num_finished_submaps

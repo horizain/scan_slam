@@ -40,6 +40,12 @@ jobs:
             -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DSCAN_SLAM_WERROR=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/sloc_ci -j"$(nproc)"
           ctest --test-dir /tmp/sloc_ci --output-on-failure
+          VER="$(tr -d '[:space:]' < VERSION)"
+          for bin in scan_slam_benchmark scan_mapper_benchmark scan_mapper_dataset_eval scan_localizer_dataset_eval scan_ssmap_tool sim_map_export; do
+            echo "=== Verify embedded build metadata: ${bin} ==="
+            "/tmp/sloc_ci/${bin}" --version | grep -F "scan_slam_build: version=${VER}"
+            strings "/tmp/sloc_ci/${bin}" | grep -F "scan_slam_build: version=${VER}" | grep -E "branch=[^ ]+ commit=[0-9a-f]{7}"
+          done
 
       - name: Verify blackbox offline inspector & acceptance drill
         run: |

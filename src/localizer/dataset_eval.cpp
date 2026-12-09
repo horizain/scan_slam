@@ -35,6 +35,7 @@
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/replay_pacer.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
+#include "scan_slam/common/version.hpp"
 #include "scan_slam/localizer/localizer_pipeline.hpp"
 
 namespace
@@ -86,6 +87,10 @@ void print_usage(const char * prog)
 
 int main(int argc, char ** argv)
 {
+  if (argc > 1 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
+    std::cout << sloc::version_banner() << "\n";
+    return 0;
+  }
   std::string input_path;
   std::string map_yaml;
   std::string ssmap_path;

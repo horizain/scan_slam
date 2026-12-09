@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "scan_slam/common/map_io.hpp"
+#include "scan_slam/common/version.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
 
 namespace
@@ -143,6 +144,10 @@ int cmd_prune_loop(int argc, char ** argv)
 
 int main(int argc, char ** argv)
 {
+  if (argc > 1 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
+    std::cout << sloc::version_banner() << "\n";
+    return 0;
+  }
   if (argc < 3) {
     print_usage();
     return 2;
