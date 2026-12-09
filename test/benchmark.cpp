@@ -486,7 +486,7 @@ void run_e10_imu(
 int main(int argc, char ** argv)
 {
   if (argc > 1 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
-    std::cout << "scan_localizer " << sloc::version_string() << "\n";
+    std::cout << sloc::version_banner() << "\n";
     return 0;
   }
   const int quick = argc > 1 && std::string(argv[1]) == "--quick" ? 5 : 1;

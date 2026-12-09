@@ -438,12 +438,13 @@ MapperNode::CallbackReturn MapperNode::on_configure(const rclcpp_lifecycle::Stat
 
   RCLCPP_INFO(
     get_logger(),
-    "scan_mapper %s configured (res=%.3fm, submap=%d, imu=%s, async_loop=%s)",
+    "scan_mapper %s configured (res=%.3fm, submap=%d, imu=%s, async_loop=%s) [%s]",
     sloc::version_string(),
     pipe_cfg_.core.submap.resolution,
     pipe_cfg_.core.submap_num_scans,
     pipe_cfg_.core.use_imu ? "on" : "off",
-    pipe_cfg_.core.async_loop_closure ? "on" : "off");
+    pipe_cfg_.core.async_loop_closure ? "on" : "off",
+    sloc::version_banner());
   return CallbackReturn::SUCCESS;
 }
 

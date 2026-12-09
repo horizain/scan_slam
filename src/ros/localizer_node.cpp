@@ -235,8 +235,8 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
   }
 
   RCLCPP_INFO(
-    get_logger(), "configuring scan_localizer %s (matcher=%s)",
-    sloc::version_string(), matcher_name_.c_str());
+    get_logger(), "configuring scan_localizer %s (matcher=%s) [%s]",
+    sloc::version_string(), matcher_name_.c_str(), sloc::version_banner());
   {
     const auto logger = get_logger();
     sloc::set_log_callback(
@@ -1442,6 +1442,15 @@ void LocalizerNode::publishOutputs(
     st.values.push_back(kv);
     kv.key = "version";
     kv.value = sloc::version_string();
+    st.values.push_back(kv);
+    kv.key = "git_branch";
+    kv.value = sloc::git_branch_string();
+    st.values.push_back(kv);
+    kv.key = "git_commit";
+    kv.value = sloc::git_commit_string();
+    st.values.push_back(kv);
+    kv.key = "build_type";
+    kv.value = sloc::build_type_string();
     st.values.push_back(kv);
     kv.key = "map_hash";
     kv.value = snap.map_hash;

@@ -1,9 +1,10 @@
 #!/usr/bin/env sh
 set -eu
 
-VERSION="${1:-1.0.0}"
 ARCH="$(dpkg --print-architecture)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DEFAULT_VERSION="$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION")"
+VERSION="${1:-${DEFAULT_VERSION}}"
 BUILD_DIR="${ROOT_DIR}/_build_deb"
 STAGE_DIR="${BUILD_DIR}/pkg_root"
 OUT_DEB="${ROOT_DIR}/scan-slam-core_${VERSION}_${ARCH}.deb"
@@ -11,6 +12,7 @@ OUT_DEB="${ROOT_DIR}/scan-slam-core_${VERSION}_${ARCH}.deb"
 rm -rf "${BUILD_DIR}"
 cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}/cmake" \
   -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release \
+  -DSLOC_REQUIRE_CLEAN_GIT="${SLOC_REQUIRE_CLEAN_GIT:-OFF}" \
   -DCMAKE_INSTALL_PREFIX=/usr/local
 cmake --build "${BUILD_DIR}/cmake" -j"$(nproc)"
 ctest --test-dir "${BUILD_DIR}/cmake" --output-on-failure

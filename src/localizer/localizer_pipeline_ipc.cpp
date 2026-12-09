@@ -88,7 +88,10 @@ std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
     const Pose2 p = pose();
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(5)
-        << "{\"ok\":true,\"state\":" << static_cast<int>(d.state)
+        << "{\"ok\":true,\"version\":\"" << json_escape(version_string()) << "\""
+        << ",\"branch\":\"" << json_escape(git_branch_string()) << "\""
+        << ",\"commit\":\"" << json_escape(git_commit_string()) << "\""
+        << ",\"state\":" << static_cast<int>(d.state)
         << ",\"pose\":[" << p.x << "," << p.y << "," << p.theta << "]"
         << ",\"fine_on\":" << (d.fine_on ? "true" : "false")
         << ",\"active_zones\":\"" << json_escape(d.active_zones) << "\""

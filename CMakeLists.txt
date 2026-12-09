@@ -1,5 +1,18 @@
 cmake_minimum_required(VERSION 3.16)
-project(scan_slam VERSION 1.0.0)
+
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" SLOC_FULL_SEMVER)
+string(STRIP "${SLOC_FULL_SEMVER}" SLOC_FULL_SEMVER)
+if(SLOC_FULL_SEMVER MATCHES "^([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?$")
+  set(SLOC_NUMERIC_VERSION "${CMAKE_MATCH_1}")
+else()
+  message(FATAL_ERROR "Invalid VERSION format: '${SLOC_FULL_SEMVER}'")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/VERSION"
+  "${CMAKE_CURRENT_SOURCE_DIR}/package.xml"
+)
+
+project(scan_slam VERSION ${SLOC_NUMERIC_VERSION})
 
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 20)
@@ -43,22 +56,45 @@ if(SCAN_SLAM_WERROR)
 endif()
 
 # ============================================================================
-# 构建期自动注入版本号 + Git 短提交号 + 本地脏改动短哈希（仅内容变化时重写）
+# 构建期自动注入版本号 + Git 分支/短提交号 + 脏状态 + 构建指纹（仅变化时重写）
 # ============================================================================
+option(SLOC_REQUIRE_CLEAN_GIT
+  "Fail build if git tree is dirty or unavailable (enable for release builds)" OFF)
+set(SLOC_GIT_BRANCH "" CACHE STRING
+  "Optional override for embedded git branch name (e.g. CI release builds)")
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+  set(SLOC_HAS_ZLIB_FLAG ON)
+else()
+  set(SLOC_HAS_ZLIB_FLAG OFF)
+endif()
+
 set(SLOC_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(SLOC_VERSION_HEADER "${SLOC_GEN_DIR}/scan_slam/version_info.hpp")
-execute_process(
-  COMMAND "${CMAKE_COMMAND}"
-    -DSLOC_PROJECT_VERSION=${PROJECT_VERSION}
-    -DSLOC_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
-    -DSLOC_VERSION_OUTPUT=${SLOC_VERSION_HEADER}
-    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gen_version.cmake"
+set(SLOC_GEN_VERSION_ARGS
+  "-DSLOC_PROJECT_VERSION=${SLOC_FULL_SEMVER}"
+  "-DSLOC_NUMERIC_VERSION=${SLOC_NUMERIC_VERSION}"
+  "-DSLOC_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+  "-DSLOC_VERSION_OUTPUT=${SLOC_VERSION_HEADER}"
+  "-DSLOC_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+  "-DSLOC_TARGET_ARCH=${CMAKE_SYSTEM_PROCESSOR}"
+  "-DSLOC_COMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
+  "-DSLOC_COMPILER_VERSION=${CMAKE_CXX_COMPILER_VERSION}"
+  "-DSLOC_BUILD_ROS=${SLOC_BUILD_ROS}"
+  "-DSLOC_HAS_ZLIB=${SLOC_HAS_ZLIB_FLAG}"
+  "-DSLOC_REQUIRE_CLEAN_GIT=${SLOC_REQUIRE_CLEAN_GIT}"
+  "-DSLOC_GIT_BRANCH_OVERRIDE=${SLOC_GIT_BRANCH}"
 )
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" ${SLOC_GEN_VERSION_ARGS}
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gen_version.cmake"
+  RESULT_VARIABLE _sloc_gen_ver_rc
+)
+if(NOT _sloc_gen_ver_rc EQUAL 0)
+  message(FATAL_ERROR "Failed to generate scan_slam build version metadata")
+endif()
 add_custom_target(scan_slam_gen_version ALL
-  COMMAND "${CMAKE_COMMAND}"
-    -DSLOC_PROJECT_VERSION=${PROJECT_VERSION}
-    -DSLOC_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
-    -DSLOC_VERSION_OUTPUT=${SLOC_VERSION_HEADER}
+  COMMAND "${CMAKE_COMMAND}" ${SLOC_GEN_VERSION_ARGS}
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gen_version.cmake"
   COMMENT "Checking scan_slam build version"
 )
@@ -141,10 +177,13 @@ target_include_directories(scan_slam_core
     ${SLOC_GEN_DIR}
 )
 target_link_libraries(scan_slam_core PUBLIC Eigen3::Eigen Threads::Threads)
-find_package(ZLIB QUIET)
 if(ZLIB_FOUND)
   target_link_libraries(scan_slam_core PRIVATE ZLIB::ZLIB)
   target_compile_definitions(scan_slam_core PRIVATE SLOC_HAS_ZLIB=1)
+endif()
+if(NOT MSVC)
+  # 强制链接器从静态库中保留 version.cpp.o，确保每个二进制均可通过 strings 检索版本横幅
+  target_link_options(scan_slam_core INTERFACE -Wl,-u,sloc_build_info_anchor)
 endif()
 set_property(TARGET scan_slam_core PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_compile_options(scan_slam_core PRIVATE ${SCAN_SLAM_WARN_FLAGS})

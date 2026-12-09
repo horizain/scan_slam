@@ -324,6 +324,10 @@ int main(int argc, char ** argv)
   bool only_m7 = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
+    if (arg == "--version" || arg == "-v") {
+      std::cout << sloc::version_banner() << "\n";
+      return 0;
+    }
     if (arg == "--quick") {quick = true;}
     if (arg == "--only-m7") {only_m7 = true;}
   }

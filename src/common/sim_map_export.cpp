@@ -80,7 +80,7 @@ bool verify_roundtrip(
 int main(int argc, char ** argv)
 {
   if (argc > 1 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
-    std::printf("scan_localizer %s\n", sloc::version_string());
+    std::printf("%s\n", sloc::version_banner());
     return 0;
   }
   const std::string dir = argc > 1 ? argv[1] : "/tmp/maps";
