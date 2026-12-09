@@ -245,20 +245,26 @@ std::vector<BnBNode> build_frontier_seeds(
   return seed_buf;
 }
 
-}  // namespace
+constexpr double kBnbNmsLinM = 0.50;
+constexpr double kBnbNmsAngRad = 0.35;
 
-// ============================================================================
-// GlobalCorrelative —— 分支定界全局搜索（Cartographer MatchFullSubmap 思路）
-//
-// · 金字塔层存滑窗最大值 swmax_ → 对偏移块 [b, b+2^lv) 内任意离散位姿
-//   提供紧致可采纳上界（越界光束按 0 分处理而非剔除整个位姿）；
-// · 优先队列按上界出队，弹出 level-0 节点即精确得分；
-// · 固定容量 top-K + 空间/角度 NMS 维护剪枝下界 worst_kept；
-// · 末端小窗口细修（±2 格 / ±半角步长），产出交给跟踪匹配器。
-// ============================================================================
+struct BnbAngleData
+{
+  std::vector<Eigen::Vector2i> cells;
+  std::vector<std::int32_t> flat_offs;
+  int min_cx{0}, max_cx{0}, min_cy{0}, max_cy{0};
+  int dx_min{0}, dx_max{0}, dy_min{0}, dy_max{0};
+};
+
+struct BnbHyp
+{
+  double score;
+  int dx, dy, aidx;
+};
+
 // 内部全命中无分支 uint8 似然累加 + 部分和上界早停（统一 4 路标量展开：
 // ARM64 Cortex-A72 实测 NEON 缺乏硬件 gather，手写 8 路打包反而慢 ~1.26%）
-static inline std::uint32_t eval_u8_inbounds_early_exit(
+inline std::uint32_t eval_u8_inbounds_early_exit(
   const std::uint8_t * base, const std::int32_t * offs,
   int n, std::uint32_t min_sum_u8)
 {
@@ -281,77 +287,12 @@ static inline std::uint32_t eval_u8_inbounds_early_exit(
   return sum;
 }
 
-GlobalResult global_correlative(
-  const MapField & field, const Scan & scan,
-  int beams_subsample, double ang_step,
-  int n_hypotheses, double max_time_ms,
-  double min_score_floor)
+std::vector<BnbAngleData> build_bnb_angle_tables(
+  const std::vector<Vec2> & sub_pts,
+  int n_ang, double ang_step, double resolution, int width,
+  int free_xmin, int free_xmax, int free_ymin, int free_ymax)
 {
-  const auto t_start = std::chrono::steady_clock::now();
-  const auto elapsed_ms = [&]() {
-      return std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t_start).count();
-    };
-  const bool use_time_budget = std::isfinite(max_time_ms) && max_time_ms > 0.0;
-
-  GlobalResult out;
-  if (!field.valid() || scan.points.empty() ||
-    !std::isfinite(ang_step) || ang_step <= 0.0)
-  {
-    return out;
-  }
-  const auto * grid = &field.grid();
-  const int topk = std::max(1, n_hypotheses);
-  const int W = grid->width, H = grid->height;
-
-    // 收集有限点并降采样（B&B 用粗点集，末端重评分用全点集）
-  std::vector<Vec2> valid_pts;
-  valid_pts.reserve(scan.points.size());
-  for (const auto & pt : scan.points) {
-    if (pt_is_finite(pt)) {valid_pts.push_back(pt);}
-  }
-  if (valid_pts.size() < 5) {return out;}
-
-  std::vector<Vec2> sub_pts;
-  const std::size_t step =
-    static_cast<std::size_t>(std::max(1, beams_subsample));
-  for (std::size_t i = 0; i < valid_pts.size(); i += step) {
-    sub_pts.push_back(valid_pts[i]);
-  }
-  const int n = static_cast<int>(sub_pts.size());
-  if (n < 5) {return out;}
-  // 低差异位反转重排光束顺序：前 16~32 束即均匀覆盖全视场，错误位姿更快触发精确上界早停
-  reorder_beams_bit_reversed(sub_pts);
-  const int K = field.poolLevels() - 1;
-  if (K < 0) {return out;}
-
-    // 直接复用 MapField 预计算的可通行空间包围盒与面积（O(1)，零每帧全图扫描）
-  int free_xmin = W, free_xmax = -1, free_ymin = H, free_ymax = -1;
-  field.freeBounds(free_xmin, free_xmax, free_ymin, free_ymax);
-  const std::size_t free_cells = field.freeCells();
-  if (free_xmin > free_xmax || free_ymin > free_ymax) {
-    return out;
-  }
-
-  constexpr int kMaxNodeIndex = std::numeric_limits<std::int16_t>::max();
-  if (W > kMaxNodeIndex || H > kMaxNodeIndex) {return out;}
-  const double raw_n_ang = std::ceil(kTwoPi / ang_step);
-  if (!std::isfinite(raw_n_ang) || raw_n_ang <= 0.0 ||
-    raw_n_ang > static_cast<double>(kMaxNodeIndex))
-  {
-    return out;
-  }
-  const int n_ang = static_cast<int>(raw_n_ang);
-
-    // 每角度：整数胞元 c_i + 1D 扁平偏移 + 范围包围盒（供内部全命中无分支快路径使用）
-  struct AngData
-  {
-    std::vector<Eigen::Vector2i> cells;
-    std::vector<std::int32_t> flat_offs;
-    int min_cx{0}, max_cx{0}, min_cy{0}, max_cy{0};
-    int dx_min{0}, dx_max{0}, dy_min{0}, dy_max{0};
-  };
-  std::vector<AngData> ang(static_cast<std::size_t>(n_ang));
+  std::vector<BnbAngleData> ang(static_cast<std::size_t>(n_ang));
   for (int a = 0; a < n_ang; ++a) {
     const double th = a * ang_step;
     const double cc = std::cos(th), ss = std::sin(th);
@@ -360,12 +301,10 @@ GlobalResult global_correlative(
     A.flat_offs.reserve(sub_pts.size());
     bool first_pt = true;
     for (const auto & pt : sub_pts) {
-      const int cx = static_cast<int>(std::lround(
-          (cc * pt.x() - ss * pt.y()) / grid->resolution));
-      const int cy = static_cast<int>(std::lround(
-          (ss * pt.x() + cc * pt.y()) / grid->resolution));
+      const int cx = static_cast<int>(std::lround((cc * pt.x() - ss * pt.y()) / resolution));
+      const int cy = static_cast<int>(std::lround((ss * pt.x() + cc * pt.y()) / resolution));
       A.cells.push_back({cx, cy});
-      A.flat_offs.push_back(static_cast<std::int32_t>(cy * W + cx));
+      A.flat_offs.push_back(static_cast<std::int32_t>(cy * width + cx));
       if (first_pt) {
         A.min_cx = A.max_cx = cx;
         A.min_cy = A.max_cy = cy;
@@ -382,298 +321,198 @@ GlobalResult global_correlative(
     A.dy_min = free_ymin;
     A.dy_max = free_ymax;
   }
+  return ang;
+}
 
-  const double inv_n255 = 1.0 / (255.0 * static_cast<double>(n));
-
-    // 块上界打分：优先走 uint8 量化金字塔 + 内部无分支快路径 + 部分和早停
-  auto eval_block_bound = [&](int level, int bx, int by, const AngData & A, double min_bound)
+// 块上界打分：优先走 uint8 量化金字塔 + 内部无分支快路径 + 部分和早停
+inline double eval_bnb_block_bound(
+  const MapField & field, int W, int H, int n, double inv_n255,
+  int level, int bx, int by, const BnbAngleData & A, double min_bound)
+{
+  const std::uint8_t * plane = field.poolDataU8(level);
+  const std::uint32_t min_sum_u8 = (min_bound > 0.0) ?
+    static_cast<std::uint32_t>(std::floor(min_bound * 255.0 * static_cast<double>(n))) : 0u;
+  if (plane != nullptr) {
+    if (bx + A.min_cx >= 0 && bx + A.max_cx < W &&
+      by + A.min_cy >= 0 && by + A.max_cy < H)
     {
-      const std::uint8_t * plane = field.poolDataU8(level);
-      const std::uint32_t min_sum_u8 = (min_bound > 0.0) ?
-        static_cast<std::uint32_t>(std::floor(min_bound * 255.0 * static_cast<double>(n))) : 0u;
-      if (plane != nullptr) {
-        if (bx + A.min_cx >= 0 && bx + A.max_cx < W &&
-          by + A.min_cy >= 0 && by + A.max_cy < H)
-        {
-          const std::uint8_t * base =
-            plane + static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
-            static_cast<std::size_t>(bx);
-          const std::uint32_t sum = eval_u8_inbounds_early_exit(
-            base, A.flat_offs.data(), n, min_sum_u8);
-          return static_cast<double>(sum) * inv_n255;
-        }
-        const int span = 1 << level;
-        const std::uint8_t * base =
-          plane + static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
-          static_cast<std::size_t>(bx);
-        const auto * cells_ptr = A.cells.data();
-        const auto * offs_ptr = A.flat_offs.data();
-        std::uint32_t sum = 0u;
-        for (int i = 0; i < n; ++i) {
-          const int px = cells_ptr[i].x() + bx;
-          const int py = cells_ptr[i].y() + by;
-          if (static_cast<unsigned>(px) < static_cast<unsigned>(W) &&
-            static_cast<unsigned>(py) < static_cast<unsigned>(H))
-          {
-            sum += static_cast<std::uint32_t>(base[offs_ptr[i]]);
-          } else if (px < W && px + span > 0 && py < H && py + span > 0) {
-            const int cx = std::max(px, 0);
-            const int cy = std::max(py, 0);
-            sum += static_cast<std::uint32_t>(
-              plane[static_cast<std::size_t>(cy) * static_cast<std::size_t>(W) +
-              static_cast<std::size_t>(cx)]);
-          }
-          if (((i + 1) & 7) == 0 && min_sum_u8 > 0u) {
-            if (sum + static_cast<std::uint32_t>(n - 1 - i) * 255u <= min_sum_u8) {
-              return 0.0;
-            }
-          }
-        }
-        return static_cast<double>(sum) * inv_n255;
-      }
-
-      const int span = 1 << level;
-      double sc = 0.0;
-      for (const auto & c : A.cells) {
-        const int px = c.x() + bx;
-        const int py = c.y() + by;
-        if (px >= W || px + span <= 0 || py >= H || py + span <= 0) {
-          continue;
-        }
-        sc += field.poolScore(level, std::max(px, 0), std::max(py, 0));
-      }
-      return sc / n;
-    };
-
-  using Node = BnBNode;
-  bool timed_out = false;
-  const std::vector<float> ang_ori_scores =
-    compute_angle_orientation_scores(field, valid_pts, n_ang, ang_step);
-  const double score_floor =
-    std::clamp(std::isfinite(min_score_floor) ? min_score_floor : 0.0, 0.0, 0.99);
-  const double seed_floor = std::max(0.05, score_floor);
-  std::vector<Node> stack = build_frontier_seeds(
-    field, K, n_ang, free_xmin, free_xmax, free_ymin, free_ymax,
-    ang, ang_ori_scores, eval_block_bound, seed_floor,
-    use_time_budget, max_time_ms, elapsed_ms, timed_out);
-  if (stack.empty()) {
-    out.timed_out = timed_out;
-    return out;
-  }
-
-    // NMS 判定阈值（用于区分多峰假设，防止同一峰相邻像素占满 top-K）
-  constexpr double kNmsLinM = 0.50;
-  constexpr double kNmsAngRad = 0.35;
-    // 空间+航向分桶配额：单桶硬封顶 2，桶尺度随可通行面积、地图跨度与射程 p90 自适应放大，
-    // 防止 200m 长走廊/大厂房下局部高分区域吞掉 top-K 全局配额并过早抬高剪枝下界。
-  const double r_p90 = compute_range_p90(valid_pts);
-  const double free_area_m2 =
-    static_cast<double>(free_cells) * grid->resolution * grid->resolution;
-  const double free_diag_m = std::hypot(
-    static_cast<double>(free_xmax - free_xmin + 1) * grid->resolution,
-    static_cast<double>(free_ymax - free_ymin + 1) * grid->resolution);
-  const double denom_slots = static_cast<double>(std::max(4, topk));
-  const double area_bucket = 0.6 * std::sqrt(std::max(0.0, free_area_m2) / denom_slots);
-  const double span_bucket = 0.75 * free_diag_m / denom_slots;
-  const double range_bucket = 0.35 * r_p90;
-  const double bucket_size_m = std::min(
-    std::clamp(std::max({2.50, area_bucket, span_bucket, range_bucket}), 2.50, 20.0),
-    std::max(1.25, 0.08 * free_diag_m));
-  constexpr int kAngBuckets = 4;
-  const int max_per_bucket = std::min(topk, 2);
-
-  struct Hyp { double score; int dx, dy, aidx; };
-  std::vector<Hyp> hyps;
-  hyps.reserve(static_cast<std::size_t>(topk));
-  double worst_kept = score_floor;
-
-  auto same_mode = [&](const Hyp & a, const Hyp & b)
-    {
-      const double dist_m = std::hypot(
-        (a.dx - b.dx) * grid->resolution,
-        (a.dy - b.dy) * grid->resolution);
-      const double dang = std::abs(wrap_angle((a.aidx - b.aidx) * ang_step));
-      return dist_m < kNmsLinM && dang < kNmsAngRad;
-    };
-
-  auto same_bucket = [&](const Hyp & a, const Hyp & b)
-    {
-      const double dx_m = std::abs(a.dx - b.dx) * grid->resolution;
-      const double dy_m = std::abs(a.dy - b.dy) * grid->resolution;
-      if (dx_m >= bucket_size_m || dy_m >= bucket_size_m) {return false;}
-      const double dang = std::abs(wrap_angle((a.aidx - b.aidx) * ang_step));
-      return dang < (kPi / kAngBuckets);
-    };
-
-  auto update_bounds = [&]()
-    {
-      double w = hyps.empty() ? 0.0 : hyps[0].score;
-      double b = 0.0;
-      for (const auto & h : hyps) {
-        w = std::min(w, h.score);
-        b = std::max(b, h.score);
-      }
-      const double rel_floor = (b > 0.35) ? (b - 0.15) : 0.0;
-      if (static_cast<int>(hyps.size()) < topk) {
-        worst_kept = std::max(score_floor, rel_floor);
-      } else {
-        worst_kept = std::max({score_floor, w, rel_floor});
-      }
-    };
-
-    // 接受叶节点候选并维护 top-K + 分桶 NMS 下界
-  auto try_insert_leaf = [&](double sc, int bx, int by, int aidx)
-    {
-      if (sc <= 0.10 || sc <= worst_kept) {return;}
-      const Hyp cand{sc, bx, by, aidx};
-      bool merged = false;
-      for (auto & h : hyps) {
-        if (same_mode(h, cand)) {
-          if (cand.score > h.score) {h = cand;}
-          merged = true;
-          break;
-        }
-      }
-      if (!merged) {
-        int bucket_cnt = 0;
-        int worst_in_bucket = -1;
-        for (std::size_t hi = 0; hi < hyps.size(); ++hi) {
-          if (same_bucket(hyps[hi], cand)) {
-            ++bucket_cnt;
-            if (worst_in_bucket < 0 ||
-              hyps[hi].score < hyps[static_cast<std::size_t>(worst_in_bucket)].score)
-            {
-              worst_in_bucket = static_cast<int>(hi);
-            }
-          }
-        }
-        if (bucket_cnt >= max_per_bucket && worst_in_bucket >= 0) {
-          auto & wb = hyps[static_cast<std::size_t>(worst_in_bucket)];
-          if (cand.score > wb.score) {
-            wb = cand;
-          }
-        } else if (static_cast<int>(hyps.size()) < topk) {
-          hyps.push_back(cand);
-        } else {
-          auto worst_it = std::min_element(
-            hyps.begin(), hyps.end(),
-            [](const Hyp & a, const Hyp & b) {return a.score < b.score;});
-          if (cand.score > worst_it->score) {
-            *worst_it = cand;
-          }
-        }
-      }
-      update_bounds();
-    };
-
-    // 有序深度优先分支定界（零堆开销、强缓存局部性、紧预算下极早直达 L0）
-  std::int64_t expanded = 0;
-  std::int64_t next_time_check = 2048;
-
-  stack.reserve(stack.size() + 64u);
-
-  while (!stack.empty()) {
-    const Node nd = stack.back();
-    stack.pop_back();
-    if (static_cast<double>(nd.bound) <= worst_kept) {
-      continue;
+      const std::uint8_t * base =
+        plane + static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
+        static_cast<std::size_t>(bx);
+      const std::uint32_t sum = eval_u8_inbounds_early_exit(
+        base, A.flat_offs.data(), n, min_sum_u8);
+      return static_cast<double>(sum) * inv_n255;
     }
-    const auto & A = ang[static_cast<std::size_t>(nd.aidx)];
-    if (nd.level == 0) {
-      const int bx = nd.bx;
-      const int by = nd.by;
-      if (bx >= A.dx_min && bx <= A.dx_max && by >= A.dy_min && by <= A.dy_max) {
-        const int8_t origin_cell = grid->cells[
-          static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
-          static_cast<std::size_t>(bx)];
-        if (origin_cell >= 0 && origin_cell <= 65) {
-          try_insert_leaf(static_cast<double>(nd.bound), bx, by, nd.aidx);
-        }
-      }
-      continue;
-    }
-
-    const int child_level = static_cast<int>(nd.level) - 1;
-    const int h = 1 << child_level;
-    const double min_thr = std::max(child_level == 0 ? 0.10 : 0.05, worst_kept);
-    if (child_level == 0) {
-      for (int dy = 0; dy < 2; ++dy) {
-        const int by = static_cast<int>(nd.by) + dy * h;
-        if (by > A.dy_max || by + h - 1 < A.dy_min) {continue;}
-        for (int dx = 0; dx < 2; ++dx) {
-          const int bx = static_cast<int>(nd.bx) + dx * h;
-          if (bx > A.dx_max || bx + h - 1 < A.dx_min) {continue;}
-          const int8_t origin_cell = grid->cells[
-            static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
-            static_cast<std::size_t>(bx)];
-          if (origin_cell < 0 || origin_cell > 65) {continue;}
-          const double sc = eval_block_bound(0, bx, by, A, std::max(0.10, worst_kept));
-          ++expanded;
-          if (sc > 0.10 && sc > worst_kept) {
-            try_insert_leaf(sc, bx, by, nd.aidx);
-          }
-        }
-      }
-    } else {
-      Node children[4];
-      int nc = 0;
-      for (int dy = 0; dy < 2; ++dy) {
-        const int by = static_cast<int>(nd.by) + dy * h;
-        if (by > A.dy_max || by + h - 1 < A.dy_min) {continue;}
-        for (int dx = 0; dx < 2; ++dx) {
-          const int bx = static_cast<int>(nd.bx) + dx * h;
-          if (bx > A.dx_max || bx + h - 1 < A.dx_min) {continue;}
-          if (!field.hasFreeInBlock(bx, by, h)) {continue;}
-          const double sc = eval_block_bound(child_level, bx, by, A, min_thr);
-          ++expanded;
-          if (sc > 0.05 && sc > worst_kept) {
-            children[nc++] = {
-              static_cast<float>(sc),
-              static_cast<std::int16_t>(bx),
-              static_cast<std::int16_t>(by),
-              nd.aidx,
-              static_cast<std::uint8_t>(child_level)};
-          }
-        }
-      }
-      // 4 子块按上界升序入栈，保证栈顶优先展开最高上界子块
-      for (int i = 1; i < nc; ++i) {
-        const Node key = children[i];
-        int j = i - 1;
-        while (j >= 0 && children[j].bound > key.bound) {
-          children[j + 1] = children[j];
-          --j;
-        }
-        children[j + 1] = key;
-      }
-      for (int i = 0; i < nc; ++i) {
-        stack.push_back(children[i]);
-      }
-    }
-
-    if (use_time_budget && expanded >= next_time_check) {
-      next_time_check = expanded + 2048;
-      const double el = elapsed_ms();
-      const double refine_reserve_cap_ms = std::max(0.0, 0.25 * max_time_ms);
-      const double refine_reserve_ms = std::clamp(
-        25.0 * static_cast<double>(hyps.size()),
-        std::min(60.0, refine_reserve_cap_ms),
-        refine_reserve_cap_ms);
-      const double coarse_limit_ms = std::max(0.0, max_time_ms - refine_reserve_ms);
-      if ((!hyps.empty() && el >= coarse_limit_ms) ||
-        el >= max_time_ms)
+    const int span = 1 << level;
+    const std::uint8_t * base =
+      plane + static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
+      static_cast<std::size_t>(bx);
+    const auto * cells_ptr = A.cells.data();
+    const auto * offs_ptr = A.flat_offs.data();
+    std::uint32_t sum = 0u;
+    for (int i = 0; i < n; ++i) {
+      const int px = cells_ptr[i].x() + bx;
+      const int py = cells_ptr[i].y() + by;
+      if (static_cast<unsigned>(px) < static_cast<unsigned>(W) &&
+        static_cast<unsigned>(py) < static_cast<unsigned>(H))
       {
-        timed_out = true;
-        break;  // 墙钟熔断：按候选数动态预留精修时间，避免大预算过早截断粗搜索
+        sum += static_cast<std::uint32_t>(base[offs_ptr[i]]);
+      } else if (px < W && px + span > 0 && py < H && py + span > 0) {
+        const int cx = std::max(px, 0);
+        const int cy = std::max(py, 0);
+        sum += static_cast<std::uint32_t>(
+          plane[static_cast<std::size_t>(cy) * static_cast<std::size_t>(W) +
+          static_cast<std::size_t>(cx)]);
+      }
+      if (((i + 1) & 7) == 0 && min_sum_u8 > 0u) {
+        if (sum + static_cast<std::uint32_t>(n - 1 - i) * 255u <= min_sum_u8) {
+          return 0.0;
+        }
       }
     }
-    if (expanded > 30000000LL) {break;}        // 防御性上限
+    return static_cast<double>(sum) * inv_n255;
   }
-  out.timed_out = timed_out;
-  out.expanded_nodes = expanded;
-  if (hyps.empty()) {return out;}
 
-    // 每个假设：连续小窗口细修 + GN 亚像素抛光 + 全点集重评分
+  const int span = 1 << level;
+  double sc = 0.0;
+  for (const auto & c : A.cells) {
+    const int px = c.x() + bx;
+    const int py = c.y() + by;
+    if (px >= W || px + span <= 0 || py >= H || py + span <= 0) {
+      continue;
+    }
+    sc += field.poolScore(level, std::max(px, 0), std::max(py, 0));
+  }
+  return sc / n;
+}
+
+// 维护 top-K 叶节点候选、空间+航向分桶配额 NMS 与剪枝下界 worst_kept
+class BnbHypothesisPool
+{
+public:
+  BnbHypothesisPool(
+    int topk, double score_floor, double resolution, double ang_step,
+    double bucket_size_m)
+  : topk_(topk),
+    score_floor_(score_floor),
+    resolution_(resolution),
+    ang_step_(ang_step),
+    bucket_size_m_(bucket_size_m),
+    max_per_bucket_(std::min(topk, 2)),
+    worst_kept_(score_floor)
+  {
+    hyps_.reserve(static_cast<std::size_t>(topk));
+  }
+
+  double worstKept() const {return worst_kept_;}
+  bool empty() const {return hyps_.empty();}
+  std::size_t size() const {return hyps_.size();}
+  std::vector<BnbHyp> & hyps() {return hyps_;}
+
+  void tryInsertLeaf(double sc, int bx, int by, int aidx)
+  {
+    if (sc <= 0.10 || sc <= worst_kept_) {return;}
+    const BnbHyp cand{sc, bx, by, aidx};
+    bool merged = false;
+    for (auto & h : hyps_) {
+      if (sameMode(h, cand)) {
+        if (cand.score > h.score) {h = cand;}
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      int bucket_cnt = 0;
+      int worst_in_bucket = -1;
+      for (std::size_t hi = 0; hi < hyps_.size(); ++hi) {
+        if (sameBucket(hyps_[hi], cand)) {
+          ++bucket_cnt;
+          if (worst_in_bucket < 0 ||
+            hyps_[hi].score < hyps_[static_cast<std::size_t>(worst_in_bucket)].score)
+          {
+            worst_in_bucket = static_cast<int>(hi);
+          }
+        }
+      }
+      if (bucket_cnt >= max_per_bucket_ && worst_in_bucket >= 0) {
+        auto & wb = hyps_[static_cast<std::size_t>(worst_in_bucket)];
+        if (cand.score > wb.score) {
+          wb = cand;
+        }
+      } else if (static_cast<int>(hyps_.size()) < topk_) {
+        hyps_.push_back(cand);
+      } else {
+        auto worst_it = std::min_element(
+          hyps_.begin(), hyps_.end(),
+          [](const BnbHyp & a, const BnbHyp & b) {return a.score < b.score;});
+        if (cand.score > worst_it->score) {
+          *worst_it = cand;
+        }
+      }
+    }
+    updateBounds();
+  }
+
+private:
+  bool sameMode(const BnbHyp & a, const BnbHyp & b) const
+  {
+    const double dist_m = std::hypot(
+      (a.dx - b.dx) * resolution_, (a.dy - b.dy) * resolution_);
+    const double dang = std::abs(wrap_angle((a.aidx - b.aidx) * ang_step_));
+    return dist_m < kBnbNmsLinM && dang < kBnbNmsAngRad;
+  }
+
+  bool sameBucket(const BnbHyp & a, const BnbHyp & b) const
+  {
+    const double dx_m = std::abs(a.dx - b.dx) * resolution_;
+    const double dy_m = std::abs(a.dy - b.dy) * resolution_;
+    if (dx_m >= bucket_size_m_ || dy_m >= bucket_size_m_) {return false;}
+    const double dang = std::abs(wrap_angle((a.aidx - b.aidx) * ang_step_));
+    constexpr int kAngBuckets = 4;
+    return dang < (kPi / kAngBuckets);
+  }
+
+  void updateBounds()
+  {
+    double w = hyps_.empty() ? 0.0 : hyps_[0].score;
+    double b = 0.0;
+    for (const auto & h : hyps_) {
+      w = std::min(w, h.score);
+      b = std::max(b, h.score);
+    }
+    const double rel_floor = (b > 0.35) ? (b - 0.15) : 0.0;
+    if (static_cast<int>(hyps_.size()) < topk_) {
+      worst_kept_ = std::max(score_floor_, rel_floor);
+    } else {
+      worst_kept_ = std::max({score_floor_, w, rel_floor});
+    }
+  }
+
+  int topk_;
+  double score_floor_;
+  double resolution_;
+  double ang_step_;
+  double bucket_size_m_;
+  int max_per_bucket_;
+  double worst_kept_;
+  std::vector<BnbHyp> hyps_;
+};
+
+// 每个假设：连续小窗口细修 + GN 亚像素抛光 + 全点集重评分 + 最终 NMS 去重
+template<typename ElapsedFn>
+void refine_and_dedup_bnb_hypotheses(
+  const MapField & field,
+  const OccupancyGrid & grid,
+  const Scan & scan,
+  const std::vector<Vec2> & valid_pts,
+  double ang_step,
+  int topk,
+  bool use_time_budget,
+  double max_time_ms,
+  ElapsedFn && elapsed_ms,
+  std::vector<BnbHyp> & hyps,
+  GlobalResult & out)
+{
   struct Refined { double score; Pose2 pose; };
   std::vector<Refined> refined;
   refined.reserve(hyps.size());
@@ -681,11 +520,15 @@ GlobalResult global_correlative(
   rot_pts.reserve(valid_pts.size());
   // 按粗分降序排列，确保时间熔断触发时优先精修最高分候选
   std::sort(hyps.begin(), hyps.end(),
-    [](const Hyp & a, const Hyp & b) {return a.score > b.score;});
+    [](const BnbHyp & a, const BnbHyp & b) {return a.score > b.score;});
   const std::size_t min_polish = std::min<std::size_t>(hyps.size(), 6u);
   FieldGnMatcher gn_refiner;
   MatchOptions gn_opt;
   gn_opt.max_iterations = 10;
+  const double inv_res = 1.0 / grid.resolution;
+  const double n_valid_d = static_cast<double>(valid_pts.size());
+  const std::size_t n_valid = valid_pts.size();
+
   for (std::size_t hi = 0; hi < hyps.size(); ++hi) {
     if (use_time_budget && hi >= 1u && elapsed_ms() >= max_time_ms) {
       out.timed_out = true;
@@ -697,14 +540,11 @@ GlobalResult global_correlative(
     }
     const auto & hyp = hyps[hi];
     const double th0 = hyp.aidx * ang_step;
-    const Eigen::Vector2d w0 = grid->gridToWorld(hyp.dx, hyp.dy);
+    const Eigen::Vector2d w0 = grid.gridToWorld(hyp.dx, hyp.dy);
     double best_sc = -1.0;
     double bx = w0.x(), by = w0.y(), bth = wrap_angle(th0);
-    const double inv_res = 1.0 / grid->resolution;
-    const double g0x = (w0.x() - grid->origin_x) * inv_res - 0.5;
-    const double g0y = (w0.y() - grid->origin_y) * inv_res - 0.5;
-    const double n_valid_d = static_cast<double>(valid_pts.size());
-    const std::size_t n_valid = valid_pts.size();
+    const double g0x = (w0.x() - grid.origin_x) * inv_res - 0.5;
+    const double g0y = (w0.y() - grid.origin_y) * inv_res - 0.5;
     for (int dth = -4; dth <= 4; ++dth) {
       const double th = wrap_angle(th0 + dth * ang_step / 8.0);
       const double cc = std::cos(th) * inv_res;
@@ -735,8 +575,8 @@ GlobalResult global_correlative(
             const double sc = sc_sum / n_valid_d;
             if (sc > best_sc) {
               best_sc = sc;
-              bx = w0.x() + dx_d * grid->resolution;
-              by = w0.y() + dy_d * grid->resolution;
+              bx = w0.x() + dx_d * grid.resolution;
+              by = w0.y() + dy_d * grid.resolution;
               bth = th;
             }
           }
@@ -755,20 +595,16 @@ GlobalResult global_correlative(
     refined.push_back({best_sc, {bx, by, bth}});
   }
   std::sort(refined.begin(), refined.end(),
-    [](const Refined & a, const Refined & b) {
-      return a.score > b.score;
-    });
+    [](const Refined & a, const Refined & b) {return a.score > b.score;});
 
-    // 精修后最终 NMS 去重，保证 alternates 满足最小间距且总数 <= topk
   std::vector<Refined> dedup;
   dedup.reserve(static_cast<std::size_t>(topk));
   for (const auto & r : refined) {
     bool dup = false;
     for (const auto & kept : dedup) {
-      const double dist_m = std::hypot(
-        r.pose.x - kept.pose.x, r.pose.y - kept.pose.y);
+      const double dist_m = std::hypot(r.pose.x - kept.pose.x, r.pose.y - kept.pose.y);
       const double dang = std::abs(wrap_angle(r.pose.theta - kept.pose.theta));
-      if (dist_m < kNmsLinM && dang < kNmsAngRad) {
+      if (dist_m < kBnbNmsLinM && dang < kBnbNmsAngRad) {
         dup = true;
         break;
       }
@@ -778,7 +614,7 @@ GlobalResult global_correlative(
       if (static_cast<int>(dedup.size()) >= topk) {break;}
     }
   }
-  if (dedup.empty()) {return out;}
+  if (dedup.empty()) {return;}
 
   out.pose = dedup[0].pose;
   out.score = dedup[0].score;
@@ -789,6 +625,224 @@ GlobalResult global_correlative(
   if (out.valid) {
     out.source = "bnb";
   }
+}
+
+}  // namespace
+
+// ============================================================================
+// GlobalCorrelative —— 分支定界全局搜索（Cartographer MatchFullSubmap 思路）
+//
+// · 金字塔层存滑窗最大值 swmax_ → 对偏移块 [b, b+2^lv) 内任意离散位姿
+//   提供紧致可采纳上界（越界光束按 0 分处理而非剔除整个位姿）；
+// · 优先队列按上界出队，弹出 level-0 节点即精确得分；
+// · 固定容量 top-K + 空间/角度 NMS 维护剪枝下界 worst_kept；
+// · 末端小窗口细修（±2 格 / ±半角步长），产出交给跟踪匹配器。
+// ============================================================================
+GlobalResult global_correlative(
+  const MapField & field, const Scan & scan,
+  int beams_subsample, double ang_step,
+  int n_hypotheses, double max_time_ms,
+  double min_score_floor)
+{
+  const auto t_start = std::chrono::steady_clock::now();
+  const auto elapsed_ms = [&]() {
+      return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_start).count();
+    };
+  const bool use_time_budget = std::isfinite(max_time_ms) && max_time_ms > 0.0;
+
+  GlobalResult out;
+  if (!field.valid() || scan.points.empty() ||
+    !std::isfinite(ang_step) || ang_step <= 0.0)
+  {
+    return out;
+  }
+  const auto * grid = &field.grid();
+  const int topk = std::max(1, n_hypotheses);
+  const int W = grid->width, H = grid->height;
+
+  // 收集有限点并降采样（B&B 用粗点集，末端重评分用全点集）
+  std::vector<Vec2> valid_pts;
+  valid_pts.reserve(scan.points.size());
+  for (const auto & pt : scan.points) {
+    if (pt_is_finite(pt)) {valid_pts.push_back(pt);}
+  }
+  if (valid_pts.size() < 5) {return out;}
+
+  std::vector<Vec2> sub_pts;
+  const std::size_t step = static_cast<std::size_t>(std::max(1, beams_subsample));
+  for (std::size_t i = 0; i < valid_pts.size(); i += step) {
+    sub_pts.push_back(valid_pts[i]);
+  }
+  const int n = static_cast<int>(sub_pts.size());
+  if (n < 5) {return out;}
+  // 低差异位反转重排光束顺序：前 16~32 束即均匀覆盖全视场，错误位姿更快触发精确上界早停
+  reorder_beams_bit_reversed(sub_pts);
+  const int K = field.poolLevels() - 1;
+  if (K < 0) {return out;}
+
+  int free_xmin = W, free_xmax = -1, free_ymin = H, free_ymax = -1;
+  field.freeBounds(free_xmin, free_xmax, free_ymin, free_ymax);
+  const std::size_t free_cells = field.freeCells();
+  if (free_xmin > free_xmax || free_ymin > free_ymax) {return out;}
+
+  constexpr int kMaxNodeIndex = std::numeric_limits<std::int16_t>::max();
+  if (W > kMaxNodeIndex || H > kMaxNodeIndex) {return out;}
+  const double raw_n_ang = std::ceil(kTwoPi / ang_step);
+  if (!std::isfinite(raw_n_ang) || raw_n_ang <= 0.0 ||
+    raw_n_ang > static_cast<double>(kMaxNodeIndex))
+  {
+    return out;
+  }
+  const int n_ang = static_cast<int>(raw_n_ang);
+
+  const std::vector<BnbAngleData> ang = build_bnb_angle_tables(
+    sub_pts, n_ang, ang_step, grid->resolution, W,
+    free_xmin, free_xmax, free_ymin, free_ymax);
+  const double inv_n255 = 1.0 / (255.0 * static_cast<double>(n));
+  auto eval_block_bound = [&](int level, int bx, int by, const BnbAngleData & A, double min_bound) {
+      return eval_bnb_block_bound(field, W, H, n, inv_n255, level, bx, by, A, min_bound);
+    };
+
+  bool timed_out = false;
+  const std::vector<float> ang_ori_scores =
+    compute_angle_orientation_scores(field, valid_pts, n_ang, ang_step);
+  const double score_floor =
+    std::clamp(std::isfinite(min_score_floor) ? min_score_floor : 0.0, 0.0, 0.99);
+  const double seed_floor = std::max(0.05, score_floor);
+  std::vector<BnBNode> stack = build_frontier_seeds(
+    field, K, n_ang, free_xmin, free_xmax, free_ymin, free_ymax,
+    ang, ang_ori_scores, eval_block_bound, seed_floor,
+    use_time_budget, max_time_ms, elapsed_ms, timed_out);
+  if (stack.empty()) {
+    out.timed_out = timed_out;
+    return out;
+  }
+
+  // 空间+航向分桶配额：单桶硬封顶 2，桶尺度随可通行面积、地图跨度与射程 p90 自适应放大
+  const double r_p90 = compute_range_p90(valid_pts);
+  const double free_area_m2 =
+    static_cast<double>(free_cells) * grid->resolution * grid->resolution;
+  const double free_diag_m = std::hypot(
+    static_cast<double>(free_xmax - free_xmin + 1) * grid->resolution,
+    static_cast<double>(free_ymax - free_ymin + 1) * grid->resolution);
+  const double denom_slots = static_cast<double>(std::max(4, topk));
+  const double area_bucket = 0.6 * std::sqrt(std::max(0.0, free_area_m2) / denom_slots);
+  const double span_bucket = 0.75 * free_diag_m / denom_slots;
+  const double range_bucket = 0.35 * r_p90;
+  const double bucket_size_m = std::min(
+    std::clamp(std::max({2.50, area_bucket, span_bucket, range_bucket}), 2.50, 20.0),
+    std::max(1.25, 0.08 * free_diag_m));
+
+  BnbHypothesisPool pool(topk, score_floor, grid->resolution, ang_step, bucket_size_m);
+
+  // 有序深度优先分支定界（零堆开销、强缓存局部性、紧预算下极早直达 L0）
+  std::int64_t expanded = 0;
+  std::int64_t next_time_check = 2048;
+  stack.reserve(stack.size() + 64u);
+
+  while (!stack.empty()) {
+    const BnBNode nd = stack.back();
+    stack.pop_back();
+    if (static_cast<double>(nd.bound) <= pool.worstKept()) {
+      continue;
+    }
+    const auto & A = ang[static_cast<std::size_t>(nd.aidx)];
+    if (nd.level == 0) {
+      const int bx = nd.bx;
+      const int by = nd.by;
+      if (bx >= A.dx_min && bx <= A.dx_max && by >= A.dy_min && by <= A.dy_max) {
+        const int8_t origin_cell = grid->cells[
+          static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
+          static_cast<std::size_t>(bx)];
+        if (origin_cell >= 0 && origin_cell <= 65) {
+          pool.tryInsertLeaf(static_cast<double>(nd.bound), bx, by, nd.aidx);
+        }
+      }
+      continue;
+    }
+
+    const int child_level = static_cast<int>(nd.level) - 1;
+    const int h = 1 << child_level;
+    const double min_thr = std::max(child_level == 0 ? 0.10 : 0.05, pool.worstKept());
+    if (child_level == 0) {
+      for (int dy = 0; dy < 2; ++dy) {
+        const int by = static_cast<int>(nd.by) + dy * h;
+        if (by > A.dy_max || by + h - 1 < A.dy_min) {continue;}
+        for (int dx = 0; dx < 2; ++dx) {
+          const int bx = static_cast<int>(nd.bx) + dx * h;
+          if (bx > A.dx_max || bx + h - 1 < A.dx_min) {continue;}
+          const int8_t origin_cell = grid->cells[
+            static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
+            static_cast<std::size_t>(bx)];
+          if (origin_cell < 0 || origin_cell > 65) {continue;}
+          const double sc = eval_block_bound(0, bx, by, A, std::max(0.10, pool.worstKept()));
+          ++expanded;
+          if (sc > 0.10 && sc > pool.worstKept()) {
+            pool.tryInsertLeaf(sc, bx, by, nd.aidx);
+          }
+        }
+      }
+    } else {
+      BnBNode children[4];
+      int nc = 0;
+      for (int dy = 0; dy < 2; ++dy) {
+        const int by = static_cast<int>(nd.by) + dy * h;
+        if (by > A.dy_max || by + h - 1 < A.dy_min) {continue;}
+        for (int dx = 0; dx < 2; ++dx) {
+          const int bx = static_cast<int>(nd.bx) + dx * h;
+          if (bx > A.dx_max || bx + h - 1 < A.dx_min) {continue;}
+          if (!field.hasFreeInBlock(bx, by, h)) {continue;}
+          const double sc = eval_block_bound(child_level, bx, by, A, min_thr);
+          ++expanded;
+          if (sc > 0.05 && sc > pool.worstKept()) {
+            children[nc++] = {
+              static_cast<float>(sc),
+              static_cast<std::int16_t>(bx),
+              static_cast<std::int16_t>(by),
+              nd.aidx,
+              static_cast<std::uint8_t>(child_level)};
+          }
+        }
+      }
+      // 4 子块按上界升序入栈，保证栈顶优先展开最高上界子块
+      for (int i = 1; i < nc; ++i) {
+        const BnBNode key = children[i];
+        int j = i - 1;
+        while (j >= 0 && children[j].bound > key.bound) {
+          children[j + 1] = children[j];
+          --j;
+        }
+        children[j + 1] = key;
+      }
+      for (int i = 0; i < nc; ++i) {
+        stack.push_back(children[i]);
+      }
+    }
+
+    if (use_time_budget && expanded >= next_time_check) {
+      next_time_check = expanded + 2048;
+      const double el = elapsed_ms();
+      const double refine_reserve_cap_ms = std::max(0.0, 0.25 * max_time_ms);
+      const double refine_reserve_ms = std::clamp(
+        25.0 * static_cast<double>(pool.size()),
+        std::min(60.0, refine_reserve_cap_ms),
+        refine_reserve_cap_ms);
+      const double coarse_limit_ms = std::max(0.0, max_time_ms - refine_reserve_ms);
+      if ((!pool.empty() && el >= coarse_limit_ms) || el >= max_time_ms) {
+        timed_out = true;
+        break;
+      }
+    }
+    if (expanded > 30000000LL) {break;}
+  }
+  out.timed_out = timed_out;
+  out.expanded_nodes = expanded;
+  if (pool.empty()) {return out;}
+
+  refine_and_dedup_bnb_hypotheses(
+    field, *grid, scan, valid_pts, ang_step, topk,
+    use_time_budget, max_time_ms, elapsed_ms, pool.hyps(), out);
   return out;
 }
 
