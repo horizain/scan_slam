@@ -320,6 +320,30 @@ private:
     double prev_theta, double matched_theta, double raw_imu_dyaw,
     double dt_imu, double raw_odom_dyaw, double inlier_ratio,
     Cov4 & P4_pred, FrameDiagnostics & diag);
+  struct GlobalEvalCand
+  {
+    Pose2 pose;
+    double eff_score{0.0};
+    double inlier{0.0};
+    double wall_visibility{1.0};
+    double frontier_visibility{1.0};
+    Cov3 cov{Cov3::Identity() * 0.04};
+    bool has_cov{false};
+    bool from_twin{false};
+  };
+
+  std::vector<GlobalEvalCand> evaluate_global_candidates(
+    const GlobalResult & gres, const Scan & active_scan) const;
+  bool try_guard_global_jump(
+    const std::vector<GlobalEvalCand> & dedup, const Scan & active_scan, CoreOutput & out);
+  void seed_ambiguous_hypotheses(
+    const std::vector<GlobalEvalCand> & dedup, const GlobalResult & gres,
+    bool timed_out_weak, CoreOutput & out);
+  void commit_global_tracking_lock(
+    const Pose2 & pose, const Cov3 & cov, double score, double inlier_ratio,
+    const std::vector<Pose2> & backup_hyps, CoreOutput & out);
+  void handle_legacy_global_fn(const Scan & active_scan, CoreOutput & out);
+  void apply_global_timeout_if_needed(CoreOutput & out);
   bool handle_recovery_scan(const Scan & active_scan, CoreOutput & out);
   bool try_promote_hypotheses(
     const Scan & scan, const Pose2 & motion_delta, CoreOutput & out);

@@ -91,7 +91,6 @@ bool LocalizerPipeline::load_map(
     if (cfg_.map_release_before_load && field_ != nullptr) {
       if (global_worker_) {global_worker_->invalidate();}
       field_.reset();
-      grid_.reset();
       matcher_.reset();
       core_->set_map(nullptr);
       core_->set_matcher(nullptr);
@@ -162,7 +161,6 @@ bool LocalizerPipeline::load_map(
 
   std::lock_guard<std::mutex> lk(state_mtx_);
   const bool first = (field_ == nullptr);
-  grid_ = std::move(grid);
   field_ = std::move(field);
   invalidate_lifelong_worker_locked();
   atlas_.reset();
@@ -384,6 +382,7 @@ void LocalizerPipeline::invalidate_lifelong_worker_locked()
   lifelong_pending_ = LifelongBuildJob{};
   lifelong_ready_atlas_.reset();
   lifelong_ready_field_.reset();
+  lifelong_ready_matcher_.reset();
   lifelong_ready_epoch_ = 0u;
 }
 
@@ -400,6 +399,8 @@ void LocalizerPipeline::submit_lifelong_patch_locked(std::shared_ptr<const Subma
   job.likelihood_sigma = cfg_.likelihood_sigma;
   job.pool_levels = pool_levels;
   job.max_memory_mb = cfg_.map_max_memory_mb;
+  job.rebuild_ndt = (cfg_.matcher_name == "ndt");
+  job.ndt_voxel = cfg_.ndt_voxel;
   {
     std::lock_guard<std::mutex> lk(lifelong_mtx_);
     if (!lifelong_worker_.joinable()) {
@@ -417,19 +418,33 @@ void LocalizerPipeline::apply_ready_lifelong_patch_locked()
 {
   std::shared_ptr<SubmapAtlas> ready_atlas;
   std::shared_ptr<MapField> ready_field;
+  std::shared_ptr<Matcher> ready_matcher;
   {
     std::lock_guard<std::mutex> lk(lifelong_mtx_);
     if (!lifelong_ready_atlas_ || lifelong_ready_epoch_ != lifelong_epoch_) {
       lifelong_ready_atlas_.reset();
       lifelong_ready_field_.reset();
+      lifelong_ready_matcher_.reset();
       return;
     }
     ready_atlas = std::move(lifelong_ready_atlas_);
     ready_field = std::move(lifelong_ready_field_);
+    ready_matcher = std::move(lifelong_ready_matcher_);
   }
   atlas_ = std::move(ready_atlas);
   if (ready_field) {
     field_ = std::move(ready_field);
+  }
+  if (cfg_.matcher_name == "ndt") {
+    if (!ready_matcher && field_) {
+      ready_matcher = make_matcher("ndt", &field_->grid(), cfg_.ndt_voxel);
+    }
+    if (ready_matcher) {
+      matcher_ = std::move(ready_matcher);
+      if (core_) {
+        core_->set_matcher(matcher_);
+      }
+    }
   }
   if (core_) {
     core_->hot_swap_lifelong_map(atlas_, field_);
@@ -460,12 +475,16 @@ void LocalizerPipeline::lifelong_worker_loop()
     bool tripped = false;
     std::shared_ptr<SubmapAtlas> next_atlas;
     std::shared_ptr<MapField> next_field;
+    std::shared_ptr<Matcher> next_matcher;
     if (job.base_atlas && job.patch) {
       next_atlas = job.base_atlas->withSessionSubmapPatch(
         *job.patch, 0.55, SubmapGrid::LifelongMergeOptions{}, &updated_sm, &tripped);
       if (next_atlas && updated_sm > 0) {
         next_field = next_atlas->buildGlobalMapField(
           job.likelihood_sigma, job.pool_levels, job.max_memory_mb);
+        if (next_field && job.rebuild_ndt) {
+          next_matcher = make_matcher("ndt", &next_field->grid(), job.ndt_voxel);
+        }
       }
     }
 
@@ -475,6 +494,7 @@ void LocalizerPipeline::lifelong_worker_loop()
       if (!lifelong_stop_ && next_atlas && updated_sm > 0 && job.epoch == lifelong_epoch_) {
         lifelong_ready_atlas_ = std::move(next_atlas);
         lifelong_ready_field_ = std::move(next_field);
+        lifelong_ready_matcher_ = std::move(next_matcher);
         lifelong_ready_epoch_ = job.epoch;
       }
     }
@@ -491,6 +511,7 @@ void LocalizerPipeline::stop_lifelong_worker()
     lifelong_pending_ = LifelongBuildJob{};
     lifelong_ready_atlas_.reset();
     lifelong_ready_field_.reset();
+    lifelong_ready_matcher_.reset();
   }
   lifelong_cv_.notify_all();
   if (lifelong_worker_.joinable()) {

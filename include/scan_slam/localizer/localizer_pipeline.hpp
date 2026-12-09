@@ -272,7 +272,6 @@ private:
   bool has_pending_imu_{false};
   bool imu_started_{false};
 
-  std::shared_ptr<OccupancyGrid> grid_;
   std::shared_ptr<MapField> field_;
   std::shared_ptr<SubmapAtlas> atlas_;
   std::shared_ptr<Matcher> matcher_;
@@ -352,6 +351,8 @@ private:
     double likelihood_sigma{0.20};
     int pool_levels{1};
     std::size_t max_memory_mb{0};
+    bool rebuild_ndt{false};
+    double ndt_voxel{0.5};
   };
   mutable std::mutex lifelong_mtx_;
   mutable std::condition_variable lifelong_cv_;
@@ -364,6 +365,7 @@ private:
   std::uint64_t lifelong_ready_epoch_{0};
   std::shared_ptr<SubmapAtlas> lifelong_ready_atlas_;
   std::shared_ptr<MapField> lifelong_ready_field_;
+  std::shared_ptr<Matcher> lifelong_ready_matcher_;
 };
 
 }  // namespace sloc
