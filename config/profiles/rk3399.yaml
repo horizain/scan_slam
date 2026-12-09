@@ -2,14 +2,14 @@
 # 与 localizer.yaml + localizer_prod.yaml 叠加使用 (profile:=rk3399)
 #
 # ARM 大小核互补隔离建议（防重定位期 CPU 爆表抢占主定位与控制大核）：
-#   - 后台全局搜索线程由下方 global_worker_cpu_affinity 固定至小核 (如 RK3399 A53: [0, 1])；
+#   - 后台全局搜索线程由下方 global_worker_cpu_affinity 固定至小核 (避开 CPU 0-1 系统/中断核，绑定小核 CPU 2: [2])；
 #   - 主定位节点进程建议通过 systemd (CPUAffinity=4 5) 或 taskset -c 4,5 固定至大核 (A72)，
 #     与小核重定位线程彻底物理隔离，保证主跟踪链路 P99 延迟稳定。
 /**:
   ros__parameters:
     scan_subsample: 2                 # 每 2 束取 1，单帧耗时减半且精度损失 <1mm
     global_worker_nice: 15            # 后台全局搜索强降权，避免与激光驱动/控制抢占调度
-    global_worker_cpu_affinity: [0, 1]  # 绑定小核，避免抢占主定位跟踪大核
+    global_worker_cpu_affinity: [2]     # 避开 CPU 0-1 系统/中断核，绑定小核 CPU 2
     global_beams_subsample: 5         # RK3399 小核专属：高密激光粗搜降采样，提升大图 B&B 展开吞吐
     global_max_time_ms: 3000.0        # 低优先级异步小核重定位预算（防大图首检即超时截断无候选）
     global_retry_cooldown_s: 1.5      # 最小重试间隔，防止失锁时死循环打满小核
@@ -32,3 +32,7 @@
     governor_interval_ms: 1000
     governor_only_current_process: true
     governor_enable_external_monitor: true
+    governor_enable_core_audit: true
+    governor_require_exclusive_core: true
+    governor_expected_exclusive_cpus: [2, 4]
+    governor_core_stolen_warn_pct: 10.0

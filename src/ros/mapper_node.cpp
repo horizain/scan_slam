@@ -130,6 +130,11 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("governor_only_current_process", true);
   declare_parameter<bool>("enable_active_shedding", true);
   declare_parameter<bool>("governor_enable_external_monitor", true);
+  declare_parameter<bool>("governor_enable_core_audit", true);
+  declare_parameter<bool>("governor_require_exclusive_core", false);
+  declare_parameter<std::vector<int64_t>>(
+    "governor_expected_exclusive_cpus", std::vector<int64_t>{});
+  declare_parameter<double>("governor_core_stolen_warn_pct", 10.0);
   declare_parameter<std::string>("blackbox_output_dir", "/tmp/scan_mapper_blackbox");
   declare_parameter<bool>("auto_record_enabled", true);
   declare_parameter<std::string>("auto_record_dir", "/tmp/scan_mapper_recordings");
@@ -253,6 +258,19 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.enable_active_shedding = get_parameter("enable_active_shedding").as_bool();
   cfg.governor.enable_external_monitor =
     get_parameter("governor_enable_external_monitor").as_bool();
+  cfg.governor.enable_core_audit =
+    get_parameter("governor_enable_core_audit").as_bool();
+  cfg.governor.require_exclusive_core =
+    get_parameter("governor_require_exclusive_core").as_bool();
+  for (int64_t cpu :
+    get_parameter("governor_expected_exclusive_cpus").as_integer_array())
+  {
+    if (cpu >= 0 && cpu <= 1023) {
+      cfg.governor.expected_exclusive_cpus.push_back(static_cast<int>(cpu));
+    }
+  }
+  cfg.governor.core_stolen_warn_pct =
+    get_parameter("governor_core_stolen_warn_pct").as_double();
   cfg.blackbox.output_dir = get_parameter("blackbox_output_dir").as_string();
   cfg.blackbox.role = "mapper";
   cfg.auto_record.enabled = get_parameter("auto_record_enabled").as_bool();

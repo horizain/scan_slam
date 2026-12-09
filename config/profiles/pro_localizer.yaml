@@ -1,0 +1,37 @@
+# Copyright 2026 horizain
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pro 挡位配置（1 大 + 1 小：避开 CPU 0-1 系统/中断核，主跟踪独占大核 CPU 4，后台绑小核 CPU 2）
+# 与 localizer.yaml + localizer_prod.yaml 叠加使用 (profile:=pro)
+/**:
+  ros__parameters:
+    enable_ieskf_tracking: true
+    scan_subsample: 1                 # 2000 束全量输入，发挥大核高密配准精度
+    global_beams_subsample: 5         # 后台全局搜索降采样
+    global_worker_cpu_affinity: [2]   # 后台重定位绑定小核 CPU 2，不抢占大核 CPU 4
+    global_worker_nice: 15
+    global_max_time_ms: 3000.0
+    global_retry_cooldown_s: 1.5
+    global_retry_move_m: 0.15
+    map_max_pool_levels: 8
+    map_max_memory_mb: 768
+    map_release_before_load: true
+
+    # 运行时独占核与系统设定自检（需配合 systemd/taskset -c 2,4 或 isolcpus=2,4）
+    enable_resource_governor: true
+    enable_active_shedding: true
+    governor_enable_core_audit: true
+    governor_require_exclusive_core: true
+    governor_expected_exclusive_cpus: [2, 4]
+    governor_core_stolen_warn_pct: 10.0

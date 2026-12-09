@@ -100,6 +100,10 @@ scan_mapper:
     governor_interval_ms: 1000
     governor_only_current_process: true
     governor_enable_external_monitor: true
+    governor_enable_core_audit: true
+    governor_require_exclusive_core: false
+    governor_expected_exclusive_cpus: []
+    governor_core_stolen_warn_pct: 10.0
 
     # 建图数据默认自动录制（SLOCRAW1 无损原始+算法流，滚动保留最近 5 个数据包）
     auto_record_enabled: true

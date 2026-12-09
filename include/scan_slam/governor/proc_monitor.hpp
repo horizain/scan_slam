@@ -90,6 +90,31 @@ struct SystemProcessSnapshot
   std::vector<ExternalProcEntry> top_mem;  // Top-5 耗内存进程
 };
 
+struct CoreAuditConfig
+{
+  bool require_exclusive_core{false};
+  std::vector<int> expected_exclusive_cpus;
+  double stolen_warn_pct{10.0};
+  std::uint64_t nonvoluntary_ctx_warn{5u};
+  std::vector<std::string> rt_thread_patterns{"sloc_match", "smap_match"};
+};
+
+struct CoreAuditStatus
+{
+  bool audited{false};
+  bool compliant{true};
+  bool contention_active{false};
+  std::vector<int> process_allowed_cpus;
+  std::vector<int> expected_exclusive_cpus;
+  std::vector<int> isolated_cpus;
+  std::uint32_t external_overlapping_procs{0};
+  std::uint32_t overlapping_irqs{0};
+  double max_stolen_cpu_pct{0.0};
+  double max_irq_cpu_pct{0.0};
+  std::uint64_t rt_nonvoluntary_ctx_delta{0};
+  std::string summary;
+};
+
 struct SystemSnapshot
 {
   double stamp_s{0.0};
@@ -127,6 +152,12 @@ public:
   double read_min_cpu_freq_ratio(bool & valid) const;
   void read_system_health(double now_s, SystemHealthMetrics & out);
 
+  // 检查系统 CPU 隔离/亲和性/IRQ 配置合规性及运行期独占核抢占状态
+  CoreAuditStatus audit_core_exclusivity(
+    const CoreAuditConfig & cfg,
+    int self_pid = -1,
+    bool scan_static_fences = true);
+
 private:
   bool read_total_cpu_ticks(
     std::uint64_t & total, std::uint64_t & idle, std::uint64_t & iowait) const;
@@ -153,6 +184,18 @@ private:
   std::unordered_map<int, std::uint64_t> prev_thread_ticks_;
   double prev_ext_stamp_s_{0.0};
   std::unordered_map<int, std::uint64_t> prev_ext_thread_ticks_;
+  struct PerCpuTicks
+  {
+    std::uint64_t total{0};
+    std::uint64_t busy{0};
+    std::uint64_t irq{0};
+  };
+  std::unordered_map<int, PerCpuTicks> prev_per_cpu_ticks_;
+  std::unordered_map<int, std::uint64_t> prev_self_tid_ticks_;
+  std::unordered_map<int, std::uint64_t> prev_rt_nonvol_ctx_;
+  std::uint32_t cached_ext_overlap_procs_{0};
+  std::uint32_t cached_overlap_irqs_{0};
+  bool has_cached_static_audit_{false};
 };
 
 }  // namespace sloc::gov

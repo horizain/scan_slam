@@ -99,6 +99,10 @@ void wire_pipeline_governor(
         } else if (a.reason == "CLOCK_JUMP") {
           fc = FaultCode::kSysClockJump;
           sev = FaultSeverity::kWarn;
+        } else if (a.reason == "CORE_CONTENTION") {
+          fc = FaultCode::kSysCoreContention;
+          sev = FaultSeverity::kWarn;
+          trigger_bb = false;
         } else if (a.reason == "DISK_LOW") {
           fc = FaultCode::kSysDiskLow;
           trigger_bb = false;
@@ -193,7 +197,12 @@ void append_governor_status_json(
       << ",\"loadavg_1m\":" << gst.health.loadavg_1m
       << ",\"jitter_ms\":" << gst.health.wakeup_jitter_ms
       << ",\"d_state_count\":" << gst.health.d_state_count
-      << ",\"external_captures\":" << gst.external_captures;
+      << ",\"external_captures\":" << gst.external_captures
+      << ",\"core_audit_ok\":" << (gst.core_audit.compliant ? "true" : "false")
+      << ",\"core_audit_contention\":" << (gst.core_audit.contention_active ? "true" : "false")
+      << ",\"core_stolen_pct\":" << gst.core_audit.max_stolen_cpu_pct
+      << ",\"rt_nonvol_ctx_delta\":" << gst.core_audit.rt_nonvoluntary_ctx_delta
+      << ",\"core_audit_summary\":\"" << json_escape(gst.core_audit.summary) << "\"";
 }
 
 std::string format_sys_procs_json(

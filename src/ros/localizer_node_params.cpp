@@ -132,6 +132,13 @@ void LocalizerNode::declareParameters()
   declare_parameter<bool>("enable_active_shedding", enable_active_shedding_);
   declare_parameter<bool>(
     "governor_enable_external_monitor", governor_enable_external_monitor_);
+  declare_parameter<bool>("governor_enable_core_audit", governor_enable_core_audit_);
+  declare_parameter<bool>(
+    "governor_require_exclusive_core", governor_require_exclusive_core_);
+  declare_parameter<std::vector<int64_t>>(
+    "governor_expected_exclusive_cpus", std::vector<int64_t>{});
+  declare_parameter<double>(
+    "governor_core_stolen_warn_pct", governor_core_stolen_warn_pct_);
   declare_parameter<std::string>("blackbox_output_dir", blackbox_output_dir_);
   declare_parameter<std::string>("pose_persist_path", pose_persist_path_);
   declare_parameter<double>("pose_persist_interval_s", pose_persist_interval_s_);
@@ -294,6 +301,25 @@ bool LocalizerNode::readAndValidateParameters()
   enable_active_shedding_ = get_parameter("enable_active_shedding").as_bool();
   governor_enable_external_monitor_ =
     get_parameter("governor_enable_external_monitor").as_bool();
+  governor_enable_core_audit_ =
+    get_parameter("governor_enable_core_audit").as_bool();
+  governor_require_exclusive_core_ =
+    get_parameter("governor_require_exclusive_core").as_bool();
+  const auto raw_excl_cpus =
+    get_parameter("governor_expected_exclusive_cpus").as_integer_array();
+  governor_expected_exclusive_cpus_.clear();
+  governor_expected_exclusive_cpus_.reserve(raw_excl_cpus.size());
+  for (int64_t cpu : raw_excl_cpus) {
+    if (cpu < 0 || cpu > 1023) {
+      RCLCPP_ERROR(
+        get_logger(), "governor_expected_exclusive_cpus entry %s out of [0, 1023]",
+        std::to_string(cpu).c_str());
+      return false;
+    }
+    governor_expected_exclusive_cpus_.push_back(static_cast<int>(cpu));
+  }
+  governor_core_stolen_warn_pct_ =
+    get_parameter("governor_core_stolen_warn_pct").as_double();
   const std::string blackbox_output_dir =
     get_parameter("blackbox_output_dir").as_string();
   const std::string pose_persist_path =

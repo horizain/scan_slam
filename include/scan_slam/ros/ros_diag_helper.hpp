@@ -39,6 +39,11 @@ inline void append_governor_diagnostics(
     } else {
       st.message += " (governor shedding)";
     }
+  } else if (st.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
+    gs.core_audit.audited && (!gs.core_audit.compliant || gs.core_audit.contention_active))
+  {
+    st.level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
+    st.message += " (core_audit: " + gs.core_audit.summary + ")";
   }
   auto add_kv = [&](const char * k, const std::string & v) {
       diagnostic_msgs::msg::KeyValue item;
@@ -60,6 +65,11 @@ inline void append_governor_diagnostics(
   add_kv("wakeup_jitter_ms", std::to_string(gh.wakeup_jitter_ms));
   add_kv("d_state_count", std::to_string(gh.d_state_count));
   add_kv("external_captures", std::to_string(gs.external_captures));
+  add_kv("core_audit_ok", gs.core_audit.compliant ? "true" : "false");
+  add_kv("core_audit_contention", gs.core_audit.contention_active ? "true" : "false");
+  add_kv("core_stolen_pct", std::to_string(gs.core_audit.max_stolen_cpu_pct));
+  add_kv("rt_nonvol_ctx_delta", std::to_string(gs.core_audit.rt_nonvoluntary_ctx_delta));
+  add_kv("core_audit_summary", gs.core_audit.summary);
 }
 
 }  // namespace sloc

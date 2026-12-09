@@ -24,6 +24,7 @@
 #include <vector>
 #include <utility>
 
+#include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 
 namespace sloc::gov
@@ -199,6 +200,54 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
     dec.anomalies.push_back({0, 0, "sys_disk_low", "DISK_LOW", h.disk_free_mb});
   }
 
+  CoreAuditStatus core_audit;
+  if (cfg_.enable_core_audit) {
+    CoreAuditConfig acfg;
+    acfg.require_exclusive_core = cfg_.require_exclusive_core;
+    acfg.expected_exclusive_cpus = cfg_.expected_exclusive_cpus;
+    acfg.stolen_warn_pct = cfg_.core_stolen_warn_pct;
+    acfg.nonvoluntary_ctx_warn = cfg_.core_nonvoluntary_ctx_warn;
+    for (const auto & r : cfg_.rules) {
+      if (r.role == WorkloadRole::kRealtime && !r.pattern.empty()) {
+        acfg.rt_thread_patterns.push_back(r.pattern);
+      }
+    }
+    const int period = std::max(1, cfg_.static_audit_period_ticks);
+    const bool scan_static = (core_audit_ticks_ == 0) || ((core_audit_ticks_ % period) == 0);
+    ++core_audit_ticks_;
+    core_audit = monitor_.audit_core_exclusivity(
+      acfg, static_cast<int>(::getpid()), scan_static);
+
+    if (!has_logged_core_compliance_ ||
+      core_audit.compliant != last_core_compliant_ ||
+      (!core_audit.compliant && core_audit.summary != last_core_audit_summary_))
+    {
+      if (core_audit.compliant) {
+        sloc::log_message(
+          sloc::LogLevel::kInfo, "governor", "core_audit OK: " + core_audit.summary);
+      } else {
+        sloc::log_message(
+          sloc::LogLevel::kWarn, "governor", "core_audit MISMATCH: " + core_audit.summary);
+      }
+      has_logged_core_compliance_ = true;
+      last_core_compliant_ = core_audit.compliant;
+      last_core_audit_summary_ = core_audit.summary;
+    }
+
+    if (core_audit.contention_active) {
+      dec.anomalies.push_back({
+        0, 0, core_audit.summary, "CORE_CONTENTION", core_audit.max_stolen_cpu_pct});
+      if (last_core_contention_log_s_ < -1e17 ||
+        (now_s - last_core_contention_log_s_) >= 10.0)
+      {
+        sloc::log_message(
+          sloc::LogLevel::kWarn, "governor",
+          "core_audit CONTENTION: " + core_audit.summary);
+        last_core_contention_log_s_ = now_s;
+      }
+    }
+  }
+
   // 条件触发按需全系统 Top-N 外部进程抓拍
   bool force_cap = false;
   std::string force_reason;
@@ -258,6 +307,7 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
   st.managed_threads = managed;
   st.health = snap.health;
   st.external_captures = external_captures_;
+  st.core_audit = std::move(core_audit);
   st.anomalies = dec.anomalies;
 
   ShedCallback cb;

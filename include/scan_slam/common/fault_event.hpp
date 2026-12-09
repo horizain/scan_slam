@@ -77,6 +77,7 @@ enum class FaultCode : std::uint16_t
   kSysClockJump = 24,
   kSysDiskLow = 25,
   kCalibOdomStraightYawBias = 26,
+  kSysCoreContention = 27,
 
   // ---- 定位全链路 (100..199) ----
   kLocNoMap = 100,
@@ -181,6 +182,7 @@ inline const char * fault_code_name(FaultCode code)
     case FaultCode::kSysClockJump: return "SYS_CLOCK_JUMP";
     case FaultCode::kSysDiskLow: return "SYS_DISK_LOW";
     case FaultCode::kCalibOdomStraightYawBias: return "CALIB_ODOM_STRAIGHT_YAW_BIAS";
+    case FaultCode::kSysCoreContention: return "SYS_CORE_CONTENTION";
     case FaultCode::kLocNoMap: return "LOC_NO_MAP";
     case FaultCode::kLocMapLoadFailed: return "LOC_MAP_LOAD_FAILED";
     case FaultCode::kLocSemanticZoneLoadFailed: return "LOC_SEMANTIC_ZONE_LOAD_FAILED";

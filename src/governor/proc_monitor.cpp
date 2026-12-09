@@ -704,4 +704,349 @@ SystemProcessSnapshot ProcMonitor::sample_top_processes(
   return out;
 }
 
+
+namespace
+{
+
+std::vector<int> parse_cpu_list(const std::string & spec)
+{
+  std::vector<int> out;
+  std::stringstream ss(spec);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    const auto dash = item.find('-');
+    if (dash == std::string::npos) {
+      if (!item.empty() && is_all_digits(item)) {
+        out.push_back(std::stoi(item));
+      }
+    } else {
+      const std::string a = item.substr(0, dash);
+      const std::string b = item.substr(dash + 1);
+      if (is_all_digits(a) && is_all_digits(b)) {
+        const int lo = std::stoi(a);
+        const int hi = std::stoi(b);
+        for (int c = lo; c <= hi && c - lo < 256; ++c) {
+          out.push_back(c);
+        }
+      }
+    }
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
+std::string format_cpu_list_str(const std::vector<int> & cpus)
+{
+  if (cpus.empty()) {return "none";}
+  std::ostringstream oss;
+  for (std::size_t i = 0; i < cpus.size(); ++i) {
+    if (i > 0u) {oss << ",";}
+    oss << cpus[i];
+  }
+  return oss.str();
+}
+
+bool read_status_cpu_list_and_ctx(
+  const std::filesystem::path & status_path,
+  std::vector<int> & cpus_out,
+  std::uint64_t & nonvol_ctx_out,
+  bool & is_userspace_out)
+{
+  std::ifstream ifs(status_path);
+  if (!ifs.is_open()) {return false;}
+  cpus_out.clear();
+  nonvol_ctx_out = 0u;
+  is_userspace_out = false;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.compare(0, 7, "VmSize:") == 0) {
+      is_userspace_out = true;
+    } else if (line.compare(0, 18, "Cpus_allowed_list:") == 0) {
+      std::string val = line.substr(18);
+      const auto first = val.find_first_not_of(" \t");
+      if (first != std::string::npos) {
+        cpus_out = parse_cpu_list(val.substr(first));
+      }
+    } else if (line.compare(0, 27, "nonvoluntary_ctxt_switches:") == 0) {
+      std::istringstream iss(line.substr(27));
+      iss >> nonvol_ctx_out;
+    }
+  }
+  return true;
+}
+
+bool read_thread_ticks_and_cpu(
+  const std::filesystem::path & stat_path,
+  std::uint64_t & ticks_out,
+  int & cpu_out)
+{
+  std::ifstream ifs(stat_path);
+  if (!ifs.is_open()) {return false;}
+  std::string line;
+  if (!std::getline(ifs, line)) {return false;}
+  const auto rparen = line.rfind(')');
+  if (rparen == std::string::npos || rparen + 2 >= line.size()) {return false;}
+  std::istringstream iss(line.substr(rparen + 2));
+  std::string tok;
+  std::uint64_t utime = 0;
+  std::uint64_t stime = 0;
+  cpu_out = -1;
+  for (int idx = 0; idx <= 36; ++idx) {
+    if (!(iss >> tok)) {return false;}
+    if (idx == 11) {
+      utime = std::strtoull(tok.c_str(), nullptr, 10);
+    } else if (idx == 12) {
+      stime = std::strtoull(tok.c_str(), nullptr, 10);
+    } else if (idx == 36) {
+      cpu_out = std::atoi(tok.c_str());
+    }
+  }
+  ticks_out = utime + stime;
+  return true;
+}
+
+bool vectors_overlap(const std::vector<int> & a, const std::vector<int> & b)
+{
+  for (int x : a) {
+    if (std::binary_search(b.begin(), b.end(), x)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+CoreAuditStatus ProcMonitor::audit_core_exclusivity(
+  const CoreAuditConfig & cfg,
+  int self_pid,
+  bool scan_static_fences)
+{
+  namespace fs = std::filesystem;
+  CoreAuditStatus st;
+  st.audited = true;
+  st.expected_exclusive_cpus = cfg.expected_exclusive_cpus;
+  std::sort(st.expected_exclusive_cpus.begin(), st.expected_exclusive_cpus.end());
+  st.expected_exclusive_cpus.erase(
+    std::unique(st.expected_exclusive_cpus.begin(), st.expected_exclusive_cpus.end()),
+    st.expected_exclusive_cpus.end());
+
+  const int pid = (self_pid > 0) ? self_pid : static_cast<int>(::getpid());
+  const fs::path self_dir = fs::path(proc_root_) / std::to_string(pid);
+  std::uint64_t dummy_ctx = 0u;
+  bool dummy_user = false;
+  if (!read_status_cpu_list_and_ctx(
+      self_dir / "status", st.process_allowed_cpus, dummy_ctx, dummy_user))
+  {
+    (void)read_status_cpu_list_and_ctx(
+      fs::path(proc_root_) / "self" / "status",
+      st.process_allowed_cpus, dummy_ctx, dummy_user);
+  }
+
+  st.isolated_cpus = parse_cpu_list(
+    read_first_line_trimmed(fs::path(sysfs_cpu_root_) / "isolated"));
+  std::vector<int> online_cpus = parse_cpu_list(
+    read_first_line_trimmed(fs::path(sysfs_cpu_root_) / "online"));
+  if (online_cpus.empty()) {
+    std::error_code ec;
+    for (const auto & entry : fs::directory_iterator(sysfs_cpu_root_, ec)) {
+      const std::string name = entry.path().filename().string();
+      if (name.size() > 3 && name.compare(0, 3, "cpu") == 0 && is_all_digits(name.substr(3))) {
+        online_cpus.push_back(std::stoi(name.substr(3)));
+      }
+    }
+    std::sort(online_cpus.begin(), online_cpus.end());
+  }
+
+  const std::vector<int> audited_cpus = !st.expected_exclusive_cpus.empty() ?
+    st.expected_exclusive_cpus : st.process_allowed_cpus;
+
+  std::vector<std::string> issues;
+  if (!st.expected_exclusive_cpus.empty() && st.process_allowed_cpus != st.expected_exclusive_cpus) {
+    st.compliant = false;
+    issues.push_back(
+      "allowed_cpus=[" + format_cpu_list_str(st.process_allowed_cpus) +
+      "]!=expected=[" + format_cpu_list_str(st.expected_exclusive_cpus) + "]");
+  } else if (cfg.require_exclusive_core && !online_cpus.empty() &&
+    st.process_allowed_cpus.size() >= online_cpus.size())
+  {
+    st.compliant = false;
+    issues.push_back(
+      "process_unpinned(allowed=[" + format_cpu_list_str(st.process_allowed_cpus) +
+      "]/" + std::to_string(online_cpus.size()) + ")");
+  }
+
+  if (scan_static_fences || !has_cached_static_audit_) {
+    std::uint32_t ext_overlap = 0u;
+    std::uint32_t irq_overlap = 0u;
+    std::error_code ec;
+    if (!audited_cpus.empty() &&
+      fs::exists(proc_root_, ec) && fs::is_directory(proc_root_, ec))
+    {
+      for (const auto & entry : fs::directory_iterator(proc_root_, ec)) {
+        if (!entry.is_directory(ec)) {continue;}
+        const std::string name = entry.path().filename().string();
+        if (!is_all_digits(name)) {continue;}
+        const int other_pid = std::stoi(name);
+        if (other_pid == pid) {continue;}
+        std::vector<int> other_cpus;
+        std::uint64_t octx = 0u;
+        bool is_user = false;
+        if (read_status_cpu_list_and_ctx(
+            entry.path() / "status", other_cpus, octx, is_user) &&
+          is_user && vectors_overlap(other_cpus, audited_cpus))
+        {
+          ++ext_overlap;
+        }
+      }
+    }
+    const fs::path irq_dir = fs::path(proc_root_) / "irq";
+    if (!audited_cpus.empty() && fs::exists(irq_dir, ec) && fs::is_directory(irq_dir, ec)) {
+      for (const auto & entry : fs::directory_iterator(irq_dir, ec)) {
+        if (!entry.is_directory(ec)) {continue;}
+        const std::string name = entry.path().filename().string();
+        if (!is_all_digits(name)) {continue;}
+        const auto irq_cpus = parse_cpu_list(
+          read_first_line_trimmed(entry.path() / "smp_affinity_list"));
+        if (vectors_overlap(irq_cpus, audited_cpus)) {
+          ++irq_overlap;
+        }
+      }
+    }
+    cached_ext_overlap_procs_ = ext_overlap;
+    cached_overlap_irqs_ = irq_overlap;
+    has_cached_static_audit_ = true;
+  }
+
+  st.external_overlapping_procs = cached_ext_overlap_procs_;
+  st.overlapping_irqs = cached_overlap_irqs_;
+  if ((cfg.require_exclusive_core || !st.expected_exclusive_cpus.empty()) &&
+    st.external_overlapping_procs > 0u)
+  {
+    st.compliant = false;
+    issues.push_back(
+      "ext_proc_overlap=" + std::to_string(st.external_overlapping_procs));
+  }
+  if ((cfg.require_exclusive_core || !st.expected_exclusive_cpus.empty()) &&
+    st.overlapping_irqs > 0u)
+  {
+    st.compliant = false;
+    issues.push_back(
+      "irq_overlap=" + std::to_string(st.overlapping_irqs));
+  }
+
+  // 读取本进程各线程在各核上的 CPU 消耗与实时线程非自愿抢占增量
+  std::unordered_map<int, std::uint64_t> self_ticks_delta_by_cpu;
+  std::unordered_map<int, std::uint64_t> next_self_tid_ticks;
+  std::unordered_map<int, std::uint64_t> next_rt_nonvol_ctx;
+  std::error_code ec;
+  const fs::path task_dir = self_dir / "task";
+  if (fs::exists(task_dir, ec) && fs::is_directory(task_dir, ec)) {
+    for (const auto & tentry : fs::directory_iterator(task_dir, ec)) {
+      if (!tentry.is_directory(ec)) {continue;}
+      const std::string tid_s = tentry.path().filename().string();
+      if (!is_all_digits(tid_s)) {continue;}
+      const int tid = std::stoi(tid_s);
+      std::uint64_t tticks = 0u;
+      int tcpu = -1;
+      if (read_thread_ticks_and_cpu(tentry.path() / "stat", tticks, tcpu)) {
+        next_self_tid_ticks[tid] = tticks;
+        const auto pit = prev_self_tid_ticks_.find(tid);
+        if (pit != prev_self_tid_ticks_.end() && tticks >= pit->second && tcpu >= 0) {
+          self_ticks_delta_by_cpu[tcpu] += (tticks - pit->second);
+        }
+      }
+      const std::string tcomm = read_first_line_trimmed(tentry.path() / "comm");
+      if (matches_any(tcomm, cfg.rt_thread_patterns)) {
+        std::vector<int> tcpus;
+        std::uint64_t nonvol = 0u;
+        bool tuser = false;
+        if (read_status_cpu_list_and_ctx(
+            tentry.path() / "status", tcpus, nonvol, tuser))
+        {
+          next_rt_nonvol_ctx[tid] = nonvol;
+          const auto cit = prev_rt_nonvol_ctx_.find(tid);
+          if (cit != prev_rt_nonvol_ctx_.end() && nonvol >= cit->second) {
+            st.rt_nonvoluntary_ctx_delta += (nonvol - cit->second);
+          }
+        }
+      }
+    }
+  }
+  prev_self_tid_ticks_.swap(next_self_tid_ticks);
+  prev_rt_nonvol_ctx_.swap(next_rt_nonvol_ctx);
+
+  // 读取 /proc/stat 单核 cpu<N> 统计并计算被外部抢占比例
+  std::unordered_map<int, PerCpuTicks> next_per_cpu;
+  std::ifstream stat_ifs(fs::path(proc_root_) / "stat");
+  std::string sline;
+  while (std::getline(stat_ifs, sline)) {
+    if (sline.size() < 4 || sline.compare(0, 3, "cpu") != 0 ||
+      !std::isdigit(static_cast<unsigned char>(sline[3])))
+    {
+      continue;
+    }
+    std::istringstream iss(sline);
+    std::string label;
+    iss >> label;
+    const int cpu_id = std::atoi(label.substr(3).c_str());
+    std::uint64_t vals[8] = {0};
+    int count = 0;
+    for (int i = 0; i < 8 && (iss >> vals[i]); ++i) {
+      ++count;
+    }
+    if (count < 4) {continue;}
+    PerCpuTicks cur;
+    for (int i = 0; i < count; ++i) {cur.total += vals[i];}
+    const std::uint64_t idle_all = vals[3] + (count > 4 ? vals[4] : 0u);
+    cur.busy = (cur.total > idle_all) ? (cur.total - idle_all) : 0u;
+    cur.irq = (count > 5 ? vals[5] : 0u) + (count > 6 ? vals[6] : 0u);
+    next_per_cpu[cpu_id] = cur;
+
+    if (std::binary_search(audited_cpus.begin(), audited_cpus.end(), cpu_id)) {
+      const auto pit = prev_per_cpu_ticks_.find(cpu_id);
+      if (pit != prev_per_cpu_ticks_.end() && cur.total > pit->second.total) {
+        const std::uint64_t dtot = cur.total - pit->second.total;
+        const std::uint64_t dbusy =
+          (cur.busy >= pit->second.busy) ? (cur.busy - pit->second.busy) : 0u;
+        const std::uint64_t dirq =
+          (cur.irq >= pit->second.irq) ? (cur.irq - pit->second.irq) : 0u;
+        const std::uint64_t self_dt = self_ticks_delta_by_cpu[cpu_id];
+        const std::uint64_t stolen = (dbusy > self_dt) ? (dbusy - self_dt) : 0u;
+        const double stolen_pct = std::clamp(
+          100.0 * static_cast<double>(stolen) / static_cast<double>(dtot), 0.0, 100.0);
+        const double irq_pct = std::clamp(
+          100.0 * static_cast<double>(dirq) / static_cast<double>(dtot), 0.0, 100.0);
+        st.max_stolen_cpu_pct = std::max(st.max_stolen_cpu_pct, stolen_pct);
+        st.max_irq_cpu_pct = std::max(st.max_irq_cpu_pct, irq_pct);
+      }
+    }
+  }
+  prev_per_cpu_ticks_.swap(next_per_cpu);
+
+  if ((cfg.require_exclusive_core || !st.expected_exclusive_cpus.empty()) &&
+    (st.max_stolen_cpu_pct >= cfg.stolen_warn_pct ||
+    st.rt_nonvoluntary_ctx_delta >= cfg.nonvoluntary_ctx_warn))
+  {
+    st.contention_active = true;
+    issues.push_back(
+      "stolen=" + std::to_string(static_cast<int>(std::round(st.max_stolen_cpu_pct))) +
+      "% nonvol_ctx=" + std::to_string(st.rt_nonvoluntary_ctx_delta));
+  }
+
+  if (issues.empty()) {
+    st.summary = "OK(allowed=[" + format_cpu_list_str(st.process_allowed_cpus) +
+      "],isolated=[" + format_cpu_list_str(st.isolated_cpus) + "])";
+  } else {
+    std::ostringstream oss;
+    for (std::size_t i = 0; i < issues.size(); ++i) {
+      if (i > 0u) {oss << "; ";}
+      oss << issues[i];
+    }
+    st.summary = oss.str();
+  }
+  return st;
+}
+
 }  // namespace sloc::gov
