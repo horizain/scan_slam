@@ -575,6 +575,48 @@ private:
     const Pose2 & eff_odom_delta, bool has_odom, double inlier_ratio,
     std::uint32_t & fault_flags);
   void maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas_theta);
+  struct FrontendPriorStep
+  {
+    bool has_raw_imu_step{false};
+    bool use_imu_step{false};
+    bool imu_bias_ready{true};
+    bool anomalous_rot_jump{false};
+    double step_imu_dyaw{0.0};
+    double step_imu_dt{0.0};
+    double ds{0.0};
+    double dth{0.0};
+    double bg_var_pred{0.0};
+    Pose2 eff_odom_delta{};
+    Pose2 prev_pose{};
+    Pose2 prior_world{};
+    Pose2 world_to_sm{};
+    Pose2 sm_to_world{};
+    Pose2 prior_in_sm{};
+    MatchOptions mopt{};
+    Eigen::Matrix4d P4_pred{Eigen::Matrix4d::Zero()};
+  };
+
+  struct FrontendMatchStep
+  {
+    MatchResult mr{};
+    double known_overlap{0.0};
+    bool match_ok{false};
+    bool used_ieskf{false};
+    bool used_recovery{false};
+    SubmapGrid::IeskfMatchResult ieskf_res{};
+  };
+
+  MapperUpdate handleFirstOrResumedScan(double stamp_s, const Scan & scan, bool is_resume);
+  FrontendPriorStep buildFrontendPrior(
+    const Pose2 & odom_delta, bool has_odom, std::uint32_t & fault_flags);
+  FrontendMatchStep runFrontendScanMatch(
+    const Scan & scan, FrontendPriorStep & prior, bool has_odom, std::uint32_t & fault_flags);
+  double updateWarmupGyroBias(
+    double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
+    double bg_var_pred, double r_theta, std::uint32_t & fault_flags);
+  void fuseFrontendPosterior(
+    const FrontendPriorStep & prior, const FrontendMatchStep & match, bool has_odom,
+    Pose2 & est_world, Cov3 & match_cov, std::uint32_t & fault_flags);
   void commitKeyframeAndSubmaps(
     double stamp_s, const Scan & scan, const Cov3 & match_cov, MapperUpdate & out);
 
