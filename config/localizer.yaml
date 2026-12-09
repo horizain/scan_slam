@@ -139,3 +139,7 @@
     governor_interval_ms: 1000
     governor_only_current_process: true
     governor_enable_external_monitor: true
+    governor_enable_core_audit: true
+    governor_require_exclusive_core: false
+    governor_expected_exclusive_cpus: []
+    governor_core_stolen_warn_pct: 10.0

@@ -73,6 +73,14 @@ struct GovernorConfig
   double clock_jump_warn_ms{500.0};
   double disk_low_mb{512.0};
 
+  // 运行时独占核与系统配置合规性自检
+  bool enable_core_audit{true};
+  bool require_exclusive_core{false};
+  std::vector<int> expected_exclusive_cpus;
+  double core_stolen_warn_pct{10.0};
+  std::uint64_t core_nonvoluntary_ctx_warn{5u};
+  int static_audit_period_ticks{30};
+
   std::vector<ThreadRule> rules{
     {"sloc_match", WorkloadRole::kRealtime, -5, 512.0},
     {"smap_match", WorkloadRole::kRealtime, -5, 512.0},
@@ -107,6 +115,7 @@ struct GovernorStatus
   std::size_t managed_threads{0};
   SystemHealthMetrics health{};
   std::uint64_t external_captures{0};
+  CoreAuditStatus core_audit{};
   std::vector<AnomalyEvent> anomalies;
 };
 
@@ -169,6 +178,11 @@ private:
   std::atomic<double> pending_scan_dt_ms_{0.0};
   std::string pending_capture_reason_;
   bool force_capture_requested_{false};
+  int core_audit_ticks_{0};
+  bool has_logged_core_compliance_{false};
+  bool last_core_compliant_{true};
+  std::string last_core_audit_summary_;
+  double last_core_contention_log_s_{-1e18};
 
   std::mutex stop_mtx_;
   std::condition_variable stop_cv_;

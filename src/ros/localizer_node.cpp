@@ -130,6 +130,10 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.governor.only_current_process = governor_only_current_process_;
   pcfg.enable_active_shedding = enable_active_shedding_;
   pcfg.governor.enable_external_monitor = governor_enable_external_monitor_;
+  pcfg.governor.enable_core_audit = governor_enable_core_audit_;
+  pcfg.governor.require_exclusive_core = governor_require_exclusive_core_;
+  pcfg.governor.expected_exclusive_cpus = governor_expected_exclusive_cpus_;
+  pcfg.governor.core_stolen_warn_pct = governor_core_stolen_warn_pct_;
   pcfg.blackbox.output_dir = blackbox_output_dir_;
   pcfg.pose_persist_path = pose_persist_path_;
   pcfg.pose_persist_interval_s = pose_persist_interval_s_;

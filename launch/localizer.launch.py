@@ -32,6 +32,10 @@ def _resolve_profile_files(share_dir, profile_name):
     profiles_dir = os.path.join(share_dir, 'config', 'profiles')
     if profile_name == 'prod':
         return [prod_yaml]
+    if profile_name == 'lite':
+        return [prod_yaml, os.path.join(profiles_dir, 'lite_localizer.yaml')]
+    if profile_name == 'pro':
+        return [prod_yaml, os.path.join(profiles_dir, 'pro_localizer.yaml')]
     if profile_name == 'rk3399':
         return [prod_yaml, os.path.join(profiles_dir, 'rk3399.yaml')]
     if profile_name == 'dual_lidar_agv':
@@ -117,7 +121,8 @@ def generate_launch_description():
             description='Base YAML parameter file (defaults to config/localizer.yaml)'),
         DeclareLaunchArgument(
             'profile', default_value='',
-            description='Optional delta profile: prod, rk3399, dual_lidar_agv, or YAML path'),
+            description='Optional delta profile: '
+                        'lite, pro, prod, rk3399, dual_lidar_agv, or YAML path'),
         DeclareLaunchArgument(
             'override_params_file', default_value='',
             description='Optional site/robot delta YAML overlaid on top of base and profile'),

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <filesystem>
@@ -23,6 +24,7 @@
 
 #include "scan_slam/governor/cgroup_controller.hpp"
 #include "scan_slam/governor/cpu_topology.hpp"
+#include "scan_slam/common/logging.hpp"
 #include "scan_slam/governor/governor.hpp"
 #include "scan_slam/governor/policy_engine.hpp"
 #include "scan_slam/localizer/localizer_pipeline.hpp"
@@ -449,6 +451,165 @@ TEST(ResourceGovernorTest, DiskLowAutoStopsActiveSlocrawRecording)
   }
   EXPECT_TRUE(saw_disk_low);
   pipe.stop_recording();
+  fs::remove_all(root);
+}
+
+
+TEST(ResourceGovernorTest, CoreAuditDetectsComplianceMismatchAndContention)
+{
+  const fs::path root = fs::temp_directory_path() / "sloc_gov_core_audit_test";
+  fs::remove_all(root);
+  const fs::path proc_root = root / "proc";
+  const fs::path sys_cpu = root / "sys_cpu";
+  const fs::path thermal = root / "thermal";
+  const fs::path cgroup = root / "cgroup";
+
+  const int self_pid = static_cast<int>(::getpid());
+  const std::string self_pid_s = std::to_string(self_pid);
+
+  // 构造 6 核大小核拓扑 (0-3 小核, 4-5 大核)
+  for (int c = 0; c < 6; ++c) {
+    const std::string cap = (c < 4) ? "400" : "1024";
+    write_text_file(
+      sys_cpu / ("cpu" + std::to_string(c)) / "cpu_capacity", cap + "\n");
+  }
+  write_text_file(sys_cpu / "online", "0-5\n");
+  write_text_file(sys_cpu / "isolated", "2-3\n");
+  write_text_file(thermal / "thermal_zone0" / "temp", "45000\n");
+  write_text_file(proc_root / "meminfo", "MemTotal: 4096000 kB\nMemAvailable: 2048000 kB\n");
+  write_text_file(proc_root / "loadavg", "0.50 0.40 0.30 1/100 1000\n");
+  write_text_file(
+    proc_root / "stat",
+    "cpu  1000 0 100 9000 0 0 0 0\n"
+    "cpu0 200 0 20 1800 0 0 0 0\n"
+    "cpu1 200 0 20 1800 0 0 0 0\n"
+    "cpu2 100 0 0 1900 0 0 0 0\n"
+    "cpu3 100 0 0 1900 0 0 0 0\n");
+
+  // 本进程已正确绑定到 [2, 3]，且外部进程与 IRQ 均在 [0, 1]
+  write_text_file(
+    proc_root / self_pid_s / "status",
+    "Name:\tscan_localizer\nVmSize:\t102400 kB\nCpus_allowed_list:\t2-3\n");
+  write_text_file(
+    proc_root / self_pid_s / "task" / self_pid_s / "comm", "sloc_match\n");
+  write_text_file(
+    proc_root / self_pid_s / "task" / self_pid_s / "status",
+    "Name:\tsloc_match\nVmSize:\t102400 kB\nCpus_allowed_list:\t3\n"
+    "nonvoluntary_ctxt_switches:\t2\n");
+  auto make_stat = [](const std::string & tid_s, std::uint64_t ut, int cpu) {
+    std::ostringstream oss;
+    oss << tid_s << " (sloc_match) S";
+    for (int i = 0; i <= 36; ++i) {
+      if (i == 11) {
+        oss << ' ' << ut;
+      } else if (i == 36) {
+        oss << ' ' << cpu;
+      } else {
+        oss << " 0";
+      }
+    }
+    oss << '\n';
+    return oss.str();
+  };
+  write_text_file(
+    proc_root / self_pid_s / "task" / self_pid_s / "stat",
+    make_stat(self_pid_s, 100, 3));
+
+  write_text_file(
+    proc_root / "9001" / "status",
+    "Name:\tsystemd\nVmSize:\t50000 kB\nCpus_allowed_list:\t0-1\n");
+  write_text_file(proc_root / "irq" / "42" / "smp_affinity_list", "0-1\n");
+
+  std::vector<std::pair<sloc::LogLevel, std::string>> logs;
+  sloc::set_log_callback(
+    [&](sloc::LogLevel lv, const char * tag, const std::string & msg) {
+      if (std::string(tag) == "governor") {
+        logs.emplace_back(lv, msg);
+      }
+    });
+
+  sloc::gov::GovernorConfig cfg;
+  cfg.proc_root = proc_root.string();
+  cfg.sysfs_cpu_root = sys_cpu.string();
+  cfg.thermal_root = thermal.string();
+  cfg.cgroup_root = cgroup.string();
+  cfg.disk_watch_path = root.string();
+  cfg.dry_run = true;
+  cfg.only_current_process = true;
+  cfg.enable_external_monitor = false;
+  cfg.enable_core_audit = true;
+  cfg.require_exclusive_core = true;
+  cfg.expected_exclusive_cpus = {2, 3};
+  cfg.core_stolen_warn_pct = 10.0;
+  cfg.core_nonvoluntary_ctx_warn = 5u;
+  cfg.static_audit_period_ticks = 1;
+
+  sloc::gov::ResourceGovernor gov(cfg);
+
+  // 1. 合规基线
+  const auto st1 = gov.tick(1.0, 0.0);
+  EXPECT_TRUE(st1.core_audit.audited);
+  EXPECT_TRUE(st1.core_audit.compliant);
+  EXPECT_FALSE(st1.core_audit.contention_active);
+  EXPECT_EQ(st1.core_audit.external_overlapping_procs, 0u);
+  EXPECT_EQ(st1.core_audit.overlapping_irqs, 0u);
+  ASSERT_FALSE(logs.empty());
+  EXPECT_EQ(logs.back().first, sloc::LogLevel::kInfo);
+  EXPECT_NE(logs.back().second.find("core_audit OK"), std::string::npos);
+
+  // 2. 模拟系统配置不合规 + 运行期核被抢占：
+  //    外部进程与 IRQ 落入 CPU 3；CPU 3 产生大量外部 busy ticks；RT 线程非自愿切换暴涨
+  write_text_file(
+    proc_root / "9001" / "status",
+    "Name:\tffmpeg\nVmSize:\t50000 kB\nCpus_allowed_list:\t0-5\n");
+  write_text_file(proc_root / "irq" / "42" / "smp_affinity_list", "3\n");
+  write_text_file(
+    proc_root / self_pid_s / "task" / self_pid_s / "status",
+    "Name:\tsloc_match\nVmSize:\t102400 kB\nCpus_allowed_list:\t3\n"
+    "nonvoluntary_ctxt_switches:\t14\n");
+  write_text_file(
+    proc_root / self_pid_s / "task" / self_pid_s / "stat",
+    make_stat(self_pid_s, 110, 3));
+  write_text_file(
+    proc_root / "stat",
+    "cpu  1100 0 110 9050 0 0 0 0\n"
+    "cpu0 210 0 20 1850 0 0 0 0\n"
+    "cpu1 210 0 20 1850 0 0 0 0\n"
+    "cpu2 100 0 0 1980 0 0 0 0\n"
+    "cpu3 160 0 20 1910 0 0 0 0\n");
+
+  const auto st2 = gov.tick(2.0, 0.0);
+  EXPECT_FALSE(st2.core_audit.compliant);
+  EXPECT_TRUE(st2.core_audit.contention_active);
+  EXPECT_GE(st2.core_audit.external_overlapping_procs, 1u);
+  EXPECT_GE(st2.core_audit.overlapping_irqs, 1u);
+  EXPECT_EQ(st2.core_audit.rt_nonvoluntary_ctx_delta, 12u);
+  EXPECT_GT(st2.core_audit.max_stolen_cpu_pct, 10.0);
+
+  bool saw_core_anom = false;
+  for (const auto & a : st2.anomalies) {
+    if (a.reason == "CORE_CONTENTION") {saw_core_anom = true;}
+  }
+  EXPECT_TRUE(saw_core_anom);
+
+  bool saw_mismatch_log = false;
+  bool saw_contention_log = false;
+  for (const auto & lg : logs) {
+    if (lg.first == sloc::LogLevel::kWarn &&
+      lg.second.find("core_audit MISMATCH") != std::string::npos)
+    {
+      saw_mismatch_log = true;
+    }
+    if (lg.first == sloc::LogLevel::kWarn &&
+      lg.second.find("core_audit CONTENTION") != std::string::npos)
+    {
+      saw_contention_log = true;
+    }
+  }
+  EXPECT_TRUE(saw_mismatch_log);
+  EXPECT_TRUE(saw_contention_log);
+
+  sloc::set_log_callback(nullptr);
   fs::remove_all(root);
 }
 
