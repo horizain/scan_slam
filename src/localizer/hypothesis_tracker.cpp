@@ -835,7 +835,6 @@ void LocalizerCore::seed_ambiguous_hypotheses(
     odom_at_last_scan_ = last_odom_;
   }
   state_ = LocState::GLOBAL;
-  global_fail_streak_ = 0;
   out.pose = last_pose_;
   out.covariance = last_cov();
   out.state = state_;
@@ -843,6 +842,11 @@ void LocalizerCore::seed_ambiguous_hypotheses(
   out.score = best.eff_score;
   out.inlier_ratio = best.inlier;
   out.reject_streak = reject_streak_;
+  if (!hypotheses_.empty()) {
+    global_fail_streak_ = 0;
+  } else {
+    apply_global_timeout_if_needed(out);
+  }
 }
 
 void LocalizerCore::commit_global_tracking_lock(
@@ -1015,6 +1019,11 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         const bool timed_out_weak = gres.timed_out &&
           (best.eff_score < cfg_.hyp_min_score || best.inlier < cfg_.hyp_min_inlier);
         const bool timed_out_ambiguous = gres.timed_out && ambiguous;
+        const bool soft_hyp_only = (gres.source == "atlas_bev_hyp");
+        const bool below_min_floor =
+          best.eff_score < cfg_.min_score ||
+          best.inlier < cfg_.min_inlier_ratio ||
+          (cfg_.use_visibility_check && best.wall_visibility < cfg_.min_wall_visibility);
 
         {
           std::ostringstream msg;
@@ -1046,8 +1055,24 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
           out.reject_streak = reject_streak_;
           return true;
         }
-        if (ambiguous || timed_out_weak) {
-          seed_ambiguous_hypotheses(dedup, gres, timed_out_weak, out);
+        if (ambiguous || timed_out_weak || soft_hyp_only) {
+          seed_ambiguous_hypotheses(dedup, gres, timed_out_weak || soft_hyp_only, out);
+          return true;
+        }
+        if (below_min_floor) {
+          clear_hypotheses();
+          if (has_odom_ && !first_fix_) {
+            odom_at_last_scan_ = last_odom_;
+          }
+          state_ = LocState::GLOBAL;
+          out.pose = last_pose_;
+          out.covariance = last_cov();
+          out.state = state_;
+          out.accepted = false;
+          out.score = best.eff_score;
+          out.inlier_ratio = best.inlier;
+          out.reject_streak = reject_streak_;
+          apply_global_timeout_if_needed(out);
           return true;
         }
 
