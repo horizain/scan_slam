@@ -40,8 +40,7 @@ inline void append_governor_diagnostics(
       st.message += " (governor shedding)";
     }
   } else if (st.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
-    gs.core_audit.audited && (!gs.core_audit.compliant || gs.core_audit.contention_active))
-  {
+    gs.core_audit.audited && (!gs.core_audit.compliant || gs.core_audit.contention_active)) {
     st.level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
     st.message += " (core_audit: " + gs.core_audit.summary + ")";
   }

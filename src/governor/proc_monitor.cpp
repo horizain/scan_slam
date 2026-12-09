@@ -869,8 +869,7 @@ CoreAuditStatus ProcMonitor::audit_core_exclusivity(
       "allowed_cpus=[" + format_cpu_list_str(st.process_allowed_cpus) +
       "]!=expected=[" + format_cpu_list_str(st.expected_exclusive_cpus) + "]");
   } else if (cfg.require_exclusive_core && !online_cpus.empty() &&
-    st.process_allowed_cpus.size() >= online_cpus.size())
-  {
+    st.process_allowed_cpus.size() >= online_cpus.size()) {
     st.compliant = false;
     issues.push_back(
       "process_unpinned(allowed=[" + format_cpu_list_str(st.process_allowed_cpus) +
