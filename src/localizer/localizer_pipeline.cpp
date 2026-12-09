@@ -196,8 +196,8 @@ void LocalizerPipeline::set_fine_mode(bool on)
 bool LocalizerPipeline::set_matcher(const std::string & name)
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
-  if (grid_) {
-    auto m = make_matcher(name, grid_.get(), cfg_.ndt_voxel);
+  if (field_) {
+    auto m = make_matcher(name, &field_->grid(), cfg_.ndt_voxel);
     if (!m) {return false;}
     matcher_ = std::move(m);
     core_->set_matcher(matcher_);

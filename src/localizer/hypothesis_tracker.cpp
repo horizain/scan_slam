@@ -580,6 +580,370 @@ int LocalizerCore::anomaly_count() const
   return cnt;
 }
 
+std::vector<LocalizerCore::GlobalEvalCand> LocalizerCore::evaluate_global_candidates(
+  const GlobalResult & gres, const Scan & active_scan) const
+{
+  std::vector<Pose2> raw_cands;
+  raw_cands.reserve(1 + gres.alternates.size());
+  raw_cands.push_back(gres.pose);
+  for (const auto & alt : gres.alternates) {
+    if (is_finite_pose(alt)) {
+      raw_cands.push_back(alt);
+    }
+  }
+
+  MatchOptions cand_opt = cfg_.match_opt;
+  cand_opt.window_lin = std::max(cand_opt.window_lin, 0.20);
+  cand_opt.window_ang = std::max(cand_opt.window_ang, 0.15);
+
+  std::vector<GlobalEvalCand> cands;
+  cands.reserve(raw_cands.size());
+
+  for (std::size_t i = 0; i < raw_cands.size(); ++i) {
+    const Pose2 & p0 = raw_cands[i];
+    const MatchResult mr = matcher_->match(*field_, p0, active_scan, cand_opt);
+    GlobalEvalCand ec;
+    if (mr.valid && is_finite_pose(mr.pose) &&
+      std::isfinite(mr.score) && std::isfinite(mr.inlier_ratio))
+    {
+      ec.pose = Pose2(mr.pose.x, mr.pose.y, wrap_angle(mr.pose.theta));
+      const ScanObservation obs = evaluate_observation(
+        *field_, ec.pose, active_scan, mr.score, mr.inlier_ratio,
+        cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
+      ec.eff_score = obs.global_rank_score();
+      ec.inlier = obs.geom_inlier;
+      ec.wall_visibility = obs.wall_visibility;
+      ec.frontier_visibility = obs.frontier_visibility;
+      if (is_valid_spd_cov3(mr.covariance)) {
+        ec.cov = 0.5 * (mr.covariance + mr.covariance.transpose());
+        ec.has_cov = true;
+      }
+    } else if (i == 0 && std::isfinite(gres.score)) {
+      ec.pose = Pose2(p0.x, p0.y, wrap_angle(p0.theta));
+      const double raw_in = compute_inlier_ratio(
+        *field_, ec.pose, active_scan, cfg_.match_opt.inlier_gate);
+      const ScanObservation obs = evaluate_observation(
+        *field_, ec.pose, active_scan, gres.score, raw_in,
+        cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
+      ec.eff_score = obs.global_rank_score();
+      ec.inlier = obs.geom_inlier;
+      ec.wall_visibility = obs.wall_visibility;
+      ec.frontier_visibility = obs.frontier_visibility;
+    } else {
+      continue;
+    }
+    if (ec.eff_score > 0.10) {
+      cands.push_back(ec);
+    }
+  }
+
+  std::sort(cands.begin(), cands.end(),
+    [](const GlobalEvalCand & a, const GlobalEvalCand & b) {
+      return a.eff_score > b.eff_score;
+    });
+
+  std::vector<GlobalEvalCand> dedup;
+  dedup.reserve(cands.size());
+  for (const auto & c : cands) {
+    bool same = false;
+    for (const auto & k : dedup) {
+      if (std::hypot(c.pose.x - k.pose.x, c.pose.y - k.pose.y) < 0.50 &&
+        std::abs(wrap_angle(c.pose.theta - k.pose.theta)) < 0.35)
+      {
+        same = true;
+        break;
+      }
+    }
+    if (!same) {
+      dedup.push_back(c);
+    }
+  }
+
+  if (dedup.empty()) {
+    std::ostringstream msg;
+    msg << "req_id=" << gres.request_id
+        << " source=" << (gres.source.empty() ? "unknown" : gres.source)
+        << " reason=no_usable_candidate timed_out=" << gres.timed_out
+        << " expanded=" << gres.expanded_nodes << " raw_score=" << gres.score
+        << " raw_candidates=" << raw_cands.size();
+    log_message(LogLevel::kInfo, "GLOBAL_VERIFY", msg.str());
+    return dedup;
+  }
+
+  // MapPrior 孪生区主动交叉验证：最优候选落在自相似区时，
+  // 主动探测全部孪生锚点，防止 B&B 漏峰
+  if (cfg_.use_map_prior && active_scan.points.size() >= 16) {
+    const LocalMapPrior mp = field_->queryPrior(dedup[0].pose.x, dedup[0].pose.y);
+    if (mp.has_twins) {
+      for (const auto & tp : mp.twin_positions) {
+        for (int m = 0; m < 4; ++m) {
+          const Pose2 tseed(
+            tp.x(), tp.y(), wrap_angle(dedup[0].pose.theta + m * (0.5 * kPi)));
+          bool already_near = false;
+          for (const auto & k : dedup) {
+            if (std::hypot(tseed.x - k.pose.x, tseed.y - k.pose.y) < 1.2 &&
+              std::abs(wrap_angle(tseed.theta - k.pose.theta)) < 0.45)
+            {
+              already_near = true;
+              break;
+            }
+          }
+          if (already_near) {continue;}
+          const MatchResult tmr = matcher_->match(*field_, tseed, active_scan, cand_opt);
+          if (!tmr.valid || !is_finite_pose(tmr.pose) ||
+            !std::isfinite(tmr.score) || !std::isfinite(tmr.inlier_ratio))
+          {
+            continue;
+          }
+          GlobalEvalCand tc;
+          tc.from_twin = true;
+          tc.pose = Pose2(tmr.pose.x, tmr.pose.y, wrap_angle(tmr.pose.theta));
+          const ScanObservation tobs = evaluate_observation(
+            *field_, tc.pose, active_scan, tmr.score, tmr.inlier_ratio,
+            cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
+          tc.eff_score = tobs.global_rank_score();
+          tc.inlier = tobs.geom_inlier;
+          tc.wall_visibility = tobs.wall_visibility;
+          tc.frontier_visibility = tobs.frontier_visibility;
+          if (tc.eff_score >= cfg_.min_score) {
+            if (is_valid_spd_cov3(tmr.covariance)) {
+              tc.cov = 0.5 * (tmr.covariance + tmr.covariance.transpose());
+              tc.has_cov = true;
+            }
+            dedup.push_back(tc);
+          }
+        }
+      }
+      std::sort(dedup.begin(), dedup.end(),
+        [](const GlobalEvalCand & a, const GlobalEvalCand & b) {
+          return a.eff_score > b.eff_score;
+        });
+    }
+  }
+
+  if (has_external_anchor_ ||
+    (intensity_layer_ != nullptr && !intensity_layer_->empty() &&
+    active_scan.hasIntensities()))
+  {
+    for (auto & d : dedup) {
+      const double b = compute_reflector_and_anchor_bonus(
+        intensity_layer_.get(), d.pose, active_scan,
+        cfg_.reflector_intensity_thresh, cfg_.reflector_global_bonus,
+        has_external_anchor_, external_anchor_pose_,
+        external_anchor_radius_m_, external_anchor_bonus_);
+      if (b > 0.0) {
+        d.eff_score = std::min(1.0, d.eff_score + b);
+      }
+    }
+    std::sort(dedup.begin(), dedup.end(),
+      [](const GlobalEvalCand & a, const GlobalEvalCand & b) {
+        return a.eff_score > b.eff_score;
+      });
+  }
+
+  return dedup;
+}
+
+bool LocalizerCore::try_guard_global_jump(
+  const std::vector<GlobalEvalCand> & dedup, const Scan & active_scan, CoreOutput & out)
+{
+  if (!first_fix_ || manual_global_ || dedup.empty()) {
+    return false;
+  }
+  const auto & best = dedup[0];
+  const double jump_dist = std::hypot(
+    best.pose.x - last_pose_.x, best.pose.y - last_pose_.y);
+  const double jump_ang = std::abs(
+    wrap_angle(best.pose.theta - last_pose_.theta));
+  if (jump_dist <= cfg_.global_jump_min_dist && jump_ang <= 0.8) {
+    return false;
+  }
+  MatchResult local_mr = matcher_->match(*field_, last_pose_, active_scan, cfg_.match_opt);
+  const bool local_valid = local_mr.valid &&
+    is_finite_pose(local_mr.pose) &&
+    std::isfinite(local_mr.score) &&
+    std::isfinite(local_mr.inlier_ratio);
+  ScanObservation local_obs;
+  if (local_valid) {
+    local_obs = evaluate_observation(
+      *field_, local_mr.pose, active_scan, local_mr.score, local_mr.inlier_ratio,
+      cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
+    local_mr.score = local_obs.global_rank_score();
+  }
+  const bool local_healthy = local_valid &&
+    local_obs.wall_visibility >= cfg_.min_wall_visibility &&
+    local_mr.score >= cfg_.min_score &&
+    local_mr.inlier_ratio >= cfg_.min_inlier_ratio;
+  if (!local_healthy || best.eff_score >= local_mr.score + cfg_.global_jump_score_margin) {
+    return false;
+  }
+
+  last_pose_ = Pose2(local_mr.pose.x, local_mr.pose.y, wrap_angle(local_mr.pose.theta));
+  state_ = LocState::TRACKING;
+  reject_streak_ = 0;
+  global_fail_streak_ = 0;
+  stable_tracking_streak_ = 0;
+  anomaly_window_.clear();
+  std::vector<Pose2> far_hyps;
+  far_hyps.reserve(dedup.size());
+  for (const auto & d : dedup) {
+    far_hyps.push_back(d.pose);
+  }
+  add_hypotheses(far_hyps);
+
+  out.pose = last_pose_;
+  out.covariance = last_cov();
+  out.state = state_;
+  out.accepted = true;
+  out.score = local_mr.score;
+  out.inlier_ratio = local_mr.inlier_ratio;
+  out.reject_streak = 0;
+  return true;
+}
+
+void LocalizerCore::seed_ambiguous_hypotheses(
+  const std::vector<GlobalEvalCand> & dedup, const GlobalResult & gres,
+  bool timed_out_weak, CoreOutput & out)
+{
+  const auto & best = dedup[0];
+  clear_hypotheses();
+  const double p_bg = std::clamp(cfg_.min_score, 0.10, 0.60);
+  const double keep_floor = std::max(cfg_.min_score, best.eff_score - 0.20);
+  for (const auto & d : dedup) {
+    if (d.eff_score < keep_floor || hypotheses_.size() >= cfg_.max_hypotheses) {
+      continue;
+    }
+    // 超时截断产生的低内点垃圾候选不得入队，避免阻断指数退避重试或旋转期单峰误锁
+    if (timed_out_weak && d.inlier < cfg_.min_inlier_ratio) {
+      continue;
+    }
+    Hypothesis h;
+    h.pose = d.pose;
+    h.seed_pose = d.pose;
+    h.log_weight = 6.0 * std::log(std::max(d.eff_score, 0.05) / p_bg);
+    h.confirm_count = (d.eff_score >= cfg_.hyp_min_score &&
+      d.inlier >= cfg_.hyp_min_inlier) ? 1 : 0;
+    h.last_score = d.eff_score;
+    h.ema_score = d.eff_score;
+    h.eval_count = 1;
+    h.seeded_ambiguous = true;
+    h.from_timed_out_weak = timed_out_weak;
+    h.source_request_id = gres.request_id;
+    hypotheses_.push_back(h);
+  }
+  if (has_odom_ && !first_fix_) {
+    odom_at_last_scan_ = last_odom_;
+  }
+  state_ = LocState::GLOBAL;
+  global_fail_streak_ = 0;
+  out.pose = last_pose_;
+  out.covariance = last_cov();
+  out.state = state_;
+  out.accepted = false;
+  out.score = best.eff_score;
+  out.inlier_ratio = best.inlier;
+  out.reject_streak = reject_streak_;
+}
+
+void LocalizerCore::commit_global_tracking_lock(
+  const Pose2 & pose, const Cov3 & cov, double score, double inlier_ratio,
+  const std::vector<Pose2> & backup_hyps, CoreOutput & out)
+{
+  last_pose_ = Pose2(pose.x, pose.y, wrap_angle(pose.theta));
+  const double prev_bvar = std::isfinite(P4_(3, 3)) ? P4_(3, 3) : 0.0;
+  P4_ = Cov4::Zero();
+  P4_.topLeftCorner<3, 3>() = cov;
+  P4_(3, 3) = std::max(std::max(1e-9, cfg_.gyro_bias_init_var), prev_bvar);
+  const double max_b = std::max(0.0, cfg_.max_gyro_bias);
+  gyro_bias_ = std::isfinite(gyro_bias_) ? std::clamp(gyro_bias_, -max_b, max_b) : 0.0;
+  if (has_odom_) {
+    odom_at_last_scan_ = last_odom_;
+  }
+  if (has_imu_) {
+    imu_yaw_at_last_scan_ = imu_yaw_;
+  }
+  imu_dt_accum_ = 0.0;
+  imu_consumed_ = true;
+  state_ = LocState::TRACKING;
+  manual_global_ = false;
+  reject_streak_ = 0;
+  global_fail_streak_ = 0;
+  stable_tracking_streak_ = 0;
+  first_fix_ = true;
+  clear_hypotheses();
+  anomaly_window_.clear();
+  if (!backup_hyps.empty()) {
+    add_hypotheses(backup_hyps);
+  }
+
+  out.pose = last_pose_;
+  out.covariance = last_cov();
+  out.state = state_;
+  out.accepted = true;
+  out.score = score;
+  out.inlier_ratio = inlier_ratio;
+  out.reject_streak = 0;
+}
+
+void LocalizerCore::handle_legacy_global_fn(const Scan & active_scan, CoreOutput & out)
+{
+  Pose2 g{};
+  double sc = 0.0;
+  if (!global_fn_(active_scan, g, sc) || !is_finite_pose(g) || !std::isfinite(sc)) {
+    return;
+  }
+  if (first_fix_ && !manual_global_) {
+    const double jump_dist = std::hypot(g.x - last_pose_.x, g.y - last_pose_.y);
+    if (jump_dist > cfg_.global_jump_min_dist) {
+      const MatchResult local_mr = matcher_->match(
+        *field_, last_pose_, active_scan, cfg_.match_opt);
+      const bool local_healthy = local_mr.valid &&
+        is_finite_pose(local_mr.pose) &&
+        std::isfinite(local_mr.score) &&
+        std::isfinite(local_mr.inlier_ratio) &&
+        local_mr.score >= cfg_.min_score &&
+        local_mr.inlier_ratio >= cfg_.min_inlier_ratio;
+      if (local_healthy && sc < local_mr.score + cfg_.global_jump_score_margin) {
+        last_pose_ = Pose2(
+          local_mr.pose.x, local_mr.pose.y, wrap_angle(local_mr.pose.theta));
+        state_ = LocState::TRACKING;
+        reject_streak_ = 0;
+        global_fail_streak_ = 0;
+        stable_tracking_streak_ = 0;
+        anomaly_window_.clear();
+        add_hypotheses({g});
+
+        out.pose = last_pose_;
+        out.covariance = last_cov();
+        out.state = state_;
+        out.accepted = true;
+        out.score = local_mr.score;
+        out.inlier_ratio = local_mr.inlier_ratio;
+        out.reject_streak = 0;
+        return;
+      }
+    }
+  }
+  const Pose2 wrapped(g.x, g.y, wrap_angle(g.theta));
+  const double inlier = compute_inlier_ratio(
+    *field_, wrapped, active_scan, cfg_.match_opt.inlier_gate);
+  commit_global_tracking_lock(wrapped, Cov3::Identity() * 0.04, sc, inlier, {}, out);
+}
+
+void LocalizerCore::apply_global_timeout_if_needed(CoreOutput & out)
+{
+  if (!out.accepted && state_ == LocState::GLOBAL && cfg_.global_timeout_scans > 0) {
+    ++global_fail_streak_;
+    if (global_fail_streak_ >= cfg_.global_timeout_scans) {
+      state_ = LocState::LOST;
+      manual_global_ = false;
+      global_fail_streak_ = 0;
+      out.state = state_;
+      out.diag.global_timeout_lost = true;
+    }
+  }
+}
+
 bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & out)
 {
   Pose2 delta{};
@@ -591,9 +955,6 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
   }
   if (!hypotheses_.empty()) {
     propagate_hypotheses(delta);
-  }
-
-  if (!hypotheses_.empty()) {
     if (try_promote_hypotheses(active_scan, delta, out)) {
       return true;
     }
@@ -632,229 +993,12 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         builtin_beams_sub_, eff_ang_step, builtin_n_hyps_,
         builtin_max_time_ms_);
     if (gres.valid && is_finite_pose(gres.pose)) {
-      std::vector<Pose2> raw_cands;
-      raw_cands.reserve(1 + gres.alternates.size());
-      raw_cands.push_back(gres.pose);
-      for (const auto & alt : gres.alternates) {
-        if (is_finite_pose(alt)) {
-          raw_cands.push_back(alt);
-        }
-      }
-
-      MatchOptions cand_opt = cfg_.match_opt;
-      cand_opt.window_lin = std::max(cand_opt.window_lin, 0.20);
-      cand_opt.window_ang = std::max(cand_opt.window_ang, 0.15);
-
-      struct EvalCand
-      {
-        Pose2 pose;
-        double eff_score{0.0};
-        double inlier{0.0};
-        double wall_visibility{1.0};
-        double frontier_visibility{1.0};
-        Cov3 cov{Cov3::Identity() * 0.04};
-        bool has_cov{false};
-        bool from_twin{false};
-      };
-      std::vector<EvalCand> cands;
-      cands.reserve(raw_cands.size());
-
-      for (std::size_t i = 0; i < raw_cands.size(); ++i) {
-        const Pose2 & p0 = raw_cands[i];
-        const MatchResult mr = matcher_->match(*field_, p0, active_scan, cand_opt);
-        EvalCand ec;
-        if (mr.valid && is_finite_pose(mr.pose) &&
-          std::isfinite(mr.score) && std::isfinite(mr.inlier_ratio))
-        {
-          ec.pose = Pose2(mr.pose.x, mr.pose.y, wrap_angle(mr.pose.theta));
-          const ScanObservation obs = evaluate_observation(
-            *field_, ec.pose, active_scan, mr.score, mr.inlier_ratio,
-            cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
-          ec.eff_score = obs.global_rank_score();
-          ec.inlier = obs.geom_inlier;
-          ec.wall_visibility = obs.wall_visibility;
-          ec.frontier_visibility = obs.frontier_visibility;
-          if (is_valid_spd_cov3(mr.covariance)) {
-            ec.cov = 0.5 * (mr.covariance + mr.covariance.transpose());
-            ec.has_cov = true;
-          }
-        } else if (i == 0 && std::isfinite(gres.score)) {
-          ec.pose = Pose2(p0.x, p0.y, wrap_angle(p0.theta));
-          const double raw_in = compute_inlier_ratio(
-            *field_, ec.pose, active_scan, cfg_.match_opt.inlier_gate);
-          const ScanObservation obs = evaluate_observation(
-            *field_, ec.pose, active_scan, gres.score, raw_in,
-            cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
-          ec.eff_score = obs.global_rank_score();
-          ec.inlier = obs.geom_inlier;
-          ec.wall_visibility = obs.wall_visibility;
-          ec.frontier_visibility = obs.frontier_visibility;
-        } else {
-          continue;
-        }
-        if (ec.eff_score > 0.10) {
-          cands.push_back(ec);
-        }
-      }
-
-      std::sort(cands.begin(), cands.end(),
-        [](const EvalCand & a, const EvalCand & b) {
-          return a.eff_score > b.eff_score;
-        });
-
-      std::vector<EvalCand> dedup;
-      dedup.reserve(cands.size());
-      for (const auto & c : cands) {
-        bool same = false;
-        for (const auto & k : dedup) {
-          if (std::hypot(c.pose.x - k.pose.x, c.pose.y - k.pose.y) < 0.50 &&
-            std::abs(wrap_angle(c.pose.theta - k.pose.theta)) < 0.35)
-          {
-            same = true;
-            break;
-          }
-        }
-        if (!same) {
-          dedup.push_back(c);
-        }
-      }
-
-      if (dedup.empty()) {
-        std::ostringstream msg;
-        msg << "req_id=" << gres.request_id
-            << " source=" << (gres.source.empty() ? "unknown" : gres.source)
-            << " reason=no_usable_candidate timed_out=" << gres.timed_out
-            << " expanded=" << gres.expanded_nodes << " raw_score=" << gres.score
-            << " raw_candidates=" << raw_cands.size();
-        log_message(LogLevel::kInfo, "GLOBAL_VERIFY", msg.str());
-      }
+      const std::vector<GlobalEvalCand> dedup = evaluate_global_candidates(gres, active_scan);
       if (!dedup.empty()) {
-        // MapPrior 孪生区主动交叉验证：最优候选落在自相似区时，
-        // 主动探测全部孪生锚点，防止 B&B 漏峰
-        if (cfg_.use_map_prior && active_scan.points.size() >= 16) {
-          const LocalMapPrior mp = field_->queryPrior(dedup[0].pose.x, dedup[0].pose.y);
-          if (mp.has_twins) {
-            for (const auto & tp : mp.twin_positions) {
-              for (int m = 0; m < 4; ++m) {
-                const Pose2 tseed(
-                  tp.x(), tp.y(), wrap_angle(dedup[0].pose.theta + m * (0.5 * kPi)));
-                bool already_near = false;
-                for (const auto & k : dedup) {
-                  if (std::hypot(tseed.x - k.pose.x, tseed.y - k.pose.y) < 1.2 &&
-                    std::abs(wrap_angle(tseed.theta - k.pose.theta)) < 0.45)
-                  {
-                    already_near = true;
-                    break;
-                  }
-                }
-                if (already_near) {continue;}
-                const MatchResult tmr = matcher_->match(
-                  *field_, tseed, active_scan, cand_opt);
-                if (!tmr.valid || !is_finite_pose(tmr.pose) ||
-                  !std::isfinite(tmr.score) || !std::isfinite(tmr.inlier_ratio))
-                {
-                  continue;
-                }
-                EvalCand tc;
-                tc.from_twin = true;
-                tc.pose = Pose2(tmr.pose.x, tmr.pose.y, wrap_angle(tmr.pose.theta));
-                const ScanObservation tobs = evaluate_observation(
-                  *field_, tc.pose, active_scan, tmr.score, tmr.inlier_ratio,
-                  cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
-                tc.eff_score = tobs.global_rank_score();
-                tc.inlier = tobs.geom_inlier;
-                tc.wall_visibility = tobs.wall_visibility;
-                tc.frontier_visibility = tobs.frontier_visibility;
-                if (tc.eff_score >= cfg_.min_score) {
-                  if (is_valid_spd_cov3(tmr.covariance)) {
-                    tc.cov = 0.5 * (tmr.covariance + tmr.covariance.transpose());
-                    tc.has_cov = true;
-                  }
-                  dedup.push_back(tc);
-                }
-              }
-            }
-            std::sort(dedup.begin(), dedup.end(),
-              [](const EvalCand & a, const EvalCand & b) {
-                return a.eff_score > b.eff_score;
-              });
-          }
+        if (try_guard_global_jump(dedup, active_scan, out)) {
+          return true;
         }
-
-        if (has_external_anchor_ ||
-          (intensity_layer_ != nullptr && !intensity_layer_->empty() &&
-          active_scan.hasIntensities()))
-        {
-          for (auto & d : dedup) {
-            const double b = compute_reflector_and_anchor_bonus(
-              intensity_layer_.get(), d.pose, active_scan,
-              cfg_.reflector_intensity_thresh, cfg_.reflector_global_bonus,
-              has_external_anchor_, external_anchor_pose_,
-              external_anchor_radius_m_, external_anchor_bonus_);
-            if (b > 0.0) {
-              d.eff_score = std::min(1.0, d.eff_score + b);
-            }
-          }
-          std::sort(dedup.begin(), dedup.end(),
-            [](const EvalCand & a, const EvalCand & b) {
-              return a.eff_score > b.eff_score;
-            });
-        }
-
         const auto & best = dedup[0];
-
-        if (first_fix_ && !manual_global_) {
-          const double jump_dist = std::hypot(
-            best.pose.x - last_pose_.x, best.pose.y - last_pose_.y);
-          const double jump_ang = std::abs(
-            wrap_angle(best.pose.theta - last_pose_.theta));
-          if (jump_dist > cfg_.global_jump_min_dist || jump_ang > 0.8) {
-            MatchResult local_mr = matcher_->match(
-              *field_, last_pose_, active_scan, cfg_.match_opt);
-            const bool local_valid = local_mr.valid &&
-              is_finite_pose(local_mr.pose) &&
-              std::isfinite(local_mr.score) &&
-              std::isfinite(local_mr.inlier_ratio);
-            ScanObservation local_obs;
-            if (local_valid) {
-              local_obs = evaluate_observation(
-                *field_, local_mr.pose, active_scan, local_mr.score, local_mr.inlier_ratio,
-                cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
-              local_mr.score = local_obs.global_rank_score();
-            }
-            const bool local_healthy = local_valid &&
-              local_obs.wall_visibility >= cfg_.min_wall_visibility &&
-              local_mr.score >= cfg_.min_score &&
-              local_mr.inlier_ratio >= cfg_.min_inlier_ratio;
-            if (local_healthy &&
-              best.eff_score < local_mr.score + cfg_.global_jump_score_margin)
-            {
-              last_pose_ = Pose2(
-                local_mr.pose.x, local_mr.pose.y, wrap_angle(local_mr.pose.theta));
-              state_ = LocState::TRACKING;
-              reject_streak_ = 0;
-              global_fail_streak_ = 0;
-              stable_tracking_streak_ = 0;
-              anomaly_window_.clear();
-              std::vector<Pose2> far_hyps;
-              far_hyps.reserve(dedup.size());
-              for (const auto & d : dedup) {
-                far_hyps.push_back(d.pose);
-              }
-              add_hypotheses(far_hyps);
-
-              out.pose = last_pose_;
-              out.covariance = last_cov();
-              out.state = state_;
-              out.accepted = true;
-              out.score = local_mr.score;
-              out.inlier_ratio = local_mr.inlier_ratio;
-              out.reject_streak = 0;
-              return true;
-            }
-          }
-        }
-
         double competing_eff = -1.0;
         for (std::size_t i = 1; i < dedup.size(); ++i) {
           const bool distinct =
@@ -868,12 +1012,8 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         }
         const bool ambiguous = competing_eff >= 0.0 &&
           (best.eff_score - competing_eff) < cfg_.hyp_ambiguity_margin;
-        // 搜索中途超时（未穷举全图）且最优候选未达高置信度门槛时，
-        // 转入多假设队列待后续观测或重试确认，防止半途截断的弱假峰直接锁定 TRACKING。
         const bool timed_out_weak = gres.timed_out &&
           (best.eff_score < cfg_.hyp_min_score || best.inlier < cfg_.hyp_min_inlier);
-        // 超时截断且已出现对称歧义：说明全图尚未搜完、真值可能不在不完整候选池内，
-        // 必须丢弃残缺候选池，立即放行更大预算的指数退避重搜，避免对称走廊里误晋升假峰。
         const bool timed_out_ambiguous = gres.timed_out && ambiguous;
 
         {
@@ -907,187 +1047,31 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
           return true;
         }
         if (ambiguous || timed_out_weak) {
-          clear_hypotheses();
-          const double p_bg = std::clamp(cfg_.min_score, 0.10, 0.60);
-          const double keep_floor = std::max(cfg_.min_score, best.eff_score - 0.20);
-          for (const auto & d : dedup) {
-            if (d.eff_score < keep_floor || hypotheses_.size() >= cfg_.max_hypotheses) {
-              continue;
-            }
-            // 超时截断产生的低内点垃圾候选不得入队，避免阻断指数退避重试或旋转期单峰误锁
-            if (timed_out_weak && d.inlier < cfg_.min_inlier_ratio) {
-              continue;
-            }
-            Hypothesis h;
-            h.pose = d.pose;
-            h.seed_pose = d.pose;
-            h.log_weight = 6.0 * std::log(std::max(d.eff_score, 0.05) / p_bg);
-            h.confirm_count = (d.eff_score >= cfg_.hyp_min_score &&
-              d.inlier >= cfg_.hyp_min_inlier) ? 1 : 0;
-            h.last_score = d.eff_score;
-            h.ema_score = d.eff_score;
-            h.eval_count = 1;
-            h.seeded_ambiguous = true;
-            h.from_timed_out_weak = timed_out_weak;
-            h.source_request_id = gres.request_id;
-            hypotheses_.push_back(h);
-          }
-          if (has_odom_ && !first_fix_) {
-            odom_at_last_scan_ = last_odom_;
-          }
-          state_ = LocState::GLOBAL;
-          global_fail_streak_ = 0;
-          out.pose = last_pose_;
-          out.covariance = last_cov();
-          out.state = state_;
-          out.accepted = false;
-          out.score = best.eff_score;
-          out.inlier_ratio = best.inlier;
-          out.reject_streak = reject_streak_;
+          seed_ambiguous_hypotheses(dedup, gres, timed_out_weak, out);
           return true;
         }
 
         has_external_anchor_ = false;
-        last_pose_ = best.pose;
-        const double prev_bvar = std::isfinite(P4_(3, 3)) ? P4_(3, 3) : 0.0;
-        P4_ = Cov4::Zero();
-        P4_.topLeftCorner<3, 3>() = best.has_cov ? best.cov : (Cov3::Identity() * 0.04);
-        P4_(3, 3) = std::max(std::max(1e-9, cfg_.gyro_bias_init_var), prev_bvar);
-        const double max_b = std::max(0.0, cfg_.max_gyro_bias);
-        gyro_bias_ = std::isfinite(gyro_bias_) ? std::clamp(gyro_bias_, -max_b, max_b) : 0.0;
-        if (has_odom_) {
-          odom_at_last_scan_ = last_odom_;
-        }
-        if (has_imu_) {
-          imu_yaw_at_last_scan_ = imu_yaw_;
-        }
-        imu_dt_accum_ = 0.0;
-        imu_consumed_ = true;
-        state_ = LocState::TRACKING;
-        manual_global_ = false;
-        reject_streak_ = 0;
-        global_fail_streak_ = 0;
-        stable_tracking_streak_ = 0;
-        first_fix_ = true;
-        clear_hypotheses();
-        anomaly_window_.clear();
-        {
-          // 孪生锚点仅作为后备假设，由运动门控 SPRT 证伪或晋升，不阻塞首次锁定
-          std::vector<Pose2> twin_hyps;
-          for (const auto & d : dedup) {
-            if (d.from_twin && d.eff_score >= best.eff_score - cfg_.hyp_ambiguity_margin) {
-              twin_hyps.push_back(d.pose);
-            }
-          }
-          if (!twin_hyps.empty()) {
-            add_hypotheses(twin_hyps);
+        std::vector<Pose2> twin_hyps;
+        for (const auto & d : dedup) {
+          if (d.from_twin && d.eff_score >= best.eff_score - cfg_.hyp_ambiguity_margin) {
+            twin_hyps.push_back(d.pose);
           }
         }
-
-        out.pose = last_pose_;
-        out.covariance = last_cov();
-        out.state = state_;
-        out.accepted = true;
-        out.score = best.eff_score;
-        out.inlier_ratio = best.inlier;
-        out.reject_streak = 0;
+        commit_global_tracking_lock(
+          best.pose, best.has_cov ? best.cov : (Cov3::Identity() * 0.04),
+          best.eff_score, best.inlier, twin_hyps, out);
         return true;
       }
     }
-    if (!out.accepted && state_ == LocState::GLOBAL && cfg_.global_timeout_scans > 0) {
-      ++global_fail_streak_;
-      if (global_fail_streak_ >= cfg_.global_timeout_scans) {
-        state_ = LocState::LOST;
-        manual_global_ = false;
-        global_fail_streak_ = 0;
-        out.state = state_;
-        out.diag.global_timeout_lost = true;
-      }
-    }
+    apply_global_timeout_if_needed(out);
     return true;
   }
 
   if (global_fn_) {
-    Pose2 g{};
-    double sc = 0.0;
-    if (global_fn_(active_scan, g, sc) && is_finite_pose(g) && std::isfinite(sc)) {
-      if (first_fix_ && !manual_global_) {
-        const double jump_dist = std::hypot(g.x - last_pose_.x, g.y - last_pose_.y);
-        if (jump_dist > cfg_.global_jump_min_dist) {
-          const MatchResult local_mr = matcher_->match(
-            *field_, last_pose_, active_scan, cfg_.match_opt);
-          const bool local_healthy = local_mr.valid &&
-            is_finite_pose(local_mr.pose) &&
-            std::isfinite(local_mr.score) &&
-            std::isfinite(local_mr.inlier_ratio) &&
-            local_mr.score >= cfg_.min_score &&
-            local_mr.inlier_ratio >= cfg_.min_inlier_ratio;
-          if (local_healthy && sc < local_mr.score + cfg_.global_jump_score_margin) {
-            last_pose_ = Pose2(
-              local_mr.pose.x, local_mr.pose.y, wrap_angle(local_mr.pose.theta));
-            state_ = LocState::TRACKING;
-            reject_streak_ = 0;
-            global_fail_streak_ = 0;
-            stable_tracking_streak_ = 0;
-            anomaly_window_.clear();
-            add_hypotheses({g});
-
-            out.pose = last_pose_;
-            out.covariance = last_cov();
-            out.state = state_;
-            out.accepted = true;
-            out.score = local_mr.score;
-            out.inlier_ratio = local_mr.inlier_ratio;
-            out.reject_streak = 0;
-            return true;
-          }
-        }
-      }
-
-      last_pose_ = Pose2(g.x, g.y, wrap_angle(g.theta));
-      const double prev_bvar = std::isfinite(P4_(3, 3)) ? P4_(3, 3) : 0.0;
-      P4_ = Cov4::Zero();
-      P4_.topLeftCorner<3, 3>() = Cov3::Identity() * 0.04;
-      P4_(3, 3) = std::max(std::max(1e-9, cfg_.gyro_bias_init_var), prev_bvar);
-      const double max_b = std::max(0.0, cfg_.max_gyro_bias);
-      gyro_bias_ = std::isfinite(gyro_bias_) ? std::clamp(gyro_bias_, -max_b, max_b) : 0.0;
-      if (has_odom_) {
-        odom_at_last_scan_ = last_odom_;
-      }
-      if (has_imu_) {
-        imu_yaw_at_last_scan_ = imu_yaw_;
-      }
-      imu_dt_accum_ = 0.0;
-      imu_consumed_ = true;
-      state_ = LocState::TRACKING;
-      manual_global_ = false;
-      reject_streak_ = 0;
-      global_fail_streak_ = 0;
-      stable_tracking_streak_ = 0;
-      first_fix_ = true;
-      clear_hypotheses();
-      anomaly_window_.clear();
-
-      out.pose = last_pose_;
-      out.covariance = last_cov();
-      out.state = state_;
-      out.accepted = true;
-      out.score = sc;
-      out.inlier_ratio = compute_inlier_ratio(
-        *field_, last_pose_, active_scan, cfg_.match_opt.inlier_gate);
-      out.reject_streak = 0;
-    }
+    handle_legacy_global_fn(active_scan, out);
   }
-  if (!out.accepted && state_ == LocState::GLOBAL && cfg_.global_timeout_scans > 0) {
-    ++global_fail_streak_;
-    if (global_fail_streak_ >= cfg_.global_timeout_scans) {
-      state_ = LocState::LOST;
-      manual_global_ = false;
-      global_fail_streak_ = 0;
-      out.state = state_;
-      out.diag.global_timeout_lost = true;
-    }
-  }
+  apply_global_timeout_if_needed(out);
   return true;
 }
 
