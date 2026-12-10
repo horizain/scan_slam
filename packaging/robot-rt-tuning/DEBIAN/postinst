@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Copyright 2026 horizain
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -euo pipefail
+
+if [[ "${1:-}" != "configure" ]]; then
+  exit 0
+fi
+
+# 1. Generate topology-aware systemd CPUAffinity drop-ins
+/usr/local/lib/robot-rt-tuning/apply_profile.sh
+
+ROBOT_DISABLE_APT_TIMERS=1
+if [[ -f /etc/default/robot-rt-tuning ]]; then
+  # shellcheck disable=SC1091
+  source /etc/default/robot-rt-tuning
+fi
+
+# 2. Configure systemd services when systemd is running
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  systemctl daemon-reload || true
+
+  # Disable irqbalance so hardware IRQs stay pinned to housekeeping cores
+  if systemctl list-unit-files irqbalance.service >/dev/null 2>&1; then
+    systemctl stop irqbalance.service 2>/dev/null || true
+    systemctl disable irqbalance.service 2>/dev/null || true
+  fi
+
+  # Disable background apt timers to prevent eMMC I/O stalls during robot operation
+  if [[ "${ROBOT_DISABLE_APT_TIMERS}" == "1" ]]; then
+    for unit in apt-daily.timer apt-daily-upgrade.timer; do
+      if systemctl list-unit-files "${unit}" >/dev/null 2>&1; then
+        systemctl stop "${unit}" 2>/dev/null || true
+        systemctl disable "${unit}" 2>/dev/null || true
+      fi
+    done
+  fi
+
+  systemctl enable robot-rt-tuning.service 2>/dev/null || true
+  systemctl start robot-rt-tuning.service 2>/dev/null || true
+fi
+
+# 3. Signal reboot required so PID 1 picks up /etc/systemd/system.conf.d/10-robot-cpu-affinity.conf
+if [[ -d /var/run ]]; then
+  touch /var/run/reboot-required 2>/dev/null || true
+fi
+
+echo "[robot-rt-tuning] Installation complete. Reboot once to enforce PID 1 CPUAffinity isolation."
+echo "[robot-rt-tuning] Verify after reboot with: robot-rt-check"

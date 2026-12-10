@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Copyright 2026 horizain
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Production inspection tool for robot-rt-tuning OS isolation fences.
+# Exits 0 if all checks pass, 1 if any mismatch is detected.
+
+set -euo pipefail
+
+ROOT_DIR="${ROBOT_RT_ROOT:-}"
+CONF_FILE="${ROOT_DIR}/etc/default/robot-rt-tuning"
+SYS_CONF="${ROOT_DIR}/etc/systemd/system.conf.d/10-robot-cpu-affinity.conf"
+SVC_DROPIN="${ROOT_DIR}/etc/systemd/system/scan-localizer.service.d/10-robot-rt-tuning.conf"
+
+ROBOT_PROFILE="lite"
+ROBOT_CPUFREQ_GOVERNOR="performance"
+if [[ -f "${CONF_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${CONF_FILE}"
+fi
+
+FAILS=0
+pass() { echo "[PASS] $*"; }
+fail() { echo "[FAIL] $*"; FAILS=$((FAILS + 1)); }
+info() { echo "[INFO] $*"; }
+
+info "Checking robot-rt-tuning status (profile=${ROBOT_PROFILE})..."
+
+if [[ -f "${SYS_CONF}" ]]; then
+  SYS_AFF="$(grep -E '^CPUAffinity=' "${SYS_CONF}" | head -n1 | cut -d= -f2 || true)"
+  if [[ -n "${SYS_AFF}" ]]; then
+    pass "systemd global CPUAffinity configured: [${SYS_AFF}]"
+  else
+    fail "CPUAffinity missing in ${SYS_CONF}"
+  fi
+else
+  fail "Missing ${SYS_CONF} (run apply_profile.sh)"
+fi
+
+LOC_CPUS_CSV=""
+if [[ -f "${SVC_DROPIN}" ]]; then
+  LOC_AFF="$(grep -E '^CPUAffinity=' "${SVC_DROPIN}" | head -n1 | cut -d= -f2 || true)"
+  LOC_CPUS_CSV="$(grep -E '^Environment=ROBOT_LOCALIZER_CPUS=' "${SVC_DROPIN}" \
+    | head -n1 | cut -d= -f3 || true)"
+  if [[ -n "${LOC_AFF}" ]]; then
+    pass "scan-localizer.service CPUAffinity configured: [${LOC_AFF}]"
+  else
+    fail "CPUAffinity missing in ${SVC_DROPIN}"
+  fi
+else
+  fail "Missing ${SVC_DROPIN} (run apply_profile.sh)"
+fi
+
+if [[ -z "${ROOT_DIR}" ]] && command -v systemctl >/dev/null 2>&1; then
+  if systemctl is-active --quiet irqbalance 2>/dev/null; then
+    fail "irqbalance service is still active (must be disabled)"
+  else
+    pass "irqbalance is inactive"
+  fi
+fi
+
+# Check CPU frequency governor on localization cores when running on real host
+if [[ -z "${ROOT_DIR}" && -n "${LOC_CPUS_CSV}" && -n "${ROBOT_CPUFREQ_GOVERNOR}" ]]; then
+  IFS=',' read -r -a loc_arr <<< "${LOC_CPUS_CSV}"
+  for c in "${loc_arr[@]}"; do
+    gov_path="/sys/devices/system/cpu/cpu${c}/cpufreq/scaling_governor"
+    if [[ -r "${gov_path}" ]]; then
+      cur_gov="$(tr -d '[:space:]' < "${gov_path}")"
+      if [[ "${cur_gov}" == "${ROBOT_CPUFREQ_GOVERNOR}" ]]; then
+        pass "cpu${c} scaling_governor=${cur_gov}"
+      else
+        fail "cpu${c} scaling_governor=${cur_gov} (expected ${ROBOT_CPUFREQ_GOVERNOR})"
+      fi
+    fi
+  done
+fi
+
+if [[ "${FAILS}" -gt 0 ]]; then
+  echo "[RESULT] robot-rt-check FAILED (${FAILS} issue(s))."
+  exit 1
+fi
+echo "[RESULT] robot-rt-check PASSED."
+exit 0

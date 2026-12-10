@@ -1,0 +1,26 @@
+[Unit]
+Description=scan_slam 2D LiDAR Localizer (Isolated Core Service)
+After=network-online.target robot-rt-tuning.service
+Wants=robot-rt-tuning.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/robot-rt-tuning
+# CPUAffinity and ROBOT_PROFILE are populated by:
+#   /etc/systemd/system/scan-localizer.service.d/10-robot-rt-tuning.conf
+ExecStart=/usr/bin/env bash -c '\
+  set -e; \
+  [ -f "${ROS_DISTRO_SETUP:-/opt/ros/jazzy/setup.bash}" ] && source "${ROS_DISTRO_SETUP:-/opt/ros/jazzy/setup.bash}"; \
+  [ -f "${SCAN_SLAM_WS_SETUP:-/opt/scan_slam/setup.bash}" ] && source "${SCAN_SLAM_WS_SETUP:-/opt/scan_slam/setup.bash}"; \
+  exec ros2 launch scan_slam localizer.launch.py profile:=${ROBOT_PROFILE:-lite} autostart:=true'
+AmbientCapabilities=CAP_SYS_NICE CAP_SYS_RESOURCE
+CapabilityBoundingSet=CAP_SYS_NICE CAP_SYS_RESOURCE
+LimitNICE=-20
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-500
+Delegate=cpu cpuset memory
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
