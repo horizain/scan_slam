@@ -139,6 +139,8 @@ void LocalizerNode::declareParameters()
     "governor_expected_exclusive_cpus", std::vector<int64_t>{});
   declare_parameter<double>(
     "governor_core_stolen_warn_pct", governor_core_stolen_warn_pct_);
+  declare_parameter<bool>("lock_memory", lock_memory_);
+  declare_parameter<int>("rt_sched_fifo_priority", rt_sched_fifo_priority_);
   declare_parameter<std::string>("blackbox_output_dir", blackbox_output_dir_);
   declare_parameter<std::string>("pose_persist_path", pose_persist_path_);
   declare_parameter<double>("pose_persist_interval_s", pose_persist_interval_s_);
@@ -320,6 +322,15 @@ bool LocalizerNode::readAndValidateParameters()
   }
   governor_core_stolen_warn_pct_ =
     get_parameter("governor_core_stolen_warn_pct").as_double();
+  lock_memory_ = get_parameter("lock_memory").as_bool();
+  rt_sched_fifo_priority_ =
+    static_cast<int>(get_parameter("rt_sched_fifo_priority").as_int());
+  if (rt_sched_fifo_priority_ < 0 || rt_sched_fifo_priority_ > 80) {
+    RCLCPP_ERROR(
+      get_logger(), "rt_sched_fifo_priority (%d) out of [0, 80]",
+      rt_sched_fifo_priority_);
+    return false;
+  }
   const std::string blackbox_output_dir =
     get_parameter("blackbox_output_dir").as_string();
   const std::string pose_persist_path =

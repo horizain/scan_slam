@@ -143,3 +143,5 @@
     governor_require_exclusive_core: false
     governor_expected_exclusive_cpus: []
     governor_core_stolen_warn_pct: 10.0
+    lock_memory: false                # 是否调用 mlockall 锁内存防缺页抖动（需 LimitMEMLOCK）
+    rt_sched_fifo_priority: 0         # >0 时主跟踪线程启用 SCHED_FIFO（范围 1..80，需 CAP_SYS_NICE）

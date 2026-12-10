@@ -212,6 +212,8 @@ private:
   bool governor_require_exclusive_core_{false};
   std::vector<int> governor_expected_exclusive_cpus_{};
   double governor_core_stolen_warn_pct_{10.0};
+  bool lock_memory_{false};
+  int rt_sched_fifo_priority_{0};
   std::string blackbox_output_dir_{"/tmp/scan_localizer_blackbox"};
   std::string pose_persist_path_{};
   std::string semantic_zones_path_{};

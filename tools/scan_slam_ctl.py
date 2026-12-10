@@ -19,13 +19,18 @@ import argparse
 from collections import deque
 from datetime import datetime
 import glob
+import io
 import json
 import locale
 import math
 import os
+import platform
+import shutil
 import socket
 import stat
+import subprocess
 import sys
+import tarfile
 import time
 
 try:
@@ -1233,6 +1238,166 @@ def run_tui(sock_path, timeout_s=5.0, refresh_s=1.0, force_plain=False):
         return run_plain_menu(sock_path, timeout_s=timeout_s)
 
 
+
+def _run_cmd_capture(cmd, timeout_s=4.0):
+    """Run a local diagnostic command best-effort and return combined text output."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return -1, f'[unavailable: {exc}]\n'
+
+
+def _tar_add_text(tar, arcname, text):
+    """Write a UTF-8 string entry directly into an open tarfile."""
+    data = text.encode('utf-8', errors='replace')
+    info = tarfile.TarInfo(name=arcname)
+    info.size = len(data)
+    info.mtime = int(time.time())
+    info.mode = 0o644
+    tar.addfile(info, io.BytesIO(data))
+
+
+def create_support_bundle(
+    out_path='',
+    sock_path=None,
+    timeout_s=2.0,
+    blackbox_dir='/tmp/scan_localizer_blackbox',
+    max_blackbox=3,
+    journal_lines=300,
+    include_dmesg=True,
+):
+    """Collect live IPC snapshots, OS fence configs, logs, and blackboxes into a .tar.gz."""
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    host = platform.node() or 'robot'
+    if not out_path:
+        out_path = f'/tmp/scan_slam_support_{host}_{stamp}.tar.gz'
+    out_abs = os.path.abspath(out_path)
+    out_dir = os.path.dirname(out_abs)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    root_prefix = f'scan_slam_support_{stamp}'
+    collected = []
+    warnings = []
+
+    with tarfile.open(out_abs, 'w:gz') as tar:
+        def add_text(rel_path, content):
+            _tar_add_text(tar, f'{root_prefix}/{rel_path}', content)
+            collected.append(rel_path)
+
+        # 1. Live IPC snapshots (best-effort)
+        if sock_path and os.path.exists(sock_path):
+            ipc_queries = [
+                ('ipc/status.json', {'cmd': 'status'}),
+                ('ipc/faults.json', {'cmd': 'faults'}),
+                ('ipc/sys_procs.json', {'cmd': 'sys_procs', 'refresh': True}),
+            ]
+            for rel, req in ipc_queries:
+                resp = send_uds_command(sock_path, req, timeout_s=timeout_s)
+                add_text(rel, json.dumps(resp, indent=2, ensure_ascii=False) + '\n')
+        else:
+            warnings.append(f'UDS socket not found: {sock_path}')
+
+        # 2. OS fence configs and CPU topology files
+        sys_files = [
+            ('system/rt_tuning_default.conf', '/etc/default/robot-rt-tuning'),
+            ('system/systemd_cpu_affinity.conf',
+             '/etc/systemd/system.conf.d/10-robot-cpu-affinity.conf'),
+            ('system/localizer_dropin.conf',
+             '/etc/systemd/system/scan-localizer.service.d/10-robot-rt-tuning.conf'),
+            ('system/cpu_online.txt', '/sys/devices/system/cpu/online'),
+            ('system/cpu_isolated.txt', '/sys/devices/system/cpu/isolated'),
+        ]
+        for rel, src in sys_files:
+            if os.path.isfile(src):
+                try:
+                    with open(src, 'r', encoding='utf-8', errors='replace') as fh:
+                        add_text(rel, fh.read())
+                except OSError as exc:
+                    warnings.append(f'Failed to read {src}: {exc}')
+
+        # 3. robot-rt-check & binary version fingerprints
+        if shutil.which('robot-rt-check'):
+            rc, out = _run_cmd_capture(['robot-rt-check'], timeout_s=4.0)
+            add_text('system/robot_rt_check.txt', f'exit_code={rc}\n{out}')
+        else:
+            warnings.append('robot-rt-check not installed in PATH')
+
+        ver_lines = []
+        for bname in (
+            'scan_localizer_node', 'scan_mapper_node',
+            'scan_localizer_dataset_eval', 'scan_mapper_dataset_eval',
+            'scan_ssmap_tool',
+        ):
+            bpath = shutil.which(bname)
+            if bpath:
+                rc, out = _run_cmd_capture([bpath, '--version'], timeout_s=2.0)
+                ver_lines.append(f'=== {bname} ({bpath}, rc={rc}) ===\n{out.strip()}\n')
+        if ver_lines:
+            add_text('version/binaries_version.txt', '\n'.join(ver_lines))
+
+        # 4. Recent systemd journal & dmesg tail
+        if journal_lines > 0 and shutil.which('journalctl'):
+            rc, out = _run_cmd_capture(
+                ['journalctl', '-u', 'scan-localizer.service',
+                 '-n', str(journal_lines), '--no-pager'],
+                timeout_s=5.0,
+            )
+            add_text('logs/journal_scan_localizer.txt', f'exit_code={rc}\n{out}')
+
+        if include_dmesg and shutil.which('dmesg'):
+            rc, out = _run_cmd_capture(['dmesg', '--time-format=iso'], timeout_s=4.0)
+            tail = '\n'.join(out.splitlines()[-200:]) + '\n'
+            add_text('logs/dmesg_tail.txt', f'exit_code={rc}\n{tail}')
+
+        # 5. Latest blackbox bundles (.slocbb)
+        if blackbox_dir and max_blackbox > 0 and os.path.isdir(blackbox_dir):
+            bb_files = sorted(
+                glob.glob(os.path.join(blackbox_dir, '*.slocbb')),
+                key=lambda fp: os.path.getmtime(fp),
+                reverse=True,
+            )[:max_blackbox]
+            for fp in bb_files:
+                rel = f'blackbox/{os.path.basename(fp)}'
+                try:
+                    tar.add(fp, arcname=f'{root_prefix}/{rel}')
+                    collected.append(rel)
+                except OSError as exc:
+                    warnings.append(f'Failed to add {fp}: {exc}')
+
+        manifest = {
+            'ok': True,
+            'created_at': datetime.now().isoformat(timespec='seconds'),
+            'host': host,
+            'platform': platform.platform(),
+            'socket': sock_path or '',
+            'collected_count': len(collected),
+            'collected': collected,
+            'warnings': warnings,
+        }
+        _tar_add_text(
+            tar,
+            f'{root_prefix}/manifest.json',
+            json.dumps(manifest, indent=2, ensure_ascii=False) + '\n',
+        )
+
+    return {
+        'ok': True,
+        'bundle_path': out_abs,
+        'size_bytes': os.path.getsize(out_abs),
+        'collected_count': len(collected) + 1,
+        'warnings': warnings,
+    }
+
+
 def build_parser():
     """Build scan_slam_ctl CLI argument parser."""
     p = argparse.ArgumentParser(
@@ -1331,6 +1496,23 @@ def build_parser():
 
     sp_raw = sub.add_parser('raw', help='Send raw JSON object directly to UDS')
     sp_raw.add_argument('raw_json', help='Raw JSON request object')
+
+    sp_sb = sub.add_parser(
+        'support-bundle',
+        help='Package live IPC status, OS fence check, logs, and blackboxes into a .tar.gz')
+    sp_sb.add_argument('--out', default='', help='Output .tar.gz path (default: /tmp/...)')
+    sp_sb.add_argument(
+        '--blackbox-dir', default='/tmp/scan_localizer_blackbox',
+        help='Directory containing .slocbb blackbox snapshots')
+    sp_sb.add_argument(
+        '--max-blackbox', type=int, default=3,
+        help='Maximum number of recent .slocbb files to include (default: 3)')
+    sp_sb.add_argument(
+        '--journal-lines', type=int, default=300,
+        help='Number of recent journalctl lines to include (default: 300)')
+    sp_sb.add_argument(
+        '--no-dmesg', action='store_true',
+        help='Skip capturing dmesg tail')
     return p
 
 
@@ -1358,6 +1540,27 @@ def main(argv=None):
         return 0
 
     sock_path = resolve_socket(args.sock, target=args.target)
+
+    if args.action == 'support-bundle':
+        res = create_support_bundle(
+            out_path=args.out,
+            sock_path=sock_path,
+            timeout_s=args.timeout,
+            blackbox_dir=args.blackbox_dir,
+            max_blackbox=max(0, args.max_blackbox),
+            journal_lines=max(0, args.journal_lines),
+            include_dmesg=not args.no_dmesg,
+        )
+        if args.pretty:
+            print(
+                f"Support bundle created: {res['bundle_path']} "
+                f"({res['size_bytes']} bytes, {res['collected_count']} files)"
+            )
+            for w in res['warnings']:
+                print(f'  [WARN] {w}')
+        else:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
 
     if args.action is None or args.action == 'tui':
         return run_tui(

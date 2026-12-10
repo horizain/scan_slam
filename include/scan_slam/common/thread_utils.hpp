@@ -28,7 +28,10 @@
 #include <string_view>
 
 #if defined(__linux__)
+#include <cerrno>
 #include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <time.h>
 #endif
 
@@ -130,5 +133,57 @@ private:
   std::string prev_name_;
   bool active_{false};
 };
+
+// 锁定当前进程全部已映射及后续分配内存至物理 RAM，消除运行期主缺页 (pgmajfault) 尖刺
+// 依赖 CAP_IPC_LOCK 或 LimitMEMLOCK=infinity；无权限时安全返回 false 并写入 err_out
+inline bool lock_process_memory(std::string * err_out = nullptr)
+{
+#if defined(__linux__)
+  if (::mlockall(MCL_CURRENT | MCL_FUTURE) == 0) {
+    return true;
+  }
+  if (err_out != nullptr) {
+    *err_out = std::strerror(errno);
+  }
+  return false;
+#else
+  if (err_out != nullptr) {
+    *err_out = "unsupported platform";
+  }
+  return false;
+#endif
+}
+
+// 将当前线程调度策略设为 SCHED_FIFO（优先级安全钳位至 [1, 80]，低于内核关键线程）
+// 依赖 CAP_SYS_NICE；priority <= 0 或无权限时安全返回 false
+inline bool set_current_thread_sched_fifo(int priority, std::string * err_out = nullptr)
+{
+  if (priority <= 0) {
+    if (err_out != nullptr) {
+      *err_out = "priority must be > 0";
+    }
+    return false;
+  }
+#if defined(__linux__)
+  const int pmin = std::max(1, ::sched_get_priority_min(SCHED_FIFO));
+  const int pmax = std::min(80, ::sched_get_priority_max(SCHED_FIFO));
+  struct sched_param sp {};
+  sp.sched_priority = std::clamp(priority, pmin, pmax);
+  const int rc = ::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+  if (rc == 0) {
+    return true;
+  }
+  if (err_out != nullptr) {
+    *err_out = std::strerror(rc);
+  }
+  return false;
+#else
+  (void)priority;
+  if (err_out != nullptr) {
+    *err_out = "unsupported platform";
+  }
+  return false;
+#endif
+}
 
 }  // namespace sloc

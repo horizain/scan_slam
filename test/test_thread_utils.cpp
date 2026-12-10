@@ -18,6 +18,12 @@
 #include <thread>
 
 #include "gtest/gtest.h"
+#if defined(__linux__)
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+#include "scan_slam/common/systemd_notify.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 
 using namespace sloc;  // NOLINT
@@ -96,4 +102,60 @@ TEST(ThreadUtilsTest, ThreadCpuTimerExcludesSleepAndMeasuresWork)
   EXPECT_GE(sleep_cpu_ms, 0.0);
   EXPECT_GE(work_cpu_ms, 0.0);
 #endif
+}
+
+TEST(ThreadUtilsTest, SystemdNotifySendsDatagramsToUnixSocket)
+{
+  EXPECT_FALSE(sd_notify_state("", "/tmp/nonexistent_sd_notify.sock"));
+  EXPECT_FALSE(sd_notify_ready(""));
+
+#if defined(__linux__)
+  const std::string sock_path =
+    "/tmp/sloc_test_sd_notify_" + std::to_string(::getpid()) + ".sock";
+  ::unlink(sock_path.c_str());
+
+  const int srv = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+  ASSERT_GE(srv, 0);
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path.c_str());
+  ASSERT_EQ(
+    ::bind(srv, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)), 0);
+
+  auto recv_msg = [srv]() -> std::string {
+      char buf[64] = {0};
+      const ssize_t n = ::recv(srv, buf, sizeof(buf) - 1, 0);
+      return (n > 0) ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+    };
+
+  EXPECT_TRUE(sd_notify_ready(sock_path.c_str()));
+  EXPECT_EQ(recv_msg(), "READY=1");
+
+  EXPECT_TRUE(sd_notify_watchdog(sock_path.c_str()));
+  EXPECT_EQ(recv_msg(), "WATCHDOG=1");
+
+  EXPECT_TRUE(sd_notify_stopping(sock_path.c_str()));
+  EXPECT_EQ(recv_msg(), "STOPPING=1");
+
+  ::close(srv);
+  ::unlink(sock_path.c_str());
+#endif
+}
+
+TEST(ThreadUtilsTest, RealtimeHardeningGracefulHandling)
+{
+  std::string err;
+  EXPECT_FALSE(set_current_thread_sched_fifo(0, &err));
+  EXPECT_FALSE(err.empty());
+
+  err.clear();
+  EXPECT_FALSE(set_current_thread_sched_fifo(-5, &err));
+  EXPECT_FALSE(err.empty());
+
+  // 在无 CAP_IPC_LOCK 的容器或 CI 环境中可能返回 false，但绝不应崩溃且应填充错误原因
+  err.clear();
+  const bool locked = lock_process_memory(&err);
+  if (!locked) {
+    EXPECT_FALSE(err.empty());
+  }
 }

@@ -84,6 +84,9 @@ struct PipelineConfig
   double scan_stack_max_yaw_rate_rps{0.15};
   // 可选本机 UDS 旁路控制面路径（默认空关闭零开销；如 /tmp/scan_slam_localizer.sock）
   std::string control_socket_path{};
+  // 可选实时加固：锁定进程内存 (mlockall) 与主跟踪线程 SCHED_FIFO 优先级 (0=禁用)
+  bool lock_memory{false};
+  int rt_sched_fifo_priority{0};
 };
 
 struct PipelineDiagnostics
@@ -307,6 +310,7 @@ private:
   SlocdsRecorder recorder_{};
   ControlIpcServer control_ipc_{};
   std::atomic<int> governor_shed_level_{0};
+  std::atomic<bool> rt_fifo_applied_{false};
   std::unique_ptr<gov::ResourceGovernor> governor_;
   std::atomic<double> latest_scan_stamp_s_{0.0};
   ScanFilterConfig effective_filter_cfg_{};

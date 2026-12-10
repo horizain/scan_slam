@@ -30,6 +30,7 @@
 
 #include "Eigen/Geometry"
 #include "scan_slam/common/logging.hpp"
+#include "scan_slam/common/systemd_notify.hpp"
 #include "scan_slam/ros/ros_diag_helper.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/version.hpp"
@@ -134,6 +135,8 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.governor.require_exclusive_core = governor_require_exclusive_core_;
   pcfg.governor.expected_exclusive_cpus = governor_expected_exclusive_cpus_;
   pcfg.governor.core_stolen_warn_pct = governor_core_stolen_warn_pct_;
+  pcfg.lock_memory = lock_memory_;
+  pcfg.rt_sched_fifo_priority = rt_sched_fifo_priority_;
   pcfg.blackbox.output_dir = blackbox_output_dir_;
   pcfg.pose_persist_path = pose_persist_path_;
   pcfg.pose_persist_interval_s = pose_persist_interval_s_;
@@ -439,6 +442,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     get_logger(),
     "configured. waiting for map on '%s' and scans on '%s'",
     map_topic_.c_str(), scan_topic_.c_str());
+  (void)sd_notify_ready();
   return CallbackReturn::SUCCESS;
 }
 
@@ -459,6 +463,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_activate(
   }
 #endif
   RCLCPP_INFO(get_logger(), "activated");
+  (void)sd_notify_ready();
   return CallbackReturn::SUCCESS;
 }
 
@@ -490,6 +495,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_cleanup(
 LocalizerNode::CallbackReturn LocalizerNode::on_shutdown(
   const rclcpp_lifecycle::State &)
 {
+  (void)sd_notify_stopping();
   resetResources();
   RCLCPP_INFO(get_logger(), "shut down");
   return CallbackReturn::SUCCESS;
@@ -1194,6 +1200,14 @@ void LocalizerNode::onTfKeepaliveTimer()
 
 void LocalizerNode::onWatchdogTimer()
 {
+  // 校验核心锁未死锁后向 systemd 喂狗（WatchdogSec）
+  {
+    auto pipe = getPipeline();
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    (void)pipe;
+  }
+  (void)sd_notify_watchdog();
+
   if (!active_.load()) {return;}
 
   const rclcpp::Time t_now = now();
