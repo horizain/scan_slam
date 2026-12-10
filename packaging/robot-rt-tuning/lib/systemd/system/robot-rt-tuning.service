@@ -1,0 +1,13 @@
+[Unit]
+Description=Robot Real-Time OS Fence Tuning (IRQ, RPS, CPUFreq, cgroup v2)
+DefaultDependencies=no
+After=local-fs.target sysinit.target
+Before=scan-localizer.service multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/robot-rt-tuning/apply_runtime.sh
+
+[Install]
+WantedBy=multi-user.target
