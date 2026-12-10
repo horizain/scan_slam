@@ -167,6 +167,7 @@ private:
   mutable std::mutex sensor_mtx_;
   rclcpp::CallbackGroup::SharedPtr sensor_cb_group_;
   rclcpp::CallbackGroup::SharedPtr work_cb_group_;
+  rclcpp::CallbackGroup::SharedPtr watchdog_cb_group_;
 
   // ---------- 参数 ----------
   std::string map_topic_{"map"};

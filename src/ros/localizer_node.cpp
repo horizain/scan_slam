@@ -59,6 +59,8 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions & opts)
     rclcpp::CallbackGroupType::MutuallyExclusive);
   work_cb_group_ = create_callback_group(
     rclcpp::CallbackGroupType::MutuallyExclusive);
+  watchdog_cb_group_ = create_callback_group(
+    rclcpp::CallbackGroupType::MutuallyExclusive);
 
   if (get_parameter("autostart").as_bool()) {
     autostart_timer_ = create_wall_timer(
@@ -411,7 +413,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
 
   // 独立 1 Hz 雷达断流看门狗（不依赖 tf_publish_rate，使用节点 ROS 时钟兼容 use_sim_time）
   watchdog_timer_ = create_wall_timer(
-    std::chrono::seconds(1), [this]() {onWatchdogTimer();}, work_cb_group_);
+    std::chrono::seconds(1), [this]() {onWatchdogTimer();}, watchdog_cb_group_);
 
   // 动态参数校验与热更新回调
   param_cb_handle_ = add_on_set_parameters_callback(
@@ -442,7 +444,6 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     get_logger(),
     "configured. waiting for map on '%s' and scans on '%s'",
     map_topic_.c_str(), scan_topic_.c_str());
-  (void)sd_notify_ready();
   return CallbackReturn::SUCCESS;
 }
 

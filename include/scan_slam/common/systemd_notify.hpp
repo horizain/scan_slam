@@ -19,16 +19,16 @@
 // 直接通过 AF_UNIX / SOCK_DGRAM 向 NOTIFY_SOCKET（支持文件路径与 @ 抽象命名空间）
 // 发送 READY=1 / WATCHDOG=1 / STOPPING=1 报文，无需链接 libsystemd。
 // ============================================================================
-#include <cstddef>
-#include <cstdlib>
-#include <cstring>
-#include <string_view>
-
 #if defined(__linux__)
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 #endif
+
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
 
 namespace sloc
 {

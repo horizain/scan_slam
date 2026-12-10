@@ -20,20 +20,20 @@
 // · Linux 线程 CPU 计时：clock_gettime(CLOCK_THREAD_CPUTIME_ID) 精确度量当前线程
 //   实际消耗的 CPU 时间（不含睡眠与锁等待），便于诊断输出与算力监控。
 // ============================================================================
-#include <algorithm>
-#include <chrono>
-#include <cstddef>
-#include <cstring>
-#include <string>
-#include <string_view>
-
 #if defined(__linux__)
-#include <cerrno>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <time.h>
 #endif
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <string>
+#include <string_view>
 
 namespace sloc
 {
@@ -185,5 +185,55 @@ inline bool set_current_thread_sched_fifo(int priority, std::string * err_out = 
   return false;
 #endif
 }
+
+// RAII 作用域 SCHED_FIFO 实时优先级：仅在作用域内提升当前线程，离开时自动恢复原策略
+// 防止 MultiThreadedExecutor 复用线程时把 SCHED_FIFO 泄漏到 LoadMap 等非实时回调
+class ScopedRealtimePriority
+{
+public:
+  explicit ScopedRealtimePriority(int priority, std::string * err_out = nullptr)
+  {
+    if (priority <= 0) {
+      return;
+    }
+#if defined(__linux__)
+    if (::pthread_getschedparam(::pthread_self(), &prev_policy_, &prev_param_) != 0) {
+      if (err_out != nullptr) {
+        *err_out = "pthread_getschedparam failed";
+      }
+      return;
+    }
+    if (set_current_thread_sched_fifo(priority, err_out)) {
+      active_ = true;
+    }
+#else
+    (void)priority;
+    if (err_out != nullptr) {
+      *err_out = "unsupported platform";
+    }
+#endif
+  }
+
+  ~ScopedRealtimePriority()
+  {
+#if defined(__linux__)
+    if (active_) {
+      (void)::pthread_setschedparam(::pthread_self(), prev_policy_, &prev_param_);
+    }
+#endif
+  }
+
+  bool active() const {return active_;}
+
+  ScopedRealtimePriority(const ScopedRealtimePriority &) = delete;
+  ScopedRealtimePriority & operator=(const ScopedRealtimePriority &) = delete;
+
+private:
+#if defined(__linux__)
+  int prev_policy_{SCHED_OTHER};
+  struct sched_param prev_param_{};
+#endif
+  bool active_{false};
+};
 
 }  // namespace sloc

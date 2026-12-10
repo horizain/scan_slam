@@ -12,17 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <chrono>
-#include <cmath>
-#include <string>
-#include <thread>
-
-#include "gtest/gtest.h"
 #if defined(__linux__)
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 #endif
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <thread>
+
+#include "gtest/gtest.h"
 #include "scan_slam/common/systemd_notify.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 

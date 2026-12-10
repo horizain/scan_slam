@@ -4,10 +4,12 @@ After=network-online.target robot-rt-tuning.service
 Wants=robot-rt-tuning.service
 
 [Service]
-Type=notify
-NotifyAccess=all
-WatchdogSec=5s
-TimeoutStartSec=30s
+Type=simple
+# 完成板级慢换图与激活时序验证后，可取消以下注释启用 systemd 硬件级看门狗：
+# Type=notify
+# NotifyAccess=all
+# WatchdogSec=15s
+# TimeoutStartSec=30s
 EnvironmentFile=-/etc/default/robot-rt-tuning
 # CPUAffinity and ROBOT_PROFILE are populated by:
 #   /etc/systemd/system/scan-localizer.service.d/10-robot-rt-tuning.conf

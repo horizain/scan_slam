@@ -1238,7 +1238,6 @@ def run_tui(sock_path, timeout_s=5.0, refresh_s=1.0, force_plain=False):
         return run_plain_menu(sock_path, timeout_s=timeout_s)
 
 
-
 def _run_cmd_capture(cmd, timeout_s=4.0):
     """Run a local diagnostic command best-effort and return combined text output."""
     try:

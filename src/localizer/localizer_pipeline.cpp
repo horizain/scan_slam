@@ -497,19 +497,20 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
   bool prefiltered_base_scan, double * scan_ms_out)
 {
   const ScopedThreadName scoped_name("sloc_match");
+  std::string rt_err;
+  const ScopedRealtimePriority scoped_rt(cfg_.rt_sched_fifo_priority, &rt_err);
   if (cfg_.rt_sched_fifo_priority > 0 &&
-    !rt_fifo_applied_.exchange(true, std::memory_order_acq_rel))
+    !rt_fifo_logged_.exchange(true, std::memory_order_acq_rel))
   {
-    std::string rt_err;
-    if (set_current_thread_sched_fifo(cfg_.rt_sched_fifo_priority, &rt_err)) {
+    if (scoped_rt.active()) {
       log_message(
         LogLevel::kInfo, "localizer",
-        "sloc_match SCHED_FIFO enabled (priority=" +
+        "sloc_match scoped SCHED_FIFO enabled (priority=" +
         std::to_string(cfg_.rt_sched_fifo_priority) + ")");
     } else {
       log_message(
         LogLevel::kWarn, "localizer",
-        "sloc_match SCHED_FIFO failed (falling back to CFS): " + rt_err);
+        "sloc_match scoped SCHED_FIFO failed (falling back to CFS): " + rt_err);
     }
   }
   Scan active_scan = scan;
