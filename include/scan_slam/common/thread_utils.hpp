@@ -20,17 +20,20 @@
 // · Linux 线程 CPU 计时：clock_gettime(CLOCK_THREAD_CPUTIME_ID) 精确度量当前线程
 //   实际消耗的 CPU 时间（不含睡眠与锁等待），便于诊断输出与算力监控。
 // ============================================================================
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <time.h>
+#endif
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <string>
 #include <string_view>
-
-#if defined(__linux__)
-#include <pthread.h>
-#include <time.h>
-#endif
 
 namespace sloc
 {
@@ -128,6 +131,108 @@ public:
 
 private:
   std::string prev_name_;
+  bool active_{false};
+};
+
+// 锁定当前进程全部已映射及后续分配内存至物理 RAM，消除运行期主缺页 (pgmajfault) 尖刺
+// 依赖 CAP_IPC_LOCK 或 LimitMEMLOCK=infinity；无权限时安全返回 false 并写入 err_out
+inline bool lock_process_memory(std::string * err_out = nullptr)
+{
+#if defined(__linux__)
+  if (::mlockall(MCL_CURRENT | MCL_FUTURE) == 0) {
+    return true;
+  }
+  if (err_out != nullptr) {
+    *err_out = std::strerror(errno);
+  }
+  return false;
+#else
+  if (err_out != nullptr) {
+    *err_out = "unsupported platform";
+  }
+  return false;
+#endif
+}
+
+// 将当前线程调度策略设为 SCHED_FIFO（优先级安全钳位至 [1, 80]，低于内核关键线程）
+// 依赖 CAP_SYS_NICE；priority <= 0 或无权限时安全返回 false
+inline bool set_current_thread_sched_fifo(int priority, std::string * err_out = nullptr)
+{
+  if (priority <= 0) {
+    if (err_out != nullptr) {
+      *err_out = "priority must be > 0";
+    }
+    return false;
+  }
+#if defined(__linux__)
+  const int pmin = std::max(1, ::sched_get_priority_min(SCHED_FIFO));
+  const int pmax = std::min(80, ::sched_get_priority_max(SCHED_FIFO));
+  struct sched_param sp {};
+  sp.sched_priority = std::clamp(priority, pmin, pmax);
+  const int rc = ::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+  if (rc == 0) {
+    return true;
+  }
+  if (err_out != nullptr) {
+    *err_out = std::strerror(rc);
+  }
+  return false;
+#else
+  (void)priority;
+  if (err_out != nullptr) {
+    *err_out = "unsupported platform";
+  }
+  return false;
+#endif
+}
+
+// RAII 作用域 SCHED_FIFO 实时优先级：仅在作用域内提升当前线程，离开时自动恢复原策略
+// 防止 MultiThreadedExecutor 复用线程时把 SCHED_FIFO 泄漏到 LoadMap 等非实时回调
+class ScopedRealtimePriority
+{
+public:
+  explicit ScopedRealtimePriority(int priority, std::string * err_out = nullptr)
+  {
+    if (priority <= 0) {
+      return;
+    }
+#if defined(__linux__)
+    if (::pthread_getschedparam(::pthread_self(), &prev_policy_, &prev_param_) != 0) {
+      if (err_out != nullptr) {
+        *err_out = "pthread_getschedparam failed";
+      }
+      return;
+    }
+    if (set_current_thread_sched_fifo(priority, err_out)) {
+      active_ = true;
+    }
+#else
+    (void)priority;
+    if (err_out != nullptr) {
+      *err_out = "unsupported platform";
+    }
+#endif
+  }
+
+  ~ScopedRealtimePriority()
+  {
+#if defined(__linux__)
+    if (active_) {
+      (void)::pthread_setschedparam(::pthread_self(), prev_policy_, &prev_param_);
+    }
+#endif
+  }
+
+  bool active() const {return active_;}
+
+  ScopedRealtimePriority(const ScopedRealtimePriority &) = delete;
+  ScopedRealtimePriority & operator=(const ScopedRealtimePriority &) = delete;
+
+private:
+#if defined(__linux__)
+  int prev_policy_{SCHED_OTHER};
+  struct sched_param prev_param_{};
+#endif
   bool active_{false};
 };
 

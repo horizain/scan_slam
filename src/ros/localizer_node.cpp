@@ -30,6 +30,7 @@
 
 #include "Eigen/Geometry"
 #include "scan_slam/common/logging.hpp"
+#include "scan_slam/common/systemd_notify.hpp"
 #include "scan_slam/ros/ros_diag_helper.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/version.hpp"
@@ -57,6 +58,8 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions & opts)
   sensor_cb_group_ = create_callback_group(
     rclcpp::CallbackGroupType::MutuallyExclusive);
   work_cb_group_ = create_callback_group(
+    rclcpp::CallbackGroupType::MutuallyExclusive);
+  watchdog_cb_group_ = create_callback_group(
     rclcpp::CallbackGroupType::MutuallyExclusive);
 
   if (get_parameter("autostart").as_bool()) {
@@ -134,6 +137,8 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.governor.require_exclusive_core = governor_require_exclusive_core_;
   pcfg.governor.expected_exclusive_cpus = governor_expected_exclusive_cpus_;
   pcfg.governor.core_stolen_warn_pct = governor_core_stolen_warn_pct_;
+  pcfg.lock_memory = lock_memory_;
+  pcfg.rt_sched_fifo_priority = rt_sched_fifo_priority_;
   pcfg.blackbox.output_dir = blackbox_output_dir_;
   pcfg.pose_persist_path = pose_persist_path_;
   pcfg.pose_persist_interval_s = pose_persist_interval_s_;
@@ -408,7 +413,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
 
   // 独立 1 Hz 雷达断流看门狗（不依赖 tf_publish_rate，使用节点 ROS 时钟兼容 use_sim_time）
   watchdog_timer_ = create_wall_timer(
-    std::chrono::seconds(1), [this]() {onWatchdogTimer();}, work_cb_group_);
+    std::chrono::seconds(1), [this]() {onWatchdogTimer();}, watchdog_cb_group_);
 
   // 动态参数校验与热更新回调
   param_cb_handle_ = add_on_set_parameters_callback(
@@ -459,6 +464,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_activate(
   }
 #endif
   RCLCPP_INFO(get_logger(), "activated");
+  (void)sd_notify_ready();
   return CallbackReturn::SUCCESS;
 }
 
@@ -490,6 +496,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_cleanup(
 LocalizerNode::CallbackReturn LocalizerNode::on_shutdown(
   const rclcpp_lifecycle::State &)
 {
+  (void)sd_notify_stopping();
   resetResources();
   RCLCPP_INFO(get_logger(), "shut down");
   return CallbackReturn::SUCCESS;
@@ -1194,6 +1201,14 @@ void LocalizerNode::onTfKeepaliveTimer()
 
 void LocalizerNode::onWatchdogTimer()
 {
+  // 校验核心锁未死锁后向 systemd 喂狗（WatchdogSec）
+  {
+    auto pipe = getPipeline();
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    (void)pipe;
+  }
+  (void)sd_notify_watchdog();
+
   if (!active_.load()) {return;}
 
   const rclcpp::Time t_now = now();

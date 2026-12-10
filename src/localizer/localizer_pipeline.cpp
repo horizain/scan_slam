@@ -57,6 +57,16 @@ CoreConfig LocalizerPipeline::build_fine_config(const CoreConfig & base)
 LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
 : cfg_(std::move(cfg)), calib_monitor_(cfg_.online_calib)
 {
+  if (cfg_.lock_memory) {
+    std::string mlock_err;
+    if (lock_process_memory(&mlock_err)) {
+      log_message(LogLevel::kInfo, "localizer", "mlockall(MCL_CURRENT|MCL_FUTURE) enabled");
+    } else {
+      log_message(
+        LogLevel::kWarn, "localizer",
+        "mlockall failed (continuing without memory lock): " + mlock_err);
+    }
+  }
   effective_filter_cfg_ = cfg_.filter;
   core_ = std::make_unique<LocalizerCore>(cfg_.core);
   core_->set_global_multi_fn(
@@ -487,6 +497,22 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
   bool prefiltered_base_scan, double * scan_ms_out)
 {
   const ScopedThreadName scoped_name("sloc_match");
+  std::string rt_err;
+  const ScopedRealtimePriority scoped_rt(cfg_.rt_sched_fifo_priority, &rt_err);
+  if (cfg_.rt_sched_fifo_priority > 0 &&
+    !rt_fifo_logged_.exchange(true, std::memory_order_acq_rel))
+  {
+    if (scoped_rt.active()) {
+      log_message(
+        LogLevel::kInfo, "localizer",
+        "sloc_match scoped SCHED_FIFO enabled (priority=" +
+        std::to_string(cfg_.rt_sched_fifo_priority) + ")");
+    } else {
+      log_message(
+        LogLevel::kWarn, "localizer",
+        "sloc_match scoped SCHED_FIFO failed (falling back to CFS): " + rt_err);
+    }
+  }
   Scan active_scan = scan;
   CoreOutput out;
   bool should_persist = false;

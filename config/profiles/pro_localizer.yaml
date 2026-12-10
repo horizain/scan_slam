@@ -35,3 +35,5 @@
     governor_require_exclusive_core: true
     governor_expected_exclusive_cpus: [2, 4]
     governor_core_stolen_warn_pct: 10.0
+    lock_memory: true                 # Pro 挡位锁内存，配合 scan-localizer.service 消除主缺页尖刺
+    rt_sched_fifo_priority: 0         # 显式开关：板测通过后可设为 20（仅在匹配作用域内生效）
