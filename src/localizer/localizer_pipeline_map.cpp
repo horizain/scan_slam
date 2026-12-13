@@ -404,8 +404,9 @@ void LocalizerPipeline::invalidate_lifelong_worker_locked()
 {
   std::lock_guard<std::mutex> lk(lifelong_mtx_);
   ++lifelong_epoch_;
-  lifelong_has_pending_ = false;
-  lifelong_pending_ = LifelongBuildJob{};
+  lifelong_queue_.clear();
+  lifelong_latest_atlas_.reset();
+  lifelong_latest_epoch_ = 0u;
   lifelong_ready_atlas_.reset();
   lifelong_ready_field_.reset();
   lifelong_ready_matcher_.reset();
@@ -434,8 +435,15 @@ void LocalizerPipeline::submit_lifelong_patch_locked(std::shared_ptr<const Subma
       lifelong_worker_ = std::thread(&LocalizerPipeline::lifelong_worker_loop, this);
     }
     job.epoch = lifelong_epoch_;
-    lifelong_pending_ = std::move(job);
-    lifelong_has_pending_ = true;
+    if (!lifelong_latest_atlas_ || lifelong_latest_epoch_ != lifelong_epoch_) {
+      lifelong_latest_atlas_ = atlas_;
+      lifelong_latest_epoch_ = lifelong_epoch_;
+    }
+    constexpr std::size_t kMaxLifelongQueueDepth = 16u;
+    if (lifelong_queue_.size() >= kMaxLifelongQueueDepth) {
+      lifelong_queue_.pop_front();
+    }
+    lifelong_queue_.push_back(std::move(job));
   }
   lifelong_cv_.notify_one();
 }
@@ -484,16 +492,16 @@ void LocalizerPipeline::lifelong_worker_loop()
     LifelongBuildJob job;
     {
       std::unique_lock<std::mutex> lk(lifelong_mtx_);
-      lifelong_cv_.wait(lk, [this]() {return lifelong_stop_ || lifelong_has_pending_;});
+      lifelong_cv_.wait(lk, [this]() {return lifelong_stop_ || !lifelong_queue_.empty();});
       if (lifelong_stop_) {
         return;
       }
-      job = std::move(lifelong_pending_);
-      lifelong_has_pending_ = false;
+      job = std::move(lifelong_queue_.front());
+      lifelong_queue_.pop_front();
       lifelong_busy_ = true;
-      // 连续补丁链式叠加：若同代际已有就绪的新图集，在其上继续融合防止丢弃前序补丁
-      if (lifelong_ready_atlas_ && lifelong_ready_epoch_ == job.epoch) {
-        job.base_atlas = lifelong_ready_atlas_;
+      // 连续补丁严格基于同代际最新已融合图集链式叠加（不受主线程消费 ready_atlas_ 时机影响）
+      if (lifelong_latest_atlas_ && lifelong_latest_epoch_ == job.epoch) {
+        job.base_atlas = lifelong_latest_atlas_;
       }
     }
 
@@ -518,6 +526,8 @@ void LocalizerPipeline::lifelong_worker_loop()
       std::lock_guard<std::mutex> lk(lifelong_mtx_);
       lifelong_busy_ = false;
       if (!lifelong_stop_ && next_atlas && updated_sm > 0 && job.epoch == lifelong_epoch_) {
+        lifelong_latest_atlas_ = next_atlas;
+        lifelong_latest_epoch_ = job.epoch;
         lifelong_ready_atlas_ = std::move(next_atlas);
         lifelong_ready_field_ = std::move(next_field);
         lifelong_ready_matcher_ = std::move(next_matcher);
@@ -533,8 +543,9 @@ void LocalizerPipeline::stop_lifelong_worker()
   {
     std::lock_guard<std::mutex> lk(lifelong_mtx_);
     lifelong_stop_ = true;
-    lifelong_has_pending_ = false;
-    lifelong_pending_ = LifelongBuildJob{};
+    lifelong_queue_.clear();
+    lifelong_latest_atlas_.reset();
+    lifelong_latest_epoch_ = 0u;
     lifelong_ready_atlas_.reset();
     lifelong_ready_field_.reset();
     lifelong_ready_matcher_.reset();
@@ -550,7 +561,7 @@ bool LocalizerPipeline::wait_lifelong_idle(int timeout_ms)
   bool idle = false;
   {
     std::unique_lock<std::mutex> lk(lifelong_mtx_);
-    auto pred = [this]() {return !lifelong_has_pending_ && !lifelong_busy_;};
+    auto pred = [this]() {return lifelong_queue_.empty() && !lifelong_busy_;};
     if (timeout_ms <= 0) {
       lifelong_cv_.wait(lk, pred);
       idle = true;
@@ -582,7 +593,7 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
     std::unique_lock<std::mutex> lk(lifelong_mtx_);
     lifelong_cv_.wait_for(
       lk, std::chrono::milliseconds(3000),
-      [this]() {return !lifelong_has_pending_ && !lifelong_busy_;});
+      [this]() {return lifelong_queue_.empty() && !lifelong_busy_;});
   }
   std::shared_ptr<const SubmapAtlas> atlas_snap;
   std::shared_ptr<const SubmapGrid> sess;

@@ -375,9 +375,10 @@ private:
   std::thread lifelong_worker_;
   bool lifelong_stop_{false};
   bool lifelong_busy_{false};
-  bool lifelong_has_pending_{false};
   std::uint64_t lifelong_epoch_{0};
-  LifelongBuildJob lifelong_pending_{};
+  std::deque<LifelongBuildJob> lifelong_queue_;
+  std::uint64_t lifelong_latest_epoch_{0};
+  std::shared_ptr<const SubmapAtlas> lifelong_latest_atlas_;
   std::uint64_t lifelong_ready_epoch_{0};
   std::shared_ptr<SubmapAtlas> lifelong_ready_atlas_;
   std::shared_ptr<MapField> lifelong_ready_field_;
