@@ -27,16 +27,10 @@
 #include <string>
 #include <vector>
 
-#ifdef SLOC_HAS_BOND
-#include <bondcpp/bond.hpp>
-#endif
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/quaternion.hpp>
-#ifdef SLOC_HAS_NAV2_MSGS
-#include <nav2_msgs/srv/load_map.hpp>
-#endif
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
@@ -60,6 +54,7 @@ namespace sloc
 class LocalizerNode : public rclcpp_lifecycle::LifecycleNode {
 public:
   explicit LocalizerNode(const rclcpp::NodeOptions & opts);
+  ~LocalizerNode() override;
 
   // 生命周期回调
   CallbackReturn on_configure(const rclcpp_lifecycle::State &) override;
@@ -198,6 +193,7 @@ private:
   bool global_async_{true};
   int global_beams_subsample_{3};
   double global_max_time_ms_{250.0};
+  bool enable_bev_global_recall_{true};
   int global_worker_nice_{10};
   std::vector<int> global_worker_cpu_affinity_{};
   double global_retry_cooldown_s_{1.5};
@@ -301,12 +297,9 @@ private:
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr global_srv_;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr fine_srv_;
   rclcpp::Service<std_srvs::srv::Empty>::SharedPtr nomotion_srv_;
-#ifdef SLOC_HAS_NAV2_MSGS
-  rclcpp::Service<nav2_msgs::srv::LoadMap>::SharedPtr load_map_srv_;
-#endif
-#ifdef SLOC_HAS_BOND
-  std::unique_ptr<bond::Bond> bond_;
-#endif
+  // 可选依赖（bondcpp / nav2_msgs）统一收口至不透明成员，确保公开类布局与宏开关无关
+  struct OptionalDeps;
+  std::unique_ptr<OptionalDeps> opt_deps_;
 };
 
 }  // namespace sloc

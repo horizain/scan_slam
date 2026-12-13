@@ -52,6 +52,17 @@ bool LocalizerPipeline::load_map(
   const std::string & zones_json_path,
   const std::string & map_yaml_hint)
 {
+  return load_map_internal(
+    std::move(grid), nullptr, keep_pose, zones_json_path, map_yaml_hint);
+}
+
+bool LocalizerPipeline::load_map_internal(
+  std::shared_ptr<OccupancyGrid> grid,
+  std::shared_ptr<SubmapAtlas> atlas,
+  bool keep_pose,
+  const std::string & zones_json_path,
+  const std::string & map_yaml_hint)
+{
   if (!grid || grid->width <= 0 || grid->height <= 0 ||
     !is_finite_positive(grid->resolution))
   {
@@ -78,8 +89,10 @@ bool LocalizerPipeline::load_map(
   bool zones_strict_hash = false;
   int pool_levels = 1;
   std::size_t max_mem_mb = 0;
+  std::uint64_t my_load_seq = 0u;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
+    my_load_seq = ++map_load_seq_;
     sigma = cfg_.likelihood_sigma;
     matcher_name = cfg_.matcher_name;
     ndt_voxel = cfg_.ndt_voxel;
@@ -88,12 +101,19 @@ bool LocalizerPipeline::load_map(
     pool_levels = cfg_.use_global_search ?
       std::clamp(cfg_.map_max_pool_levels, 1, 16) : 1;
     max_mem_mb = cfg_.map_max_memory_mb;
+    if (field_ != nullptr) {
+      had_map_ever_ = true;
+    }
     if (cfg_.map_release_before_load && field_ != nullptr) {
       if (global_worker_) {global_worker_->invalidate();}
+      invalidate_lifelong_worker_locked();
       field_.reset();
+      atlas_.reset();
       matcher_.reset();
       core_->set_map(nullptr);
+      core_->set_submap_atlas(nullptr);
       core_->set_matcher(nullptr);
+      ++map_epoch_;
     }
   }
 
@@ -160,12 +180,18 @@ bool LocalizerPipeline::load_map(
   }
 
   std::lock_guard<std::mutex> lk(state_mtx_);
-  const bool first = (field_ == nullptr);
+  if (my_load_seq != map_load_seq_) {
+    // 已有更新的切图请求接管，丢弃过时的后台构建结果以防跨地图混用
+    return false;
+  }
+  const bool first = !had_map_ever_ && (field_ == nullptr);
+  had_map_ever_ = true;
   field_ = std::move(field);
   invalidate_lifelong_worker_locked();
-  atlas_.reset();
-  core_->set_submap_atlas(nullptr);
+  atlas_ = std::move(atlas);
+  core_->set_submap_atlas(atlas_);
   matcher_ = std::move(matcher);
+  ++map_epoch_;
   pending_hypotheses_.clear();
   global_alternates_.clear();
   stable_tracking_count_ = 0;
@@ -227,7 +253,15 @@ bool LocalizerPipeline::register_zone_patch(
   }
   auto f = std::make_shared<MapField>();
   const double sigma = std::clamp(likelihood_sigma, 0.03, 0.50);
-  if (!f->build(patch_grid, sigma, cfg_.map_max_pool_levels, cfg_.map_max_memory_mb)) {
+  int pool_levels = 1;
+  std::size_t max_mem_mb = 0u;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    pool_levels = cfg_.use_global_search ?
+      std::clamp(cfg_.map_max_pool_levels, 1, 16) : 1;
+    max_mem_mb = cfg_.map_max_memory_mb;
+  }
+  if (!f->build(patch_grid, sigma, 65, 25, pool_levels, true, max_mem_mb)) {
     emit_fault(make_fault(
       active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
       FaultCode::kLocZonePatchFailed, sigma, 0.0, "zone patch MapField::build failed: " + zone_id));
@@ -324,16 +358,8 @@ bool LocalizerPipeline::load_ssmap(
     return false;
   }
   auto grid = std::make_shared<OccupancyGrid>(atlas->buildGlobalOccupancyGrid());
-  if (!load_map(std::move(grid), keep_pose, zones_json_path, ssmap_path)) {
-    return false;
-  }
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    invalidate_lifelong_worker_locked();
-    atlas_ = std::move(atlas);
-    core_->set_submap_atlas(atlas_);
-  }
-  return true;
+  return load_map_internal(
+    std::move(grid), std::move(atlas), keep_pose, zones_json_path, ssmap_path);
 }
 
 bool LocalizerPipeline::switch_map(

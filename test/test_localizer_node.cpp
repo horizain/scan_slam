@@ -881,4 +881,90 @@ TEST_F(LocalizerNodeTest, ServicesMapReloadMapPathAndHypotheses)
   node->cleanup();
 }
 
+TEST_F(LocalizerNodeTest, NoMotionUpdateIgnoredAfterScanTimeout)
+{
+  rclcpp::NodeOptions opts;
+  opts.parameter_overrides({
+    rclcpp::Parameter("autostart", false),
+    rclcpp::Parameter("matcher", "field_gn"),
+    rclcpp::Parameter("use_global_search", false),
+    rclcpp::Parameter("enable_bev_global_recall", false),
+    rclcpp::Parameter("tf_broadcast", false),
+    rclcpp::Parameter("scan_timeout", 0.25),
+    rclcpp::Parameter("base_frame", "base_nomotion"),
+    rclcpp::Parameter("odom_frame", "odom_nomotion"),
+    rclcpp::Parameter("map_frame", "map_nomotion"),
+  });
+
+  auto node = std::make_shared<sloc::LocalizerNode>(opts);
+  ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node->activate().id(), State::PRIMARY_STATE_ACTIVE);
+
+  auto helper = std::make_shared<rclcpp::Node>("test_nomotion_helper");
+  auto map_pub = helper->create_publisher<nav_msgs::msg::OccupancyGrid>(
+    "map", rclcpp::QoS(1).transient_local().reliable());
+  auto scan_pub = helper->create_publisher<sensor_msgs::msg::LaserScan>(
+    "scan", rclcpp::SensorDataQoS());
+  auto init_pub = helper->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+    "initialpose", rclcpp::QoS(10));
+  auto nomotion_cli = helper->create_client<std_srvs::srv::Empty>(
+    "request_nomotion_update");
+
+  std::atomic<int> pose_count{0};
+  auto pose_sub = helper->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+    "amcl_pose", rclcpp::QoS(10),
+    [&](const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr) {
+      pose_count.fetch_add(1, std::memory_order_relaxed);
+    });
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(node->get_node_base_interface());
+  exec.add_node(helper);
+
+  const sloc::Pose2 gt(5.0, 4.0, 0.2);
+  map_pub->publish(toRosMap(sharedWarehouse(), helper->now(), "map_nomotion"));
+  spinUntil(exec, []() {return false;}, 120);
+
+  geometry_msgs::msg::PoseWithCovarianceStamped init_msg;
+  init_msg.header.stamp = helper->now();
+  init_msg.header.frame_id = "map_nomotion";
+  init_msg.pose.pose.position.x = gt.x;
+  init_msg.pose.pose.position.y = gt.y;
+  init_msg.pose.pose.orientation.z = std::sin(0.5 * gt.theta);
+  init_msg.pose.pose.orientation.w = std::cos(0.5 * gt.theta);
+  init_pub->publish(init_msg);
+  spinUntil(exec, []() {return false;}, 60);
+
+  // 正常在线时发一帧扫描并调用静止更新：应产生新 Pose
+  scan_pub->publish(makeRosScan(sharedWarehouse(), gt, helper->now(), "base_nomotion"));
+  ASSERT_TRUE(spinUntil(exec, [&]() {return pose_count.load() >= 1;}, 1500));
+  ASSERT_TRUE(nomotion_cli->wait_for_service(std::chrono::seconds(2)));
+  const int before_fresh = pose_count.load();
+  {
+    auto fut = nomotion_cli->async_send_request(
+      std::make_shared<std_srvs::srv::Empty::Request>());
+    ASSERT_TRUE(spinUntil(exec, [&]() {
+      return fut.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    }));
+  }
+  EXPECT_TRUE(spinUntil(exec, [&]() {return pose_count.load() > before_fresh;}, 1000));
+
+  // 断流超过 scan_timeout 后再次调用静止更新：不得把旧扫描盖上新时间发布
+  spinUntil(exec, []() {return false;}, 380);
+  const int before_stale = pose_count.load();
+  {
+    auto fut = nomotion_cli->async_send_request(
+      std::make_shared<std_srvs::srv::Empty::Request>());
+    ASSERT_TRUE(spinUntil(exec, [&]() {
+      return fut.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    }));
+  }
+  spinUntil(exec, []() {return false;}, 150);
+  EXPECT_EQ(pose_count.load(), before_stale);
+  EXPECT_FALSE(node->get_parameter("enable_bev_global_recall").as_bool());
+
+  node->deactivate();
+  node->cleanup();
+}
+
 }  // namespace

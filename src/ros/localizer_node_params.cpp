@@ -276,6 +276,8 @@ bool LocalizerNode::readAndValidateParameters()
     static_cast<int>(get_parameter("global_beams_subsample").as_int());
   const double global_max_time_ms =
     get_parameter("global_max_time_ms").as_double();
+  const bool enable_bev_global_recall =
+    get_parameter("enable_bev_global_recall").as_bool();
   const int global_worker_nice =
     static_cast<int>(get_parameter("global_worker_nice").as_int());
   const auto raw_cpu_aff =
@@ -514,6 +516,7 @@ bool LocalizerNode::readAndValidateParameters()
   global_async_ = global_async;
   global_beams_subsample_ = global_beams_subsample;
   global_max_time_ms_ = global_max_time_ms;
+  enable_bev_global_recall_ = enable_bev_global_recall;
   global_worker_nice_ = global_worker_nice;
   global_worker_cpu_affinity_ = std::move(global_worker_cpu_affinity);
   global_retry_cooldown_s_ = std::max(0.0, global_retry_cooldown_s);
@@ -641,6 +644,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   bool next_use_global = use_global_search_;
   int next_global_beams_subsample = global_beams_subsample_;
   double next_global_max_time_ms = global_max_time_ms_;
+  bool next_enable_bev_global_recall = enable_bev_global_recall_;
   int next_global_worker_nice = global_worker_nice_;
   std::vector<int> next_cpu_affinity = global_worker_cpu_affinity_;
   double next_global_retry_cooldown = global_retry_cooldown_s_;
@@ -854,6 +858,9 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       }
       next_global_max_time_ms = v;
       worker_changed = true;
+    } else if (name == "enable_bev_global_recall") {
+      next_enable_bev_global_recall = p.as_bool();
+      worker_changed = true;
     } else if (name == "global_worker_nice") {
       const int v = static_cast<int>(p.as_int());
       if (v < -20 || v > 19) {
@@ -1062,6 +1069,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   use_global_search_ = next_use_global;
   global_beams_subsample_ = next_global_beams_subsample;
   global_max_time_ms_ = next_global_max_time_ms;
+  enable_bev_global_recall_ = next_enable_bev_global_recall;
   global_worker_nice_ = next_global_worker_nice;
   global_worker_cpu_affinity_ = std::move(next_cpu_affinity);
   global_retry_cooldown_s_ = next_global_retry_cooldown;
@@ -1102,7 +1110,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       wcfg.ang_step = 0.0;
       wcfg.n_hypotheses = 8;
       wcfg.max_time_ms = global_max_time_ms_;
-      wcfg.enable_bev_recall = get_parameter("enable_bev_global_recall").as_bool();
+      wcfg.enable_bev_recall = enable_bev_global_recall_;
       wcfg.nice_value = global_worker_nice_;
       wcfg.cpu_affinity = global_worker_cpu_affinity_;
       pipeline_->update_global_worker(wcfg);

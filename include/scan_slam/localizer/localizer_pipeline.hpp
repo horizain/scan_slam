@@ -235,9 +235,12 @@ public:
     bool prefiltered_base_scan = false,
     double * scan_ms_out = nullptr);
   bool nomotion_update(
-    double stamp_s, CoreOutput & out, double * scan_ms_out = nullptr);
+    double stamp_s, CoreOutput & out, double * scan_ms_out = nullptr,
+    double max_scan_age_s = 0.0);
 
   bool has_map() const;
+  bool has_submap_atlas() const;
+  std::uint64_t map_epoch() const;
   bool fine_mode() const;
   LocState state() const;
   Pose2 pose() const;
@@ -248,6 +251,12 @@ public:
     const CoreOutput * out = nullptr) const;
 
 private:
+  bool load_map_internal(
+    std::shared_ptr<OccupancyGrid> grid,
+    std::shared_ptr<SubmapAtlas> atlas,
+    bool keep_pose,
+    const std::string & zones_json_path,
+    const std::string & map_yaml_hint);
   GlobalResult run_global_locked(const Scan & scan, double cur_stamp_s);
   double effective_global_budget_ms_locked() const;
   void sync_effective_config_locked();
@@ -286,6 +295,9 @@ private:
   OnlineCalibMonitor calib_monitor_{};
 
   bool fine_on_{false};
+  bool had_map_ever_{false};
+  std::uint64_t map_load_seq_{0};
+  std::uint64_t map_epoch_{0};
   bool last_map_load_ok_{true};
   std::string last_map_load_error_;
   int stable_tracking_count_{0};

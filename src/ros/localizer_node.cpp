@@ -23,7 +23,13 @@
 #include <cstddef>
 #include <utility>
 
+#ifdef SLOC_HAS_BOND
+#include <bondcpp/bond.hpp>
+#endif
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#ifdef SLOC_HAS_NAV2_MSGS
+#include <nav2_msgs/srv/load_map.hpp>
+#endif
 #include <lifecycle_msgs/msg/state.hpp>
 #include <tf2/exceptions.hpp>
 #include <tf2/time.hpp>
@@ -51,8 +57,19 @@ bool isFinitePositive(double v)
 
 }  // namespace
 
+struct LocalizerNode::OptionalDeps
+{
+#ifdef SLOC_HAS_NAV2_MSGS
+  rclcpp::Service<nav2_msgs::srv::LoadMap>::SharedPtr load_map_srv;
+#endif
+#ifdef SLOC_HAS_BOND
+  std::unique_ptr<bond::Bond> bond;
+#endif
+};
+
 LocalizerNode::LocalizerNode(const rclcpp::NodeOptions & opts)
-: rclcpp_lifecycle::LifecycleNode("scan_localizer", opts)
+: rclcpp_lifecycle::LifecycleNode("scan_localizer", opts),
+  opt_deps_(std::make_unique<OptionalDeps>())
 {
   declareParameters();
   sensor_cb_group_ = create_callback_group(
@@ -89,6 +106,8 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions & opts)
   }
 }
 
+LocalizerNode::~LocalizerNode() = default;
+
 double LocalizerNode::quatToYaw(const geometry_msgs::msg::Quaternion & q)
 {
   return std::atan2(
@@ -121,6 +140,7 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.global_worker.ang_step = 0.0;
   pcfg.global_worker.n_hypotheses = 8;
   pcfg.global_worker.max_time_ms = global_max_time_ms_;
+  pcfg.global_worker.enable_bev_recall = enable_bev_global_recall_;
   pcfg.global_worker.nice_value = global_worker_nice_;
   pcfg.global_worker.cpu_affinity = global_worker_cpu_affinity_;
   pcfg.global_retry_cooldown_s = global_retry_cooldown_s_;
@@ -201,15 +221,17 @@ void LocalizerNode::resetResources()
   global_srv_.reset();
   fine_srv_.reset();
   nomotion_srv_.reset();
+  if (opt_deps_) {
 #ifdef SLOC_HAS_NAV2_MSGS
-  load_map_srv_.reset();
+    opt_deps_->load_map_srv.reset();
 #endif
 #ifdef SLOC_HAS_BOND
-  if (bond_) {
-    bond_->breakBond();
-    bond_.reset();
-  }
+    if (opt_deps_->bond) {
+      opt_deps_->bond->breakBond();
+      opt_deps_->bond.reset();
+    }
 #endif
+  }
 
   pose_pub_.reset();
   status_pub_.reset();
@@ -384,7 +406,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     rclcpp::ServicesQoS(), work_cb_group_);
 
 #ifdef SLOC_HAS_NAV2_MSGS
-  load_map_srv_ = create_service<nav2_msgs::srv::LoadMap>(
+  opt_deps_->load_map_srv = create_service<nav2_msgs::srv::LoadMap>(
     load_map_service_,
     [this](
       const nav2_msgs::srv::LoadMap::Request::SharedPtr req,
@@ -455,12 +477,12 @@ LocalizerNode::CallbackReturn LocalizerNode::on_activate(
   if (hypotheses_pub_) {hypotheses_pub_->on_activate();}
   active_.store(true);
 #ifdef SLOC_HAS_BOND
-  if (enable_bond_) {
-    bond_ = std::make_unique<bond::Bond>(
+  if (enable_bond_ && opt_deps_) {
+    opt_deps_->bond = std::make_unique<bond::Bond>(
       "bond", get_name(), shared_from_this());
-    bond_->setHeartbeatPeriod(0.10);
-    bond_->setHeartbeatTimeout(4.0);
-    bond_->start();
+    opt_deps_->bond->setHeartbeatPeriod(0.10);
+    opt_deps_->bond->setHeartbeatTimeout(4.0);
+    opt_deps_->bond->start();
   }
 #endif
   RCLCPP_INFO(get_logger(), "activated");
@@ -473,9 +495,9 @@ LocalizerNode::CallbackReturn LocalizerNode::on_deactivate(
 {
   active_.store(false);
 #ifdef SLOC_HAS_BOND
-  if (bond_) {
-    bond_->breakBond();
-    bond_.reset();
+  if (opt_deps_ && opt_deps_->bond) {
+    opt_deps_->bond->breakBond();
+    opt_deps_->bond.reset();
   }
 #endif
   if (pose_pub_) {pose_pub_->on_deactivate();}
@@ -1067,10 +1089,18 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     last_scan_rx_stamp_ = rx_now;
   }
 
+  const std::uint64_t map_epoch_before = pipe->map_epoch();
   double scan_ms = 0.0;
   const CoreOutput out = pipe->process_scan_with_odom(
     eff_scan_stamp.seconds(), scan, have_odom, odom_at_scan, true, &scan_ms);
+  const std::uint64_t map_epoch_after = pipe->map_epoch();
+  if (map_epoch_after != map_epoch_before) {
+    return;
+  }
   const OutputSnapshot snap = buildSnapshot(*pipe, out, odom_stale, scan_ms);
+  if (pipe->map_epoch() != map_epoch_after) {
+    return;
+  }
   publishOutputs(snap, eff_scan_stamp);
 }
 
@@ -1156,12 +1186,45 @@ void LocalizerNode::onNoMotionUpdate(
   if (!pipe || !pipe->has_map()) {return;}
 
   const rclcpp::Time update_stamp = now();
+  double scan_timeout_s = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (!has_scan_received_) {return;}
+    scan_timeout_s = scan_timeout_;
+    if (scan_timed_out_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "ignoring nomotion_update: laser scan stream has timed out");
+      return;
+    }
+    if (scan_timeout_s > 0.0 && last_scan_rx_stamp_.nanoseconds() > 0) {
+      const double scan_age_s = (update_stamp - last_scan_rx_stamp_).seconds();
+      if (!std::isfinite(scan_age_s) || scan_age_s > scan_timeout_s) {
+        scan_timed_out_ = true;
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "ignoring nomotion_update: cached scan age %.2fs exceeds scan_timeout %.2fs",
+          scan_age_s, scan_timeout_s);
+        return;
+      }
+    }
+  }
+
+  const std::uint64_t map_epoch_before = pipe->map_epoch();
   CoreOutput out;
   double scan_ms = 0.0;
-  if (!pipe->nomotion_update(update_stamp.seconds(), out, &scan_ms)) {
+  if (!pipe->nomotion_update(
+      update_stamp.seconds(), out, &scan_ms, scan_timeout_s))
+  {
+    return;
+  }
+  if (pipe->map_epoch() != map_epoch_before) {
     return;
   }
   const OutputSnapshot snap = buildSnapshot(*pipe, out, false, scan_ms);
+  if (pipe->map_epoch() != map_epoch_before) {
+    return;
+  }
   publishOutputs(snap, update_stamp);
 }
 

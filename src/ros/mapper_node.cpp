@@ -23,6 +23,9 @@
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#ifdef SLOC_HAS_BOND
+#include <bondcpp/bond.hpp>
+#endif
 #include <lifecycle_msgs/msg/state.hpp>
 #include <tf2/exceptions.hpp>
 #include <tf2/time.hpp>
@@ -34,8 +37,16 @@
 namespace sloc
 {
 
+struct MapperNode::OptionalDeps
+{
+#ifdef SLOC_HAS_BOND
+  std::unique_ptr<bond::Bond> bond;
+#endif
+};
+
 MapperNode::MapperNode(const rclcpp::NodeOptions & opts)
-: rclcpp_lifecycle::LifecycleNode("scan_mapper", opts)
+: rclcpp_lifecycle::LifecycleNode("scan_mapper", opts),
+  opt_deps_(std::make_unique<OptionalDeps>())
 {
   declareParameters();
   sensor_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -58,6 +69,8 @@ MapperNode::MapperNode(const rclcpp::NodeOptions & opts)
       });
   }
 }
+
+MapperNode::~MapperNode() = default;
 
 double MapperNode::quatToYaw(const geometry_msgs::msg::Quaternion & q)
 {
@@ -493,11 +506,11 @@ MapperNode::CallbackReturn MapperNode::on_activate(const rclcpp_lifecycle::State
     work_cb_group_);
 
 #ifdef SLOC_HAS_BOND
-  if (enable_bond_) {
-    bond_ = std::make_unique<bond::Bond>("bond", get_name(), shared_from_this());
-    bond_->setHeartbeatPeriod(0.10);
-    bond_->setHeartbeatTimeout(4.0);
-    bond_->start();
+  if (enable_bond_ && opt_deps_) {
+    opt_deps_->bond = std::make_unique<bond::Bond>("bond", get_name(), shared_from_this());
+    opt_deps_->bond->setHeartbeatPeriod(0.10);
+    opt_deps_->bond->setHeartbeatTimeout(4.0);
+    opt_deps_->bond->start();
   }
 #endif
 
@@ -509,9 +522,9 @@ MapperNode::CallbackReturn MapperNode::on_deactivate(const rclcpp_lifecycle::Sta
 {
   active_.store(false, std::memory_order_release);
 #ifdef SLOC_HAS_BOND
-  if (bond_) {
-    bond_->breakBond();
-    bond_.reset();
+  if (opt_deps_ && opt_deps_->bond) {
+    opt_deps_->bond->breakBond();
+    opt_deps_->bond.reset();
   }
 #endif
   if (map_timer_) {map_timer_->cancel();}
@@ -528,9 +541,9 @@ MapperNode::CallbackReturn MapperNode::on_cleanup(const rclcpp_lifecycle::State 
 {
   active_.store(false, std::memory_order_release);
 #ifdef SLOC_HAS_BOND
-  if (bond_) {
-    bond_->breakBond();
-    bond_.reset();
+  if (opt_deps_ && opt_deps_->bond) {
+    opt_deps_->bond->breakBond();
+    opt_deps_->bond.reset();
   }
 #endif
   map_timer_.reset();
@@ -558,6 +571,13 @@ MapperNode::CallbackReturn MapperNode::on_cleanup(const rclcpp_lifecycle::State 
   {
     std::lock_guard<std::mutex> lk(pipeline_mtx_);
     pipeline_.reset();
+  }
+  {
+    const std::uint64_t next_gen =
+      map_generation_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    std::lock_guard<std::mutex> lk(map_publish_mtx_);
+    last_published_map_generation_ = next_gen;
+    last_published_map_version_ = 0u;
   }
   {
     std::lock_guard<std::mutex> lk(tf_cache_mtx_);
@@ -953,7 +973,14 @@ void MapperNode::onResetSrv(
     res->message = "MapperPipeline not configured";
     return;
   }
+  const std::uint64_t next_gen =
+    map_generation_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
   pipe->reset();
+  {
+    std::lock_guard<std::mutex> lk(map_publish_mtx_);
+    last_published_map_generation_ = next_gen;
+    last_published_map_version_ = 0u;
+  }
   {
     std::lock_guard<std::mutex> lk(tf_cache_mtx_);
     has_tf_cache_ = false;
@@ -974,11 +1001,9 @@ void MapperNode::publishMap()
   }
   if (!pipe) {return;}
 
+  const std::uint64_t gen_before = map_generation_.load(std::memory_order_acquire);
   std::uint64_t map_ver = 0u;
   const OccupancyGrid grid = pipe->poll_async_global_map(&map_ver);
-  if (map_ver != 0u && map_ver == last_published_map_version_) {
-    return;
-  }
   if (grid.width <= 0 || grid.height <= 0 || grid.cells.empty()) {
     return;
   }
@@ -995,7 +1020,23 @@ void MapperNode::publishMap()
   msg.info.origin.position.z = 0.0;
   msg.info.origin.orientation.w = 1.0;
   msg.data = grid.cells;
+
+  std::lock_guard<std::mutex> pub_lk(map_publish_mtx_);
+  if (!active_.load(std::memory_order_acquire) || !map_pub_ || !map_pub_->is_activated()) {
+    return;
+  }
+  const std::uint64_t gen_now = map_generation_.load(std::memory_order_acquire);
+  if (gen_now != gen_before) {
+    // 轮询期间发生了重置/切换代次，丢弃旧代地图
+    return;
+  }
+  if (gen_now == last_published_map_generation_ &&
+    map_ver != 0u && map_ver <= last_published_map_version_)
+  {
+    return;
+  }
   map_pub_->publish(msg);
+  last_published_map_generation_ = gen_now;
   last_published_map_version_ = map_ver;
 }
 
