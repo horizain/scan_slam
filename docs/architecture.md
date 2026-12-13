@@ -15,13 +15,17 @@
 核心算法库 `scan_slam_core` 严格保持 **零 ROS 2 依赖**（`-DSLOC_BUILD_ROS=OFF` 可独立编译与单测），依赖方向严格单向：
 
 ```text
-common/  (SE2, MapField, ScanFilter, ImuScaleGuard, FaultEvent, ControlIPC, SLOCRAW1)
+common/  (SE2, MapField, ScanFilter, ImuScaleGuard, FaultEvent, ControlIPC,
+          SLOCRAW1, SysProcSnapshot, LocState, OnlineCalibMonitor, BlackboxRecorder)
    ▲
-   ├── governor/   (ResourceGovernor, ProcMonitor, PolicyEngine, CgroupController)
+   ├── governor/   (ResourceGovernor, ProcMonitor, PolicyEngine, CgroupController, PipelineOpsHelper)
    ├── matching/   (Correlative / CSM / G2O-GN / ParticleFilter / GlobalSearch)
    │      ▲
-   │      ├── localizer/ (LocalizerCore -> LocalizerPipeline -> BlackboxRecorder)
-   │      └── mapper/    (SubmapGrid + PoseGraph2D -> MapperCore -> MapperPipeline)
+   │      └── map/ (共享地图数据与 .ssmap 持久化契约: SubmapGrid, BevFeatureIndex,
+   │                GlobalMapStitcher, SsmapSessionCommit)
+   │               ▲
+   │               ├── localizer/ (SubmapAtlas -> LocalizerCore -> LocalizerPipeline)
+   │               └── mapper/    (PoseGraph2D -> MapperCore -> MapperPipeline)
    │                                                      ▲
    └──────────────────────────────────────────────────────┴── ros/ (LocalizerNode, MapperNode)
 ```
@@ -63,7 +67,7 @@ common/  (SE2, MapField, ScanFilter, ImuScaleGuard, FaultEvent, ControlIPC, SLOC
 仓库当前运行 **7 路 GitHub Actions CI**：
 
 1. **Lint (Fast)**：`bash ./tools/check_lint.sh`（CJK 显示宽 ≤ 120、Python ≤ 99、函数体 ≤ 500 行、Copyright 头与语法）。
-2. **Core Unit Tests & Blackbox Tool**：`-DSCAN_SLAM_WERROR=ON` 零告警编译 + 24 个核心 GTest + Python 工具链单测 + **`test/test_config_consistency.py`**（YAML ↔ C++ `declare_parameter` 双向校验）。
+2. **Core Unit Tests & Blackbox Tool**：`-DSCAN_SLAM_WERROR=ON` 零告警编译 + 全部核心 GTest + Python 工具链单测 + **`test/test_config_consistency.py`**（YAML ↔ C++ `declare_parameter` 双向校验）+ **`test/test_architecture_deps.py`**（模块单向依赖守卫）。
 3. **Core Unit Tests (ASan + UBSan)**：全量地址与未定义行为消毒 + 内存泄漏检测。
 4. **Core Unit Tests (TSan)**：并发流水线、异步工作线程与缓冲数据竞争检测。
 5. **ARM64 (RK3399 NEON) Cross-Compile**：`aarch64-linux-gnu-g++` 交叉编译 + QEMU NEON 烟雾测试。

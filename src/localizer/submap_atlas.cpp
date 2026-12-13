@@ -23,9 +23,8 @@
 #include <limits>
 #include <utility>
 
-#include "scan_slam/mapper/mapper_core.hpp"
 #include "scan_slam/common/ssmap_rle.hpp"
-#include "scan_slam/mapper/pose_graph_2d.hpp"
+#include "scan_slam/map/global_map_stitcher.hpp"
 
 namespace sloc
 {
@@ -511,7 +510,7 @@ OccupancyGrid SubmapAtlas::buildGlobalOccupancyGrid() const
     sl.sm_to_world = sm.sm_to_world;
     snap.slices.push_back(std::move(sl));
   }
-  return MapperCore::buildGlobalMapFromSnapshot(snap);
+  return build_global_map_from_snapshot(snap);
 }
 
 std::shared_ptr<MapField> SubmapAtlas::buildGlobalMapField(

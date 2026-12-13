@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_slam/localizer/blackbox_recorder.hpp"
+#include "scan_slam/common/blackbox_recorder.hpp"
 
 #ifdef __unix__
 #include <fcntl.h>

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_slam/localizer/online_calib_monitor.hpp"
+#include "scan_slam/common/online_calib_monitor.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -31,8 +31,8 @@
 
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/se2.hpp"
-#include "scan_slam/mapper/bev_feature_index.hpp"
-#include "scan_slam/mapper/submap_grid.hpp"
+#include "scan_slam/map/bev_feature_index.hpp"
+#include "scan_slam/map/submap_grid.hpp"
 
 namespace sloc
 {

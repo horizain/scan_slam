@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 #include "scan_slam/common/ssmap_rle.hpp"
+#include "scan_slam/map/ssmap_session_commit.hpp"
 
 namespace sloc
 {
@@ -629,6 +630,38 @@ bool MapperCore::removeLoopEdgeAndReoptimize(std::size_t edge_index)
   optimizeGraph();
   ++map_version_;
   return true;
+}
+
+bool commit_ssmap_lifelong_patches(
+  const std::string & in_ssmap_path,
+  const std::string & out_ssmap_path,
+  const std::vector<std::pair<int, std::shared_ptr<const SubmapGrid>>> & dirty_submaps,
+  const SubmapGrid * session_submap,
+  double blend_alpha,
+  const SubmapGrid::LifelongMergeOptions & opt,
+  std::string & err)
+{
+  MapperConfig mcfg;
+  mcfg.async_loop_closure = false;
+  MapperCore mapper(mcfg);
+  if (!mapper.loadSession(in_ssmap_path, err)) {
+    return false;
+  }
+  int total_updated = 0;
+  for (const auto & item : dirty_submaps) {
+    if (item.second && mapper.replaceFinishedSubmapGrid(item.first, item.second)) {
+      ++total_updated;
+    }
+  }
+  bool guard_tripped = false;
+  if (session_submap != nullptr && !session_submap->empty()) {
+    total_updated += mapper.mergeSessionSubmap(*session_submap, blend_alpha, opt, &guard_tripped);
+  }
+  if (guard_tripped && total_updated == 0) {
+    err = "commit_lifelong_updates_to_ssmap: aborted by lifelong change-ratio circuit breaker";
+    return false;
+  }
+  return mapper.saveSession(out_ssmap_path, err);
 }
 
 }  // namespace sloc

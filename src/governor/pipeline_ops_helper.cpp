@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_slam/common/pipeline_ops_helper.hpp"
+#include "scan_slam/governor/pipeline_ops_helper.hpp"
 
 #include <algorithm>
 #include <chrono>
