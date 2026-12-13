@@ -908,7 +908,7 @@ TEST_F(LocalizerNodeTest, NoMotionUpdateIgnoredAfterScanTimeout)
   auto init_pub = helper->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
     "initialpose", rclcpp::QoS(10));
   auto nomotion_cli = helper->create_client<std_srvs::srv::Empty>(
-    "request_nomotion_update");
+    "localizer/nomotion_update");
 
   std::atomic<int> pose_count{0};
   auto pose_sub = helper->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
