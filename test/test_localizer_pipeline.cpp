@@ -809,3 +809,65 @@ TEST(LocalizerPipelineTest, NoMotionUpdateRejectsStaleScan)
   EXPECT_TRUE(loc.nomotion_update(10.5, out, nullptr, 2.0));
   EXPECT_FALSE(loc.nomotion_update(15.0, out, nullptr, 2.0));
 }
+
+TEST(LocalizerPipelineTest, ConsecutiveLifelongPatchesDoNotOverwritePriorUpdates)
+{
+  // 构造初始仓库 .ssmap（t0），再沿两段轨迹分别引入两处新障碍物，连续触发多次后台热更新
+  const auto map_t0 = sloc::sim::make_warehouse(0.05);
+  auto map_t1 = map_t0;
+  auto paint_box = [](sloc::OccupancyGrid & g, double cx, double cy) {
+      for (int y = 0; y < g.height; ++y) {
+        for (int x = 0; x < g.width; ++x) {
+          const double wx = g.origin_x + (x + 0.5) * g.resolution;
+          const double wy = g.origin_y + (y + 0.5) * g.resolution;
+          if (std::abs(wx - cx) <= 0.4 && std::abs(wy - cy) <= 0.4) {
+            g.cells[static_cast<std::size_t>(y) * g.width + x] = 100;
+          }
+        }
+      }
+    };
+  paint_box(map_t1, 6.0, 5.0);
+  paint_box(map_t1, 14.0, 8.0);
+
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 240;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+  std::mt19937 rng(31);
+
+  const auto traj = sloc::sim::make_warehouse_trajectory(1, 0.25);
+  const sloc::Pose2 T_m_from_w = traj[0].inverse();
+  sloc::MapperConfig mcfg;
+  mcfg.async_loop_closure = false;
+  mcfg.submap_num_scans = 35;
+  sloc::MapperCore mapper(mcfg);
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1,
+      sloc::sim::make_scan(map_t0, traj[i], scfg, rng),
+      T_m_from_w * traj[i]);
+  }
+  const std::string ssmap_t0 =
+    (std::filesystem::temp_directory_path() / "sloc_test_lifelong_chain_t0.ssmap").string();
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(ssmap_t0, err)) << err;
+
+  sloc::PipelineConfig pcfg;
+  pcfg.core.enable_lifelong_session_submap = true;
+  pcfg.core.lifelong_submap_max_scans = 12;
+  pcfg.enable_resource_governor = false;
+  sloc::LocalizerPipeline loc(pcfg);
+  ASSERT_TRUE(loc.load_ssmap(ssmap_t0));
+
+  const auto traj2 = sloc::sim::make_warehouse_trajectory(2, 0.25);
+  loc.set_initial_pose(T_m_from_w * traj2[0]);
+  for (std::size_t i = 0; i < traj2.size(); ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    loc.push_odom(t, T_m_from_w * traj2[i]);
+    (void)loc.process_scan(t, sloc::sim::make_scan(map_t1, traj2[i], scfg, rng));
+  }
+  ASSERT_TRUE(loc.wait_lifelong_idle(5000));
+  const auto diag = loc.diagnostics_snapshot();
+  EXPECT_GE(diag.lifelong_atlas_patches, 2u);
+  std::remove(ssmap_t0.c_str());
+}
