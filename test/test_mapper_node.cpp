@@ -213,17 +213,14 @@ TEST_F(MapperNodeTest, MultiThreadedPublishAndResetRaceSafe)
         map_msgs.fetch_add(1, std::memory_order_relaxed);
       }
     });
-  auto opt_cli = helper->create_client<std_srvs::srv::Trigger>("mapper/optimize");
+  auto opt_cli = helper->create_client<std_srvs::srv::Trigger>("mapper/optimize_graph");
   auto reset_cli = helper->create_client<std_srvs::srv::Trigger>("mapper/reset");
 
   rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions(), 4);
   exec.add_node(mapper->get_node_base_interface());
   exec.add_node(helper);
-  std::atomic<bool> spinning{true};
   std::thread spin_thread([&]() {
-    while (spinning.load(std::memory_order_acquire)) {
-      exec.spin_some(std::chrono::milliseconds(10));
-    }
+    exec.spin();
   });
 
   ASSERT_TRUE(opt_cli->wait_for_service(std::chrono::seconds(2)));
@@ -276,7 +273,7 @@ TEST_F(MapperNodeTest, MultiThreadedPublishAndResetRaceSafe)
     EXPECT_TRUE(rst_fut.get()->success);
   }
 
-  spinning.store(false, std::memory_order_release);
+  exec.cancel();
   spin_thread.join();
   EXPECT_GE(map_msgs.load(std::memory_order_relaxed), 1);
 

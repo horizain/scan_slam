@@ -912,7 +912,7 @@ TEST_F(LocalizerNodeTest, NoMotionUpdateIgnoredAfterScanTimeout)
 
   std::atomic<int> pose_count{0};
   auto pose_sub = helper->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
-    "amcl_pose", rclcpp::QoS(10),
+    "localizer/pose", rclcpp::QoS(10),
     [&](const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr) {
       pose_count.fetch_add(1, std::memory_order_relaxed);
     });
