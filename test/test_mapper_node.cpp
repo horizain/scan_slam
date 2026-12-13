@@ -16,9 +16,11 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 
 #include <lifecycle_msgs/msg/state.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
@@ -177,6 +179,110 @@ TEST_F(MapperNodeTest, LifecycleBuildMapAndSaveMapService)
   std::filesystem::remove(out_base + ".yaml", ec);
   std::filesystem::remove(out_base + ".pgm", ec);
   std::filesystem::remove(out_session, ec);
+}
+
+TEST_F(MapperNodeTest, MultiThreadedPublishAndResetRaceSafe)
+{
+  rclcpp::NodeOptions opts;
+  opts.parameter_overrides({
+    rclcpp::Parameter("autostart", false),
+    rclcpp::Parameter("tf_broadcast", false),
+    rclcpp::Parameter("map_publish_period_s", 0.05),
+    rclcpp::Parameter("submap_num_scans", 8),
+    rclcpp::Parameter("async_loop_closure", true),
+  });
+
+  auto mapper = std::make_shared<sloc::MapperNode>(opts);
+  ASSERT_EQ(
+    mapper->configure().id(),
+    lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(
+    mapper->activate().id(),
+    lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  auto helper = std::make_shared<rclcpp::Node>("test_mapper_mt_helper");
+  auto scan_pub = helper->create_publisher<sensor_msgs::msg::LaserScan>(
+    "scan", rclcpp::SensorDataQoS());
+  auto odom_pub = helper->create_publisher<nav_msgs::msg::Odometry>(
+    "odom", rclcpp::SensorDataQoS());
+  std::atomic<int> map_msgs{0};
+  auto map_sub = helper->create_subscription<nav_msgs::msg::OccupancyGrid>(
+    "map", rclcpp::QoS(1).transient_local().reliable(),
+    [&](const nav_msgs::msg::OccupancyGrid::SharedPtr msg) {
+      if (msg && msg->info.width > 0 && msg->info.height > 0) {
+        map_msgs.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  auto opt_cli = helper->create_client<std_srvs::srv::Trigger>("mapper/optimize_graph");
+  auto reset_cli = helper->create_client<std_srvs::srv::Trigger>("mapper/reset");
+
+  rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions(), 4);
+  exec.add_node(mapper->get_node_base_interface());
+  exec.add_node(helper);
+  std::thread spin_thread([&]() {
+    exec.spin();
+  });
+
+  ASSERT_TRUE(opt_cli->wait_for_service(std::chrono::seconds(2)));
+  ASSERT_TRUE(reset_cli->wait_for_service(std::chrono::seconds(2)));
+
+  const auto world = sloc::sim::make_warehouse(0.05);
+  std::mt19937 rng(77);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  for (int round = 0; round < 2; ++round) {
+    for (int i = 0; i < 12; ++i) {
+      const sloc::Pose2 p(3.0 + 0.15 * i, 3.0, 0.03 * i);
+      const auto stamp = helper->now();
+      nav_msgs::msg::Odometry om;
+      om.header.stamp = stamp;
+      om.header.frame_id = "odom";
+      om.child_frame_id = "base_link";
+      om.pose.pose.position.x = p.x;
+      om.pose.pose.position.y = p.y;
+      om.pose.pose.orientation.z = std::sin(0.5 * p.theta);
+      om.pose.pose.orientation.w = std::cos(0.5 * p.theta);
+      odom_pub->publish(om);
+
+      const auto s = sloc::sim::make_scan(world, p, scfg, rng);
+      sensor_msgs::msg::LaserScan ls;
+      ls.header.stamp = stamp;
+      ls.header.frame_id = "base_link";
+      ls.angle_min = static_cast<float>(-sloc::kPi);
+      ls.angle_max = static_cast<float>(sloc::kPi);
+      ls.angle_increment = static_cast<float>(sloc::kTwoPi / 180.0);
+      ls.range_min = 0.1f;
+      ls.range_max = 12.0f;
+      ls.ranges.assign(180, std::numeric_limits<float>::infinity());
+      for (const auto & pt : s.points) {
+        const double ang = std::atan2(pt.y(), pt.x());
+        const int idx = static_cast<int>(std::floor((ang + sloc::kPi) / (sloc::kTwoPi / 180.0)));
+        if (idx >= 0 && idx < 180) {
+          ls.ranges[static_cast<std::size_t>(idx)] = static_cast<float>(pt.norm());
+        }
+      }
+      scan_pub->publish(ls);
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    auto opt_fut = opt_cli->async_send_request(
+      std::make_shared<std_srvs::srv::Trigger::Request>());
+    auto rst_fut = reset_cli->async_send_request(
+      std::make_shared<std_srvs::srv::Trigger::Request>());
+    ASSERT_EQ(opt_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    ASSERT_EQ(rst_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_TRUE(rst_fut.get()->success);
+  }
+
+  exec.cancel();
+  spin_thread.join();
+  EXPECT_GE(map_msgs.load(std::memory_order_relaxed), 1);
+
+  EXPECT_EQ(
+    mapper->deactivate().id(),
+    lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_EQ(
+    mapper->cleanup().id(),
+    lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
 }
 
 }  // namespace

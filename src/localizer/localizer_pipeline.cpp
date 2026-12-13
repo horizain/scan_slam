@@ -841,11 +841,18 @@ void LocalizerPipeline::finalize_scan_telemetry_locked(
 }
 
 bool LocalizerPipeline::nomotion_update(
-  double stamp_s, CoreOutput & out, double * scan_ms_out)
+  double stamp_s, CoreOutput & out, double * scan_ms_out,
+  double max_scan_age_s)
 {
   const ScopedThreadName scoped_name("sloc_match");
   std::lock_guard<std::mutex> lk(state_mtx_);
   if (!field_ || !has_last_scan_) {return false;}
+  if (max_scan_age_s > 0.0 && last_scan_stamp_s_ > -1e17) {
+    const double scan_age_s = stamp_s - last_scan_stamp_s_;
+    if (!std::isfinite(scan_age_s) || scan_age_s > max_scan_age_s) {
+      return false;
+    }
+  }
   active_scan_stamp_s_ = stamp_s;
   const auto t_scan0 = std::chrono::steady_clock::now();
   const ThreadCpuTimer match_cpu;
@@ -1100,6 +1107,18 @@ bool LocalizerPipeline::has_map() const
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
   return field_ != nullptr;
+}
+
+bool LocalizerPipeline::has_submap_atlas() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return atlas_ != nullptr;
+}
+
+std::uint64_t LocalizerPipeline::map_epoch() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return map_epoch_;
 }
 
 bool LocalizerPipeline::fine_mode() const

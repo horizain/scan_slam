@@ -664,3 +664,148 @@ TEST(LocalizerPipelineTest, LifelongOnlineAtlasHotReloadAndFullShiftCommit)
   std::remove(ssmap_t0.c_str());
   std::remove(ssmap_t1.c_str());
 }
+
+TEST(LocalizerPipelineTest, MapReleaseBeforeLoadStillTriggersGlobalOnSwitch)
+{
+  const auto world = sloc::sim::make_warehouse(0.05);
+  sloc::PipelineConfig pcfg;
+  pcfg.matcher_name = "composed";
+  pcfg.use_global_search = true;
+  pcfg.global_async = false;
+  pcfg.map_release_before_load = true;
+  pcfg.enable_resource_governor = false;
+
+  sloc::LocalizerPipeline loc(pcfg);
+  ASSERT_TRUE(loc.load_map(world, false));
+  const std::uint64_t ep1 = loc.map_epoch();
+  ASSERT_GT(ep1, 0u);
+
+  const sloc::Pose2 gt(4.0, 3.0, 0.2);
+  loc.set_initial_pose(gt);
+  std::mt19937 rng(101);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  loc.push_odom(1.0, gt);
+  const auto r1 = loc.process_scan(1.0, sloc::sim::make_scan(world, gt, scfg, rng));
+  ASSERT_EQ(r1.state, sloc::LocState::TRACKING);
+
+  // 开启 map_release_before_load 后切换地图且不保位，必须触发全局重定位，不可误判为首次加载
+  ASSERT_TRUE(loc.load_map(world, false));
+  EXPECT_GT(loc.map_epoch(), ep1);
+  EXPECT_EQ(loc.state(), sloc::LocState::GLOBAL);
+}
+
+TEST(LocalizerPipelineTest, ConcurrentInterleavedMapAndSsmapSwitchStayConsistent)
+{
+  const auto world_a = sloc::sim::make_warehouse(0.05);
+  auto world_b = sloc::sim::make_warehouse(0.05);
+  world_b.cells[world_b.cells.size() / 2] = 100;
+
+  // 构造一份合法的 .ssmap（地图 A）
+  sloc::MapperConfig mcfg;
+  mcfg.submap_num_scans = 10;
+  mcfg.enable_loop_closure = false;
+  sloc::MapperCore mapper(mcfg);
+  std::mt19937 rng(7);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  for (int i = 0; i < 14; ++i) {
+    const sloc::Pose2 p(3.0 + 0.12 * i, 3.0, 0.05 * i);
+    mapper.processScan(
+      static_cast<double>(i) * 0.1,
+      sloc::sim::make_scan(world_a, p, scfg, rng), p);
+  }
+  const std::string ssmap_a =
+    (std::filesystem::temp_directory_path() / "sloc_test_interleave_a.ssmap").string();
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(ssmap_a, err)) << err;
+
+  sloc::PipelineConfig pcfg;
+  pcfg.matcher_name = "field_gn";
+  pcfg.use_global_search = false;
+  pcfg.enable_resource_governor = false;
+
+  // 先分别获取两张图的哈希基线
+  sloc::LocalizerPipeline ref(pcfg);
+  ASSERT_TRUE(ref.load_ssmap(ssmap_a, false));
+  const std::string hash_a = ref.map_hash();
+  ASSERT_TRUE(ref.has_submap_atlas());
+  ASSERT_TRUE(ref.load_map(world_b, false));
+  const std::string hash_b = ref.map_hash();
+  ASSERT_FALSE(ref.has_submap_atlas());
+  ASSERT_NE(hash_a, hash_b);
+
+  // 并发交错切换 .ssmap (A) 与栅格地图 (B)，严禁出现 B 的全局图配 A 的 Atlas
+  sloc::LocalizerPipeline loc(pcfg);
+  ASSERT_TRUE(loc.load_map(world_b, false));
+  std::atomic<bool> stop{false};
+  std::thread t_ssmap([&]() {
+    for (int i = 0; i < 12 && !stop.load(); ++i) {
+      (void)loc.load_ssmap(ssmap_a, false);
+    }
+  });
+  std::thread t_grid([&]() {
+    for (int i = 0; i < 12 && !stop.load(); ++i) {
+      (void)loc.load_map(world_b, false);
+    }
+  });
+  for (int i = 0; i < 40; ++i) {
+    const std::string h = loc.map_hash();
+    const bool has_atlas = loc.has_submap_atlas();
+    if (h == hash_b && has_atlas) {
+      // 允许两次独立读之间恰好发生切换，再复核一次稳定状态
+      if (loc.map_hash() == hash_b) {
+        EXPECT_FALSE(loc.has_submap_atlas());
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  t_ssmap.join();
+  t_grid.join();
+
+  const std::string final_hash = loc.map_hash();
+  if (final_hash == hash_b) {
+    EXPECT_FALSE(loc.has_submap_atlas());
+  } else {
+    EXPECT_EQ(final_hash, hash_a);
+    EXPECT_TRUE(loc.has_submap_atlas());
+  }
+  std::remove(ssmap_a.c_str());
+}
+
+TEST(LocalizerPipelineTest, RegisterZonePatchWithProMemoryBudgetSucceeds)
+{
+  const auto world = sloc::sim::make_warehouse(0.05);
+  sloc::PipelineConfig pcfg;
+  pcfg.matcher_name = "field_gn";
+  pcfg.map_max_pool_levels = 8;
+  pcfg.map_max_memory_mb = 768;  // Pro 挡位内存预算，曾被错传为 free_thresh 导致拒载
+  pcfg.enable_resource_governor = false;
+
+  sloc::LocalizerPipeline loc(pcfg);
+  ASSERT_TRUE(loc.load_map(world, false));
+  EXPECT_TRUE(loc.register_zone_patch("dock_zone_1", world, 0.08));
+}
+
+TEST(LocalizerPipelineTest, NoMotionUpdateRejectsStaleScan)
+{
+  const auto world = sloc::sim::make_warehouse(0.05);
+  sloc::PipelineConfig pcfg;
+  pcfg.matcher_name = "field_gn";
+  pcfg.use_global_search = false;
+  pcfg.enable_resource_governor = false;
+
+  sloc::LocalizerPipeline loc(pcfg);
+  ASSERT_TRUE(loc.load_map(world, false));
+  const sloc::Pose2 gt(4.0, 3.0, 0.1);
+  loc.set_initial_pose(gt);
+  std::mt19937 rng(19);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  loc.push_odom(10.0, gt);
+  (void)loc.process_scan(10.0, sloc::sim::make_scan(world, gt, scfg, rng));
+
+  sloc::CoreOutput out;
+  EXPECT_TRUE(loc.nomotion_update(10.5, out, nullptr, 2.0));
+  EXPECT_FALSE(loc.nomotion_update(15.0, out, nullptr, 2.0));
+}

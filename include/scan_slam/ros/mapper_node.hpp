@@ -43,10 +43,6 @@
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
-#ifdef SLOC_HAS_BOND
-#include <bondcpp/bond.hpp>
-#endif
-
 #include "scan_slam/mapper/mapper_pipeline.hpp"
 
 namespace sloc
@@ -56,6 +52,7 @@ class MapperNode : public rclcpp_lifecycle::LifecycleNode
 {
 public:
   explicit MapperNode(const rclcpp::NodeOptions & opts);
+  ~MapperNode() override;
 
   CallbackReturn on_configure(const rclcpp_lifecycle::State &) override;
   CallbackReturn on_activate(const rclcpp_lifecycle::State &) override;
@@ -123,6 +120,9 @@ private:
   double tf_publish_rate_{10.0};
   double tf_lookup_timeout_{0.05};
   double map_publish_period_s_{2.0};
+  mutable std::mutex map_publish_mtx_;
+  std::atomic<std::uint64_t> map_generation_{1};
+  std::uint64_t last_published_map_generation_{0};
   std::uint64_t last_published_map_version_{0};
   double scan_timeout_{5.0};
   std::string save_map_path_{"/tmp/scan_mapper_map"};
@@ -175,9 +175,9 @@ private:
   rclcpp::TimerBase::SharedPtr tf_timer_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;
   rclcpp::TimerBase::SharedPtr autostart_timer_;
-#ifdef SLOC_HAS_BOND
-  std::unique_ptr<bond::Bond> bond_;
-#endif
+  // 可选依赖（bondcpp）统一收口至不透明成员，确保公开类布局与宏开关无关
+  struct OptionalDeps;
+  std::unique_ptr<OptionalDeps> opt_deps_;
 };
 
 }  // namespace sloc
