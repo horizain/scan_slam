@@ -408,9 +408,10 @@ void attenuate_degenerate_direction(
   Eigen::Vector3d u3(deg_dir_sm.x(), deg_dir_sm.y(), 0.0);
   // 线性变换 S = I - (1 - sqrt(w)) * u u^T 使 u 方向信息权重平滑缩放为 w，正交方向保持 1
   const Eigen::Matrix3d S = Eigen::Matrix3d::Identity() - (1.0 - s) * (u3 * u3.transpose());
+  const Eigen::Matrix3d W = Eigen::Matrix3d::Identity() - (1.0 - w) * (u3 * u3.transpose());
   H = S * H * S;
   H = 0.5 * (H + H.transpose());
-  b = S * b;
+  b = W * b;
 }
 
 }  // namespace
@@ -449,11 +450,11 @@ MatchResult SubmapGrid::matchScan(
     p8, width_, height_, origin_x_, origin_y_, inv_res,
     prior, best_pose, coarse_lin, coarse_ang, fine_lin, fine_ang,
     2.0e-3, opt.window_lin, opt.window_ang, ws);
-  if (deg_info.soft_degenerate) {
-    // 1D 走廊退化下保留横向与航向捕获，按退化程度抑制粗搜沿走廊前沿的纵向回吸偏移
+  if (scan_1d_degenerate) {
+    // 1D 走廊退化下保留横向与航向捕获，消除粗搜沿走廊前沿的纵向回吸偏移
     const Eigen::Vector2d u_sm = rotate_dir(best_pose.theta, deg_dir_scan);
     const Eigen::Vector2d dp(best_pose.x - prior.x, best_pose.y - prior.y);
-    const double along = dp.dot(u_sm) * (1.0 - deg_info.obs_weight);
+    const double along = dp.dot(u_sm);
     best_pose.x -= along * u_sm.x();
     best_pose.y -= along * u_sm.y();
   }
@@ -493,8 +494,12 @@ MatchResult SubmapGrid::matchScan(
 
   const int max_iters = std::max(1, opt.max_iterations);
   const double huber_d = std::max(0.05, opt.huber_delta);
+  // 无先验锚定的 matchScan 在弱纵向约束过渡区（soft && !hard，如走廊远处尽头墙）
+  // 回退至 prob_u8_ 以避免 TSDF 掠射偏置；纯 1D 硬退化（hard）下纵向已完全投影置零，
+  // 保持 TSDF 以获得高精度法向与航向收敛
   const bool try_tsdf =
-    cfg_.use_tsdf_matching && !tsdf_.empty() && num_inserts_ >= 1;
+    cfg_.use_tsdf_matching && !tsdf_.empty() && num_inserts_ >= 1 &&
+    (!deg_info.soft_degenerate || deg_info.hard_degenerate);
   bool used_tsdf_gn = false;
 
   if (try_tsdf) {
@@ -554,9 +559,9 @@ MatchResult SubmapGrid::matchScan(
       if (used_pts < 12) {
         break;
       }
-      if (deg_info.soft_degenerate) {
+      if (scan_1d_degenerate) {
         attenuate_degenerate_direction(
-          rotate_dir(cur.theta, deg_dir_scan), deg_info.obs_weight, H, b);
+          rotate_dir(cur.theta, deg_dir_scan), 0.0, H, b);
       }
       used_tsdf_gn = true;
       ++valid_tsdf_iters;
@@ -646,9 +651,9 @@ MatchResult SubmapGrid::matchScan(
         cost += w * r * r;
       }
 
-      if (deg_info.soft_degenerate) {
+      if (scan_1d_degenerate) {
         attenuate_degenerate_direction(
-          rotate_dir(cur.theta, deg_dir_scan), deg_info.obs_weight, H, b);
+          rotate_dir(cur.theta, deg_dir_scan), 0.0, H, b);
       }
       last_H_undamped = H;
       Eigen::Matrix3d H_damped = H;
@@ -736,7 +741,7 @@ MatchResult SubmapGrid::matchScan(
   } else if (eig_xy.info() == Eigen::Success) {
     const double lmin = std::max(0.0, eig_xy.eigenvalues()(0));
     const double lmax = std::max(1e-6, eig_xy.eigenvalues()(1));
-    if (lmin / lmax < 0.045 || (lmin / lmax < 0.08 && (!used_tsdf_gn || lmin < 5.0))) {
+    if (lmin / lmax < 0.08) {
       corridor_degenerate = true;
       deg_dir = eig_xy.eigenvectors().col(0);
     }
