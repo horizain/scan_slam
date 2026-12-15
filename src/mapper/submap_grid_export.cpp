@@ -221,15 +221,8 @@ void SubmapGrid::compressOnFreeze()
     return;
   }
   compressed_ = true;
-  if (!tsdf_.empty() && tsdf_.size() == tsdf_w_.size() && tsdf_trunc_ > 1e-6f) {
-    tsdf_i8_.assign(tsdf_.size(), static_cast<std::int8_t>(-128));
-    const float inv_tau = 127.0f / tsdf_trunc_;
-    for (std::size_t i = 0; i < tsdf_.size(); ++i) {
-      if (tsdf_w_[i] > 0.0f) {
-        const int q = static_cast<int>(std::lround(tsdf_[i] * inv_tau));
-        tsdf_i8_[i] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
-      }
-    }
+  if (!sparse_tsdf_.empty() && width_ > 0 && height_ > 0 && tsdf_trunc_ > 1e-6f) {
+    sparse_tsdf_.quantizeToDenseI8(origin_gx_, origin_gy_, width_, height_, tsdf_i8_);
   }
   if (cfg_.enable_dynamic_filter && !hit_count_.empty()) {
     const std::uint8_t free_u8 = static_cast<std::uint8_t>(
@@ -251,8 +244,7 @@ void SubmapGrid::compressOnFreeze()
   std::vector<std::uint8_t>().swap(hit_streak_);
   std::vector<std::uint16_t>().swap(hit_scan_stamp_);
   std::vector<std::uint16_t>().swap(miss_scan_stamp_);
-  std::vector<float>().swap(tsdf_);
-  std::vector<float>().swap(tsdf_w_);
+  sparse_tsdf_.clear();
 }
 
 std::shared_ptr<SubmapGrid> SubmapGrid::createCompressedCopy() const
@@ -265,6 +257,8 @@ std::shared_ptr<SubmapGrid> SubmapGrid::createCompressedCopy() const
   copy->tsdf_trunc_ = tsdf_trunc_;
   copy->width_ = width_;
   copy->height_ = height_;
+  copy->origin_gx_ = origin_gx_;
+  copy->origin_gy_ = origin_gy_;
   copy->origin_x_ = origin_x_;
   copy->origin_y_ = origin_y_;
   copy->num_inserts_ = num_inserts_;
@@ -275,15 +269,8 @@ std::shared_ptr<SubmapGrid> SubmapGrid::createCompressedCopy() const
 
   if (!tsdf_i8_.empty()) {
     copy->tsdf_i8_ = tsdf_i8_;
-  } else if (!tsdf_.empty() && tsdf_.size() == tsdf_w_.size() && tsdf_trunc_ > 1e-6f) {
-    copy->tsdf_i8_.assign(tsdf_.size(), static_cast<std::int8_t>(-128));
-    const float inv_tau = 127.0f / tsdf_trunc_;
-    for (std::size_t i = 0; i < tsdf_.size(); ++i) {
-      if (tsdf_w_[i] > 0.0f) {
-        const int q = static_cast<int>(std::lround(tsdf_[i] * inv_tau));
-        copy->tsdf_i8_[i] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
-      }
-    }
+  } else if (!sparse_tsdf_.empty() && width_ > 0 && height_ > 0 && tsdf_trunc_ > 1e-6f) {
+    sparse_tsdf_.quantizeToDenseI8(origin_gx_, origin_gy_, width_, height_, copy->tsdf_i8_);
   }
 
   if (!compressed_ && cfg_.enable_dynamic_filter && !hit_count_.empty()) {
@@ -338,7 +325,7 @@ std::shared_ptr<SubmapGrid> SubmapGrid::mergeWorldGridAndCompress(
   const double cs = std::cos(sm_to_world.theta);
   const double sn = std::sin(sm_to_world.theta);
   const float tau = copy->tsdf_trunc_;
-  const bool has_w_tsdf = !world_grid.quantizedTsdfData().empty();
+  const bool has_w_tsdf = world_grid.hasActiveTsdf() || !world_grid.quantizedTsdfData().empty();
   if (copy->tsdf_i8_.empty() && has_w_tsdf) {
     copy->tsdf_i8_.assign(copy->prob_u8_.size(), static_cast<std::int8_t>(-128));
   }

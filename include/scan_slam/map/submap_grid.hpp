@@ -30,6 +30,7 @@
 #include "scan_slam/common/intensity_layer.hpp"
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/se2.hpp"
+#include "scan_slam/map/sparse_tsdf_2d.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
 namespace sloc
@@ -119,7 +120,9 @@ public:
   // 读取冻结后保留的 1B/格量化连续 TSDF（-128 未观测，[-127, 127] 映射 [-tau, +tau]）
   const std::vector<std::int8_t> & quantizedTsdfData() const {return tsdf_i8_;}
   double tsdfTruncM() const {return static_cast<double>(tsdf_trunc_);}
-  bool hasActiveTsdf() const {return !tsdf_.empty();}
+  bool hasActiveTsdf() const {return !sparse_tsdf_.empty();}
+  std::size_t activeTsdfMemoryBytes() const {return sparse_tsdf_.memoryBytes();}
+  std::size_t activeTsdfChunks() const {return sparse_tsdf_.numAllocatedChunks();}
   const IntensityLayer2D & intensityLayer() const {return intensity_layer_;}
   IntensityRefineResult refineTangentialWithIntensity(
     const Pose2 & pose_in_world,
@@ -240,6 +243,8 @@ private:
 
   int width_{0};
   int height_{0};
+  int origin_gx_{0};
+  int origin_gy_{0};
   double origin_x_{0.0};
   double origin_y_{0.0};
   std::vector<float> log_odds_;
@@ -250,8 +255,7 @@ private:
   std::vector<std::uint8_t> hit_streak_;       // 活跃期连续命中帧计数（用于恢复真实墙体，冻结后释放）
   std::vector<std::uint16_t> hit_scan_stamp_;  // 活跃期帧内命中去重邮戳（冻结后释放）
   std::vector<std::uint16_t> miss_scan_stamp_;  // 活跃期帧内穿透去重邮戳（冻结后释放）
-  std::vector<float> tsdf_;            // 活跃期连续 2D TSDF 有符号距离 (m)，冻结后释放
-  std::vector<float> tsdf_w_;          // 活跃期 TSDF 融合权重（0 表示未观测），冻结后释放
+  SparseTsdf2D sparse_tsdf_;           // 活跃期稀疏 8x8 哈希块双层 TSDF（冻结后清空释放）
   std::vector<std::int8_t> tsdf_i8_;   // 冻结后保留的 1B/格量化 TSDF（供后端 MapField 亚像素精修）
   bool compressed_{false};
   int num_inserts_{0};
