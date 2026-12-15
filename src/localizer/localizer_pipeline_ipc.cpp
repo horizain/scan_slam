@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "scan_slam/common/control_ipc.hpp"
-#include "scan_slam/common/pipeline_ops_helper.hpp"
+#include "scan_slam/governor/pipeline_ops_helper.hpp"
 #include "scan_slam/common/version.hpp"
 
 namespace sloc

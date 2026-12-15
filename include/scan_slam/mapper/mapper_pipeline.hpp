@@ -41,7 +41,7 @@
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/governor/governor.hpp"
-#include "scan_slam/localizer/blackbox_recorder.hpp"
+#include "scan_slam/common/blackbox_recorder.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
 

@@ -23,7 +23,7 @@
 #include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
-#include "scan_slam/common/pipeline_ops_helper.hpp"
+#include "scan_slam/governor/pipeline_ops_helper.hpp"
 #include "scan_slam/common/version.hpp"
 
 namespace sloc

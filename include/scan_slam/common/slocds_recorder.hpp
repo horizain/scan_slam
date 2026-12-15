@@ -45,7 +45,7 @@
 #include <vector>
 
 #include "scan_slam/common/fault_event.hpp"
-#include "scan_slam/governor/proc_monitor.hpp"
+#include "scan_slam/common/sys_proc_snapshot.hpp"
 #include "scan_slam/common/se2.hpp"
 
 namespace sloc

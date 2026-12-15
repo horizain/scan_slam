@@ -29,7 +29,6 @@
 #include <limits>
 
 #include "scan_slam/common/se2.hpp"
-#include "scan_slam/matching/matchers.hpp"
 
 namespace sloc
 {
@@ -246,7 +245,8 @@ public:
   }
 
   // 将异步全局搜索返回的位姿与备选假设统一向前外推至当前时刻
-  static void extrapolate_global_result(GlobalResult & g, const Pose2 & delta)
+  template<typename GlobalResultT>
+  static void extrapolate_global_result(GlobalResultT & g, const Pose2 & delta)
   {
     if (!g.valid) {return;}
     g.pose = g.pose * delta;

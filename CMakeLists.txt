@@ -111,8 +111,10 @@ set(SLOC_COMMON_SRCS
   src/common/scan_filter.cpp
   src/common/intensity_layer.cpp
   src/common/learned_descriptor.cpp
+  src/common/blackbox_codec.cpp
+  src/common/blackbox_recorder.cpp
   src/common/control_ipc.cpp
-  src/common/pipeline_ops_helper.cpp
+  src/common/online_calib_monitor.cpp
   src/common/slocds_recorder.cpp
   src/common/version.cpp
 )
@@ -124,8 +126,6 @@ set(SLOC_MATCHING_SRCS
 )
 set(SLOC_LOCALIZER_SRCS
   src/localizer/async_global_worker.cpp
-  src/localizer/blackbox_codec.cpp
-  src/localizer/blackbox_recorder.cpp
   src/localizer/hypothesis_tracker.cpp
   src/localizer/localizer_core.cpp
   src/localizer/localizer_core_tracking.cpp
@@ -133,7 +133,6 @@ set(SLOC_LOCALIZER_SRCS
   src/localizer/localizer_pipeline.cpp
   src/localizer/localizer_pipeline_map.cpp
   src/localizer/localizer_pipeline_ipc.cpp
-  src/localizer/online_calib_monitor.cpp
   src/localizer/pose_persistence.cpp
   src/localizer/semantic_zone.cpp
 )
@@ -159,6 +158,7 @@ set(SLOC_GOVERNOR_SRCS
   src/governor/cgroup_controller.cpp
   src/governor/cpu_topology.cpp
   src/governor/governor.cpp
+  src/governor/pipeline_ops_helper.cpp
   src/governor/policy_engine.cpp
   src/governor/proc_monitor.cpp
 )

@@ -25,7 +25,7 @@
 
 #include "global_retry_budget.hpp"
 #include "scan_slam/common/logging.hpp"
-#include "scan_slam/common/pipeline_ops_helper.hpp"
+#include "scan_slam/governor/pipeline_ops_helper.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 
 namespace sloc

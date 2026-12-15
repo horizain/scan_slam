@@ -320,6 +320,19 @@ void accumulate_item_into_region(
 
 }  // namespace
 
+OccupancyGrid build_global_map_from_snapshot(const GlobalMapSnapshot & snap)
+{
+  return MapperCore::buildGlobalMapFromSnapshot(snap, nullptr, nullptr);
+}
+
+OccupancyGrid build_global_map_from_snapshot(
+  const GlobalMapSnapshot & snap,
+  FrozenGlobalMapCache * frozen_cache,
+  bool * cache_hit_out)
+{
+  return MapperCore::buildGlobalMapFromSnapshot(snap, frozen_cache, cache_hit_out);
+}
+
 OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot & snap)
 {
   return buildGlobalMapFromSnapshot(snap, nullptr, nullptr);

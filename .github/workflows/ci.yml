@@ -59,6 +59,7 @@ jobs:
           PYTHONPATH=. python3 -B test/test_bag_to_slocds.py -v
           PYTHONPATH=. python3 -B test/test_scan_slam_ctl.py -v
           PYTHONPATH=. python3 -B test/test_config_consistency.py -v
+          PYTHONPATH=. python3 -B test/test_architecture_deps.py -v
 
   core-asan-ubsan:
     name: Core Unit Tests (ASan + UBSan)

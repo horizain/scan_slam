@@ -24,7 +24,7 @@
 
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
-#include "scan_slam/mapper/mapper_core.hpp"
+#include "scan_slam/map/ssmap_session_commit.hpp"
 
 namespace sloc
 {
@@ -613,30 +613,19 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
     err = "commit_lifelong_updates_to_ssmap: no lifelong session submap available";
     return false;
   }
-  MapperConfig mcfg;
-  mcfg.async_loop_closure = false;
-  MapperCore mapper(mcfg);
-  if (!mapper.loadSession(in_ssmap_path, err)) {
-    return false;
-  }
-  int total_updated = 0;
+  std::vector<std::pair<int, std::shared_ptr<const SubmapGrid>>> dirty_submaps;
   if (has_dirty) {
     for (int sid : atlas_snap->dirtySubmapIds()) {
       const AtlasSubmap * sm = atlas_snap->findById(sid);
-      if (sm != nullptr && sm->grid && mapper.replaceFinishedSubmapGrid(sid, sm->grid)) {
-        ++total_updated;
+      if (sm != nullptr && sm->grid) {
+        dirty_submaps.emplace_back(sid, sm->grid);
       }
     }
   }
-  bool guard_tripped = false;
-  if (sess && !sess->empty()) {
-    total_updated += mapper.mergeSessionSubmap(*sess, blend_alpha, opt, &guard_tripped);
-  }
-  if (guard_tripped && total_updated == 0) {
-    err = "commit_lifelong_updates_to_ssmap: aborted by lifelong change-ratio circuit breaker";
-    return false;
-  }
-  return mapper.saveSession(out_ssmap_path, err);
+  return commit_ssmap_lifelong_patches(
+    in_ssmap_path, out_ssmap_path, dirty_submaps,
+    (sess && !sess->empty()) ? sess.get() : nullptr,
+    blend_alpha, opt, err);
 }
 
 }  // namespace sloc

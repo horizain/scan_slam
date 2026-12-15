@@ -42,13 +42,14 @@
 #include "scan_slam/common/adaptive_threshold.hpp"
 #include "scan_slam/common/imu_scale_guard.hpp"
 #include "scan_slam/common/se2.hpp"
-#include "scan_slam/localizer/online_calib_monitor.hpp"
+#include "scan_slam/common/online_calib_monitor.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
-#include "scan_slam/mapper/bev_feature_index.hpp"
+#include "scan_slam/map/bev_feature_index.hpp"
+#include "scan_slam/map/global_map_stitcher.hpp"
 #include "scan_slam/mapper/intensity_loop_index.hpp"
 #include "scan_slam/mapper/continuous_time_spline.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
-#include "scan_slam/mapper/submap_grid.hpp"
+#include "scan_slam/map/submap_grid.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
 namespace sloc
@@ -283,54 +284,6 @@ struct Keyframe
   double stamp_s{0.0};
   int submap_id{0};
   CompactScan scan;
-};
-
-struct GlobalMapSubmapSlice
-{
-  std::shared_ptr<const SubmapGrid> immutable_grid;
-  std::vector<std::uint8_t> copied_prob_u8;
-  int width{0};
-  int height{0};
-  double origin_x{0.0};
-  double origin_y{0.0};
-  double resolution{0.05};
-  Pose2 sm_to_world{};
-};
-
-struct GlobalMapSnapshot
-{
-  std::uint64_t version{0};
-  double resolution{0.05};
-  double occ_thresh{0.65};
-  double free_thresh{0.25};
-  std::vector<GlobalMapSubmapSlice> slices;
-};
-
-struct FrozenGlobalMapCache
-{
-  std::uint64_t signature{0};
-  double resolution{0.05};
-  double occ_thresh{0.65};
-  double free_thresh{0.25};
-  int min_ix{0};
-  int min_iy{0};
-  int width{0};
-  int height{0};
-  std::vector<float> sum_lo;
-  std::vector<float> sum_w;
-  std::vector<std::int8_t> cells;
-
-  void clear()
-  {
-    signature = 0u;
-    min_ix = 0;
-    min_iy = 0;
-    width = 0;
-    height = 0;
-    sum_lo.clear();
-    sum_w.clear();
-    cells.clear();
-  }
 };
 
 

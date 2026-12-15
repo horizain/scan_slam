@@ -27,10 +27,10 @@
 #include <sstream>
 #include <string>
 
+#include "scan_slam/common/blackbox_recorder.hpp"
 #include "scan_slam/common/fault_event.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/governor/governor.hpp"
-#include "scan_slam/localizer/blackbox_recorder.hpp"
 
 namespace sloc
 {
