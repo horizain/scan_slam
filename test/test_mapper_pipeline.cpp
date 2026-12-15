@@ -691,8 +691,12 @@ TEST(MapperPipelineTest, IntensityDiagnosticsTracksIndependentFrontendAndLoopTim
   MapperPipeline pipe(pcfg);
 
   auto wall_i = [](double x) -> float {
+      const double marker =
+        ((x >= 0.8 && x <= 1.15) ? 48.0 : 0.0) +
+        ((x >= 2.6 && x <= 2.95) ? 45.0 : 0.0) +
+        ((x >= 4.4 && x <= 4.75) ? 45.0 : 0.0);
       return static_cast<float>(
-        45.0 + 24.0 * std::sin(0.85 * x) + 16.0 * std::cos(2.1 * x + 0.5));
+        45.0 + 24.0 * std::sin(0.85 * x) + 16.0 * std::cos(2.1 * x + 0.5) + marker);
     };
 
   for (int f = 0; f < 25; ++f) {

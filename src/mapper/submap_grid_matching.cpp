@@ -334,6 +334,86 @@ Pose2 correlative_window_search_u8(
   return local_best;
 }
 
+
+struct ScanDegeneracyInfo
+{
+  bool hard_degenerate{false};     // ratio < 0.055: 纯平行墙走廊，完全投影消除纵向回吸
+  bool soft_degenerate{false};     // ratio < 0.11: 弱纵向约束，平滑衰减而非硬截断
+  double ratio{1.0};               // lmin / lmax of intrinsic scan normal tensor
+  double obs_weight{1.0};          // [0, 1] 沿退化主轴保留的 LiDAR 信息权重
+  Eigen::Vector2d deg_dir_scan{1.0, 0.0};
+};
+
+ScanDegeneracyInfo analyze_scan_1d_degeneracy(const Scan & scan)
+{
+  ScanDegeneracyInfo info;
+  if (scan.points.size() < 16u) {
+    return info;
+  }
+  const std::size_t stride = std::max<std::size_t>(1u, scan.points.size() / 90u);
+  Eigen::Matrix2d M_scan = Eigen::Matrix2d::Zero();
+  int chord_used = 0;
+  for (std::size_t i = 0; i + stride < scan.points.size(); ++i) {
+    const Vec2 d = scan.points[i + stride] - scan.points[i];
+    const double len = d.norm();
+    if (len < 0.08 || len > 1.20) {
+      continue;
+    }
+    const Eigen::Vector2d n(-d.y() / len, d.x() / len);
+    M_scan.noalias() += n * n.transpose();
+    ++chord_used;
+  }
+  if (chord_used < 12) {
+    return info;
+  }
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_sc(M_scan);
+  if (eig_sc.info() != Eigen::Success) {
+    return info;
+  }
+  const double lmin = std::max(0.0, eig_sc.eigenvalues()(0));
+  const double lmax = std::max(1e-6, eig_sc.eigenvalues()(1));
+  info.ratio = lmin / lmax;
+  info.deg_dir_scan = eig_sc.eigenvectors().col(0).normalized();
+  constexpr double kHardThresh = 0.055;
+  constexpr double kSoftThresh = 0.110;
+  if (info.ratio < kSoftThresh) {
+    info.soft_degenerate = true;
+    info.hard_degenerate = (info.ratio < kHardThresh);
+    if (info.hard_degenerate) {
+      info.obs_weight = 0.0;
+    } else {
+      const double t = (info.ratio - kHardThresh) / (kSoftThresh - kHardThresh);
+      info.obs_weight = t * t;  // 平滑 C1 过渡，保留尽头墙/门框弱纵向信号
+    }
+  }
+  return info;
+}
+
+Eigen::Vector2d rotate_dir(double theta, const Eigen::Vector2d & v)
+{
+  const double c = std::cos(theta);
+  const double s = std::sin(theta);
+  return Eigen::Vector2d(c * v.x() - s * v.y(), s * v.x() + c * v.y());
+}
+
+void attenuate_degenerate_direction(
+  const Eigen::Vector2d & deg_dir_sm, double obs_weight,
+  Eigen::Matrix3d & H, Eigen::Vector3d & b)
+{
+  const double w = std::clamp(obs_weight, 0.0, 1.0);
+  if (w >= 0.999) {
+    return;
+  }
+  const double s = std::sqrt(w);
+  Eigen::Vector3d u3(deg_dir_sm.x(), deg_dir_sm.y(), 0.0);
+  // 线性变换 S = I - (1 - sqrt(w)) * u u^T 使 u 方向信息权重平滑缩放为 w，正交方向保持 1
+  const Eigen::Matrix3d S = Eigen::Matrix3d::Identity() - (1.0 - s) * (u3 * u3.transpose());
+  const Eigen::Matrix3d W = Eigen::Matrix3d::Identity() - (1.0 - w) * (u3 * u3.transpose());
+  H = S * H * S;
+  H = 0.5 * (H + H.transpose());
+  b = W * b;
+}
+
 }  // namespace
 
 MatchResult SubmapGrid::matchScan(
@@ -344,6 +424,11 @@ MatchResult SubmapGrid::matchScan(
   if (empty() || scan.points.empty()) {
     return res;
   }
+
+  // 先验扫描几何退化检测（法向分布张量）：识别无特征长走廊退化方向，防止粗搜与精修沿墙向后回吸
+  const ScanDegeneracyInfo deg_info = analyze_scan_1d_degeneracy(scan);
+  const bool scan_1d_degenerate = deg_info.hard_degenerate;
+  const Eigen::Vector2d deg_dir_scan = deg_info.deg_dir_scan;
 
   // Stage 1: 两级由粗到精 Correlative 捕获（uint8 LUT + 位反转重排 + 整数扁平偏移 + 上界早停）
   Pose2 best_pose = prior;
@@ -365,6 +450,14 @@ MatchResult SubmapGrid::matchScan(
     p8, width_, height_, origin_x_, origin_y_, inv_res,
     prior, best_pose, coarse_lin, coarse_ang, fine_lin, fine_ang,
     2.0e-3, opt.window_lin, opt.window_ang, ws);
+  if (scan_1d_degenerate) {
+    // 1D 走廊退化下保留横向与航向捕获，消除粗搜沿走廊前沿的纵向回吸偏移
+    const Eigen::Vector2d u_sm = rotate_dir(best_pose.theta, deg_dir_scan);
+    const Eigen::Vector2d dp(best_pose.x - prior.x, best_pose.y - prior.y);
+    const double along = dp.dot(u_sm);
+    best_pose.x -= along * u_sm.x();
+    best_pose.y -= along * u_sm.y();
+  }
 
   // Stage 2: 连续概率场 Gauss-Newton 精修（残差 r_i = 1 - P(T * p_i)，Huber 鲁棒核）
   auto match_prob_cell = [&](int ix, int iy) -> double {
@@ -401,36 +494,12 @@ MatchResult SubmapGrid::matchScan(
 
   const int max_iters = std::max(1, opt.max_iterations);
   const double huber_d = std::max(0.05, opt.huber_delta);
-  // 检测扫描自身 2D 几何可观性：纯平行墙 1D 退化走廊下射线投影 TSDF 存在掠射伪纵向梯度，
-  // 自动回退至 prob_u8_ 概率场配准以严格保持纵向零伪刚度
-  bool scan_1d_degenerate = false;
-  if (cfg_.use_tsdf_matching && !tsdf_.empty() && scan.points.size() >= 16u) {
-    const std::size_t stride = std::max<std::size_t>(1u, scan.points.size() / 90u);
-    Eigen::Matrix2d M_scan = Eigen::Matrix2d::Zero();
-    int chord_used = 0;
-    for (std::size_t i = 0; i + stride < scan.points.size(); ++i) {
-      const Vec2 d = scan.points[i + stride] - scan.points[i];
-      const double len = d.norm();
-      if (len < 0.08 || len > 1.20) {
-        continue;
-      }
-      const Eigen::Vector2d n(-d.y() / len, d.x() / len);
-      M_scan.noalias() += n * n.transpose();
-      ++chord_used;
-    }
-    if (chord_used >= 12) {
-      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_sc(M_scan);
-      if (eig_sc.info() == Eigen::Success) {
-        const double lmin = std::max(0.0, eig_sc.eigenvalues()(0));
-        const double lmax = std::max(1e-6, eig_sc.eigenvalues()(1));
-        if (lmin / lmax < 0.095) {
-          scan_1d_degenerate = true;
-        }
-      }
-    }
-  }
+  // 无先验锚定的 matchScan 在弱纵向约束过渡区（soft && !hard，如走廊远处尽头墙）
+  // 回退至 prob_u8_ 以避免 TSDF 掠射偏置；纯 1D 硬退化（hard）下纵向已完全投影置零，
+  // 保持 TSDF 以获得高精度法向与航向收敛
   const bool try_tsdf =
-    cfg_.use_tsdf_matching && !tsdf_.empty() && num_inserts_ >= 1 && !scan_1d_degenerate;
+    cfg_.use_tsdf_matching && !tsdf_.empty() && num_inserts_ >= 1 &&
+    (!deg_info.soft_degenerate || deg_info.hard_degenerate);
   bool used_tsdf_gn = false;
 
   if (try_tsdf) {
@@ -489,6 +558,10 @@ MatchResult SubmapGrid::matchScan(
 
       if (used_pts < 12) {
         break;
+      }
+      if (scan_1d_degenerate) {
+        attenuate_degenerate_direction(
+          rotate_dir(cur.theta, deg_dir_scan), 0.0, H, b);
       }
       used_tsdf_gn = true;
       ++valid_tsdf_iters;
@@ -578,6 +651,10 @@ MatchResult SubmapGrid::matchScan(
         cost += w * r * r;
       }
 
+      if (scan_1d_degenerate) {
+        attenuate_degenerate_direction(
+          rotate_dir(cur.theta, deg_dir_scan), 0.0, H, b);
+      }
       last_H_undamped = H;
       Eigen::Matrix3d H_damped = H;
       H_damped(0, 0) += lambda * std::max(1.0, H(0, 0));
@@ -658,12 +735,15 @@ MatchResult SubmapGrid::matchScan(
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_xy(H_xy);
   bool corridor_degenerate = false;
   Eigen::Vector2d deg_dir(1.0, 0.0);
-  if (eig_xy.info() == Eigen::Success) {
+  if (scan_1d_degenerate) {
+    corridor_degenerate = true;
+    deg_dir = rotate_dir(cur.theta, deg_dir_scan);
+  } else if (eig_xy.info() == Eigen::Success) {
     const double lmin = std::max(0.0, eig_xy.eigenvalues()(0));
     const double lmax = std::max(1e-6, eig_xy.eigenvalues()(1));
     if (lmin / lmax < 0.08) {
-        corridor_degenerate = true;
-        deg_dir = eig_xy.eigenvectors().col(0);
+      corridor_degenerate = true;
+      deg_dir = eig_xy.eigenvectors().col(0);
     }
   }
 
@@ -705,31 +785,13 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     width_ < 2 || height_ < 2) {
     return out;
   }
-  // 1D 走廊退化拦截：与 matchScan 保持一致，避免无特征直廊中 TSDF 切向梯度把位姿向后回吸
-  if (scan.points.size() >= 16u) {
-    Eigen::Matrix2d M_scan = Eigen::Matrix2d::Zero();
-    int chord_used = 0;
-    for (std::size_t i = 0; i + 1u < scan.points.size(); ++i) {
-      const Eigen::Vector2d d = scan.points[i + 1u] - scan.points[i];
-      const double len = d.norm();
-      if (len < 0.02 || len > 0.35) {
-        continue;
-      }
-      const Eigen::Vector2d n(-d.y() / len, d.x() / len);
-      M_scan.noalias() += n * n.transpose();
-      ++chord_used;
-    }
-    if (chord_used >= 12) {
-      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_sc(M_scan);
-      if (eig_sc.info() == Eigen::Success) {
-        const double lmin = std::max(0.0, eig_sc.eigenvalues()(0));
-        const double lmax = std::max(1e-6, eig_sc.eigenvalues()(1));
-        if (lmin / lmax < 0.095) {
-          return out;
-        }
-      }
-    }
-  }
+  // 1D 走廊退化感知：采用连续退化子空间衰减（保留法向+航向 TSDF 精度，沿走廊纵向由先验 P_inv 锚定）
+  const ScanDegeneracyInfo deg_info = analyze_scan_1d_degeneracy(scan);
+  const bool scan_1d_degenerate = deg_info.hard_degenerate;
+  const Eigen::Vector2d deg_dir_scan = deg_info.deg_dir_scan;
+  bool hessian_degenerate = false;
+  double hessian_obs_weight = 1.0;
+  Eigen::Vector2d deg_dir_hessian(1.0, 0.0);
 
   Eigen::Matrix4d P_sym = 0.5 * (P4_prior_sm + P4_prior_sm.transpose());
   P_sym.diagonal().array() += 1e-9;
@@ -862,18 +924,30 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     if (used_pts < 12) {
       return out;
     }
-    // 观测 Hessian 走廊退化检查：若 2D 平移信息矩阵条件数过大，放弃纯 TSDF-IESKF 直通，
-    // 交由外层 matchScan 走概率/退化保护路径，防止弱约束方向被局部 TSDF 梯度回吸
-    if (iter == 0) {
+    if (iter == 0 && !deg_info.soft_degenerate) {
       const Eigen::Matrix2d H_xy = H_lidar.topLeftCorner<2, 2>();
       Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_h(H_xy);
       if (eig_h.info() == Eigen::Success) {
         const double lmin = std::max(1e-6, eig_h.eigenvalues()(0));
-        const double lmax = eig_h.eigenvalues()(1);
-        if (lmax / lmin > 15.0) {
-          return out;
+        const double lmax = std::max(1e-6, eig_h.eigenvalues()(1));
+        const double r_h = lmin / lmax;
+        if (r_h < 0.065) {
+          hessian_degenerate = true;
+          deg_dir_hessian = eig_h.eigenvectors().col(0).normalized();
+          if (r_h <= 0.03) {
+            hessian_obs_weight = 0.0;
+          } else {
+            const double t = (r_h - 0.03) / (0.065 - 0.03);
+            hessian_obs_weight = t * t;
+          }
         }
       }
+    }
+    if (deg_info.soft_degenerate) {
+      attenuate_degenerate_direction(
+        rotate_dir(cur.theta, deg_dir_scan), deg_info.obs_weight, H_lidar, b_lidar);
+    } else if (hessian_degenerate) {
+      attenuate_degenerate_direction(deg_dir_hessian, hessian_obs_weight, H_lidar, b_lidar);
     }
     ++valid_iters;
     out.iterations = valid_iters;
@@ -961,7 +1035,13 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_xy(H_xy);
   bool corridor_degenerate = false;
   Eigen::Vector2d deg_dir(1.0, 0.0);
-  if (eig_xy.info() == Eigen::Success) {
+  if (scan_1d_degenerate) {
+    corridor_degenerate = true;
+    deg_dir = rotate_dir(cur.theta, deg_dir_scan);
+  } else if (hessian_degenerate) {
+    corridor_degenerate = true;
+    deg_dir = deg_dir_hessian;
+  } else if (eig_xy.info() == Eigen::Success) {
     const double lmin = std::max(0.0, eig_xy.eigenvalues()(0));
     const double lmax = std::max(1e-6, eig_xy.eigenvalues()(1));
     if (lmin / lmax < 0.08) {

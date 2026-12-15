@@ -956,6 +956,8 @@ int main(int argc, char ** argv)
     num_submaps = core.numFinishedSubmaps();
     num_loops = core.numLoopClosures();
     num_global_loops = core.numGlobalLoopClosures();
+    ieskf_direct_frames = core.ieskfDirectFrames();
+    ieskf_fallback_frames = core.ieskfFallbackFrames();
 
     std::vector<Pose2> kf_opt(num_keyframes);
     for (std::size_t k = 0; k < num_keyframes; ++k) {
