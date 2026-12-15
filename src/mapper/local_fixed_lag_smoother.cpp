@@ -114,11 +114,8 @@ double cauchyCost(double maha_sq, double delta)
 }  // namespace
 
 LocalFixedLagSmoother::LocalFixedLagSmoother(const LocalFixedLagConfig & cfg)
-: cfg_(cfg)
 {
-  cfg_.window_size = std::clamp(cfg_.window_size, 3, 12);
-  cfg_.max_iterations = std::clamp(cfg_.max_iterations, 1, 15);
-  cfg_.tsdf_point_subsample = std::clamp(cfg_.tsdf_point_subsample, 1, 8);
+  setConfig(cfg);
 }
 
 void LocalFixedLagSmoother::setConfig(const LocalFixedLagConfig & cfg)
@@ -127,6 +124,10 @@ void LocalFixedLagSmoother::setConfig(const LocalFixedLagConfig & cfg)
   cfg_.window_size = std::clamp(cfg_.window_size, 3, 12);
   cfg_.max_iterations = std::clamp(cfg_.max_iterations, 1, 15);
   cfg_.tsdf_point_subsample = std::clamp(cfg_.tsdf_point_subsample, 1, 8);
+  cfg_.unary_match_prior_weight = std::isfinite(cfg_.unary_match_prior_weight) ?
+    std::clamp(cfg_.unary_match_prior_weight, 0.0, 1.0) : 0.50;
+  cfg_.well_constrained_motion_scale = std::isfinite(cfg_.well_constrained_motion_scale) ?
+    std::clamp(cfg_.well_constrained_motion_scale, 0.01, 1.0) : 0.08;
 }
 
 void LocalFixedLagSmoother::reset()
@@ -183,6 +184,39 @@ Eigen::Matrix3d LocalFixedLagSmoother::clampPriorInfo(
     vals(k) = std::clamp(vals(k), min_eig, max_eig);
   }
   return eig.eigenvectors() * vals.asDiagonal() * eig.eigenvectors().transpose();
+}
+
+double LocalFixedLagSmoother::computeNodeObservabilityHealth(
+  const Eigen::Matrix3d & match_info_world)
+{
+  if (!match_info_world.allFinite()) {
+    return 0.0;
+  }
+  const double a = match_info_world(0, 0);
+  const double d = match_info_world(1, 1);
+  const double b = 0.5 * (match_info_world(0, 1) + match_info_world(1, 0));
+  const double half_tr = 0.5 * (a + d);
+  const double half_diff = 0.5 * std::hypot(a - d, 2.0 * b);
+  const double lmin = std::max(0.0, half_tr - half_diff);
+  const double lmax = std::max(1e-6, half_tr + half_diff);
+  const double aniso = lmin / lmax;
+  const double aniso_score = std::clamp((aniso - 0.10) / (0.32 - 0.10), 0.0, 1.0);
+  const double mag_score = std::clamp((lmin - 3.0) / (25.0 - 3.0), 0.0, 1.0);
+  const double yaw_info = std::max(0.0, match_info_world(2, 2));
+  const double yaw_score = std::clamp((yaw_info - 2.0) / (10.0 - 2.0), 0.0, 1.0);
+  return aniso_score * mag_score * yaw_score;
+}
+
+double LocalFixedLagSmoother::computeAdaptiveMotionScale(
+  const LocalSmootherNode & prev_node, const LocalSmootherNode & cur_node) const
+{
+  const double floor_scale = std::isfinite(cfg_.well_constrained_motion_scale) ?
+    std::clamp(cfg_.well_constrained_motion_scale, 0.01, 1.0) : 0.08;
+  const double h_prev = computeNodeObservabilityHealth(prev_node.match_info_world);
+  const double h_cur = computeNodeObservabilityHealth(cur_node.match_info_world);
+  const double edge_obs = std::min(h_prev, h_cur);
+  // C0 分段线性插值：任一端退化保持 1.0 全权重；双端强可观降权至 floor_scale
+  return 1.0 - edge_obs * (1.0 - floor_scale);
 }
 
 LocalFixedLagSmoother::UnaryTerm LocalFixedLagSmoother::evaluateNodeUnaryFactor(
@@ -275,8 +309,9 @@ void LocalFixedLagSmoother::marginalizeOldest(
     Eigen::Matrix3d J0;
     Eigen::Matrix3d J1;
     computeRelativeEdgeErrorAndJacobians(n0.pose, n1.pose, n1.odom_rel_from_prev, e, J0, J1);
+    const double mot_scale = computeAdaptiveMotionScale(n0, n1);
     const double maha_sq = std::max(0.0, e.dot(n1.odom_info_local * e));
-    const double rw = cauchyWeight(maha_sq, cfg_.cauchy_delta_odom);
+    const double rw = mot_scale * cauchyWeight(maha_sq, cfg_.cauchy_delta_odom);
     const Eigen::Matrix3d W = rw * n1.odom_info_local;
     H00.noalias() += J0.transpose() * W * J0;
     H01.noalias() += J0.transpose() * W * J1;
@@ -359,6 +394,13 @@ LocalSmootherResult LocalFixedLagSmoother::optimize(
   Eigen::MatrixXd H(dim, dim);
   Eigen::VectorXd b(dim);
 
+  std::vector<double> mot_scales(n, 1.0);
+  for (std::size_t i = 1; i < n; ++i) {
+    if (window_[i].has_odom_edge) {
+      mot_scales[i] = computeAdaptiveMotionScale(window_[i - 1u], window_[i]);
+    }
+  }
+
   // 预计算先验等效偏移 d0 = Λ_0^-1 η_0 以构造严格非负的 LM 目标代价
   Eigen::Vector3d prior_offset = Eigen::Vector3d::Zero();
   if (has_prior_) {
@@ -404,10 +446,11 @@ LocalSmootherResult LocalFixedLagSmoother::optimize(
         Eigen::Matrix3d Jj;
         computeRelativeEdgeErrorAndJacobians(
           poses[i - 1u], poses[i], window_[i].odom_rel_from_prev, e, Ji, Jj);
+        const double mot_scale = mot_scales[i];
         const double maha_sq = std::max(0.0, e.dot(window_[i].odom_info_local * e));
-        total_cost += cauchyCost(maha_sq, cfg_.cauchy_delta_odom);
+        total_cost += mot_scale * cauchyCost(maha_sq, cfg_.cauchy_delta_odom);
         if (H_out != nullptr && b_out != nullptr) {
-          const double rw = cauchyWeight(maha_sq, cfg_.cauchy_delta_odom);
+          const double rw = mot_scale * cauchyWeight(maha_sq, cfg_.cauchy_delta_odom);
           const Eigen::Matrix3d W = rw * window_[i].odom_info_local;
           const int i0 = static_cast<int>((i - 1u) * 3u);
           const int i1 = static_cast<int>(i * 3u);
