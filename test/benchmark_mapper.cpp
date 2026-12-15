@@ -322,6 +322,7 @@ int main(int argc, char ** argv)
 {
   bool quick = false;
   bool only_m7 = false;
+  bool enable_local_smoother = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     if (arg == "--version" || arg == "-v") {
@@ -330,6 +331,7 @@ int main(int argc, char ** argv)
     }
     if (arg == "--quick") {quick = true;}
     if (arg == "--only-m7") {only_m7 = true;}
+    if (arg == "--local-smoother") {enable_local_smoother = true;}
   }
 
   std::cout << "scan_mapper " << sloc::version_string()
@@ -398,6 +400,7 @@ int main(int argc, char ** argv)
     base_cfg.loop_min_submap_gap = 2;
     base_cfg.loop_search_radius_m = 8.0;
     base_cfg.loop_check_every_n_keyframes = 3;
+    base_cfg.local_smoother.enabled = enable_local_smoother;
 
     {
       MapperConfig no_loop = base_cfg;

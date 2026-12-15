@@ -98,6 +98,20 @@ bool PoseGraph2D::removeEdgeByIndex(std::size_t edge_index)
   return true;
 }
 
+bool PoseGraph2D::updateSequentialEdgeMeasurement(
+  int from_id, int to_id, const Pose2 & measurement)
+{
+  for (auto it = edges_.rbegin(); it != edges_.rend(); ++it) {
+    if (!it->is_loop_closure && it->kind == PoseEdgeKind::kGeneric &&
+      it->from_id == from_id && it->to_id == to_id)
+    {
+      it->measurement = measurement;
+      return true;
+    }
+  }
+  return false;
+}
+
 void PoseGraph2D::setNodePose(int node_id, const Pose2 & pose)
 {
   if (node_id >= 0 && static_cast<std::size_t>(node_id) < nodes_.size()) {

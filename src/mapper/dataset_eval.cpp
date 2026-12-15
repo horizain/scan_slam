@@ -120,6 +120,7 @@ struct EvalArgs
   bool sync_map_publish{false};
   int joint_calib_override{-1};  // -1 按 profile 默认，0 强制关闭，1 强制开启
   int ieskf_override{-1};        // -1 按 profile 默认，0 强制关闭，1 强制开启
+  int local_smoother_override{-1};  // -1 按 profile 默认，0 强制关闭，1 强制开启
 };
 
 double read_peak_rss_mb()
@@ -760,11 +761,16 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.ieskf_override = 1;
     } else if (arg == "--no-ieskf") {
       a.ieskf_override = 0;
+    } else if (arg == "--local-smoother") {
+      a.local_smoother_override = 1;
+    } else if (arg == "--no-local-smoother") {
+      a.local_smoother_override = 0;
     } else if (arg == "-h" || arg == "--help") {
       std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds|.slocraw> "
                 << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
                 << "[--profile lite|pro|max] [--sync] [--no-odom] "
                 << "[--joint-calib | --no-joint-calib] [--ieskf | --no-ieskf] "
+                << "[--local-smoother | --no-local-smoother] "
                 << "[--gnc-tls | --no-gnc-tls] "
                 << "[--realtime | --rate <mult>] [--max-gap-s <sec>] [--drop-late] "
                 << "[--control-sock <path>] [--enable-governor] "
@@ -829,6 +835,9 @@ int main(int argc, char ** argv)
   if (args.ieskf_override >= 0) {
     pcfg.core.enable_frontend_ieskf = (args.ieskf_override == 1);
   }
+  if (args.local_smoother_override >= 0) {
+    pcfg.core.local_smoother.enabled = (args.local_smoother_override == 1);
+  }
   pcfg.enable_resource_governor = args.enable_governor;
   pcfg.control_socket_path = args.control_sock_path;
 
@@ -864,6 +873,8 @@ int main(int argc, char ** argv)
   std::uint64_t frozen_map_cache_misses = 0;
   std::uint64_t ieskf_direct_frames = 0;
   std::uint64_t ieskf_fallback_frames = 0;
+  std::uint64_t local_smoother_solves = 0;
+  std::uint64_t local_smoother_accepted = 0;
   double mapbuild_ms = 0.0;
   std::vector<Pose2> final_poses;
 
@@ -958,6 +969,9 @@ int main(int argc, char ** argv)
     num_global_loops = core.numGlobalLoopClosures();
     ieskf_direct_frames = core.ieskfDirectFrames();
     ieskf_fallback_frames = core.ieskfFallbackFrames();
+    const auto sm_diag = core.localSmootherDiagnostics();
+    local_smoother_solves = sm_diag.total_solves;
+    local_smoother_accepted = sm_diag.accepted_solves;
 
     std::vector<Pose2> kf_opt(num_keyframes);
     for (std::size_t k = 0; k < num_keyframes; ++k) {
@@ -1055,6 +1069,8 @@ int main(int argc, char ** argv)
     frozen_map_cache_misses = diag.frozen_map_cache_misses;
     ieskf_direct_frames = diag.ieskf_direct_frames;
     ieskf_fallback_frames = diag.ieskf_fallback_frames;
+    local_smoother_solves = diag.local_smoother_solves;
+    local_smoother_accepted = diag.local_smoother_accepted;
     reconstruct_final_poses(kf_opt);
 
     const auto mb0 = std::chrono::steady_clock::now();
@@ -1157,7 +1173,9 @@ int main(int argc, char ** argv)
        << "  \"frozen_map_cache_hits\": " << frozen_map_cache_hits << ",\n"
        << "  \"frozen_map_cache_misses\": " << frozen_map_cache_misses << ",\n"
        << "  \"ieskf_direct_frames\": " << ieskf_direct_frames << ",\n"
-       << "  \"ieskf_fallback_frames\": " << ieskf_fallback_frames;
+       << "  \"ieskf_fallback_frames\": " << ieskf_fallback_frames << ",\n"
+       << "  \"local_smoother_solves\": " << local_smoother_solves << ",\n"
+       << "  \"local_smoother_accepted\": " << local_smoother_accepted;
   if (has_rels) {
     json << ",\n"
          << "  \"relations\": {\n"

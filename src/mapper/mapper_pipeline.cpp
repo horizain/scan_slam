@@ -969,6 +969,9 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.frozen_map_cache_misses = frozen_map_cache_misses_.load(std::memory_order_acquire);
   d.ieskf_direct_frames = core_.ieskfDirectFrames();
   d.ieskf_fallback_frames = core_.ieskfFallbackFrames();
+  const auto sm_diag = core_.localSmootherDiagnostics();
+  d.local_smoother_solves = sm_diag.total_solves;
+  d.local_smoother_accepted = sm_diag.accepted_solves;
   d.num_pruned_submaps = core_.numPrunedSubmaps();
   d.online_calib = core_.onlineCalibStatus();
   d.ct_time_offset_s = core_.continuousTimeOffsetS();
