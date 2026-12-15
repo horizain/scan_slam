@@ -383,7 +383,7 @@ ScanDegeneracyInfo analyze_scan_1d_degeneracy(const Scan & scan)
       info.obs_weight = 0.0;
     } else {
       const double t = (info.ratio - kHardThresh) / (kSoftThresh - kHardThresh);
-      info.obs_weight = t * t;  // 平滑 C1 过渡，保留门框/柱子弱纵向信号
+      info.obs_weight = t * t;  // 平滑 C1 过渡，保留尽头墙/门框弱纵向信号
     }
   }
   return info;
@@ -736,7 +736,7 @@ MatchResult SubmapGrid::matchScan(
   } else if (eig_xy.info() == Eigen::Success) {
     const double lmin = std::max(0.0, eig_xy.eigenvalues()(0));
     const double lmax = std::max(1e-6, eig_xy.eigenvalues()(1));
-    if (lmin / lmax < 0.08) {
+    if (lmin / lmax < 0.045 || (lmin / lmax < 0.08 && (!used_tsdf_gn || lmin < 5.0))) {
       corridor_degenerate = true;
       deg_dir = eig_xy.eigenvectors().col(0);
     }
