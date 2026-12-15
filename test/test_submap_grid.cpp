@@ -833,3 +833,74 @@ TEST(SubmapGridTest, LifelongMergeProtectsStaticWallAndTripsOnMassiveDrift)
   EXPECT_FALSE(changed);
   EXPECT_EQ(guarded->quantizedProbData(), static_sm.quantizedProbData());
 }
+
+TEST(SubmapGridTest, DegeneracyAwareCorridorIeskfAndMatchScanNoFrontierDrag)
+{
+  // 在 0.05m 与 0.025m 两种分辨率下构造“前方未建图前沿”的无特征平行墙走廊，
+  // 验证退化子空间衰减同时保证：
+  // 1) matchScanIeskf 直接收敛且不被 TSDF 前沿向后回吸；
+  // 2) matchScan 粗搜+精修不被走廊前沿向后回吸；
+  // 3) 横向/航向收敛至亚厘米级，纵向协方差如实膨胀。
+  auto make_corridor_scan = [](double x_robot) {
+      Scan s;
+      for (int i = -40; i <= 40; ++i) {
+        const double lx = 0.20 * static_cast<double>(i);
+        if (x_robot + lx < -2.0 || x_robot + lx > 20.0) {
+          continue;
+        }
+        s.points.emplace_back(lx, 1.5);
+      }
+      for (int i = 40; i >= -40; --i) {
+        const double lx = 0.20 * static_cast<double>(i);
+        if (x_robot + lx < -2.0 || x_robot + lx > 20.0) {
+          continue;
+        }
+        s.points.emplace_back(lx, -1.5);
+      }
+      return s;
+    };
+
+  for (const double res : {0.05, 0.025}) {
+    SubmapConfig cfg;
+    cfg.resolution = res;
+    cfg.use_tsdf_matching = true;
+    SubmapGrid sm(0, Pose2(0.0, 0.0, 0.0), cfg);
+    // 仅在 x in [0, 8] 建图，令机器人在 x=9 处进入前方未建图前沿（最易产生纵向回吸）
+    for (int k = 0; k <= 16; ++k) {
+      const double xk = 0.5 * static_cast<double>(k);
+      sm.insertScan(Pose2(xk, 0.0, 0.0), make_corridor_scan(xk));
+    }
+
+    const Pose2 gt_pose(9.0, 0.0, 0.0);
+    const Scan cur_scan = make_corridor_scan(gt_pose.x);
+    // 给横向 +4cm、航向 +0.02rad 偏差，纵向先验准确
+    const Pose2 prior(9.0, 0.04, 0.02);
+
+    Eigen::Matrix4d P4 = Eigen::Matrix4d::Zero();
+    P4(0, 0) = 0.01;
+    P4(1, 1) = 0.01;
+    P4(2, 2) = 0.01;
+    P4(3, 3) = 1e-4;
+    MatchOptions mopt;
+    mopt.window_lin = 0.25;
+    mopt.window_ang = 0.15;
+    mopt.max_iterations = 15;
+
+    const auto ieskf_res = sm.matchScanIeskf(prior, P4, cur_scan, mopt, 0.015);
+    EXPECT_TRUE(ieskf_res.match.valid) << "res=" << res;
+    EXPECT_GT(ieskf_res.iterations, 0) << "res=" << res;
+    EXPECT_NEAR(ieskf_res.match.pose.x, gt_pose.x, 0.02) << "res=" << res;
+    EXPECT_NEAR(ieskf_res.match.pose.y, gt_pose.y, 0.015) << "res=" << res;
+    EXPECT_NEAR(ieskf_res.match.pose.theta, gt_pose.theta, 0.008) << "res=" << res;
+    EXPECT_GT(ieskf_res.match.covariance(0, 0), 10.0) << "res=" << res;
+    EXPECT_LT(ieskf_res.match.covariance(1, 1), 0.05) << "res=" << res;
+
+    const auto mr = sm.matchScan(prior, cur_scan, mopt);
+    EXPECT_TRUE(mr.valid) << "res=" << res;
+    EXPECT_NEAR(mr.pose.x, gt_pose.x, 0.02) << "res=" << res;
+    EXPECT_NEAR(mr.pose.y, gt_pose.y, 0.015) << "res=" << res;
+    EXPECT_NEAR(mr.pose.theta, gt_pose.theta, 0.008) << "res=" << res;
+    EXPECT_GT(mr.covariance(0, 0), 10.0) << "res=" << res;
+    EXPECT_LT(mr.covariance(1, 1), 0.05) << "res=" << res;
+  }
+}
