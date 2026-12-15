@@ -196,6 +196,9 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("enable_imu_scale_guard", true);
   declare_parameter<bool>("enable_joint_calib_opt", false);
   declare_parameter<bool>("enable_frontend_ieskf", false);
+  declare_parameter<bool>("enable_local_fixed_lag_smoother", false);
+  declare_parameter<int>("local_smoother_window_size", 6);
+  declare_parameter<bool>("local_smoother_use_direct_tsdf", true);
   declare_parameter<double>("straight_yaw_bias_alarm_deg_per_100m", 1.5);
   declare_parameter<bool>("enable_dynamic_filter", true);
   declare_parameter<std::vector<int64_t>>("loop_worker_cpu_affinity", std::vector<int64_t>{});
@@ -347,6 +350,12 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
     get_parameter("enable_joint_calib_opt").as_bool();
   cfg.core.enable_frontend_ieskf =
     get_parameter("enable_frontend_ieskf").as_bool();
+  cfg.core.local_smoother.enabled =
+    get_parameter("enable_local_fixed_lag_smoother").as_bool();
+  cfg.core.local_smoother.window_size = static_cast<int>(
+    get_parameter("local_smoother_window_size").as_int());
+  cfg.core.local_smoother.use_direct_tsdf_factors =
+    get_parameter("local_smoother_use_direct_tsdf").as_bool();
   cfg.core.straight_yaw_bias_alarm_deg_per_100m = std::max(
     0.1, get_parameter("straight_yaw_bias_alarm_deg_per_100m").as_double());
   cfg.core.submap.enable_dynamic_filter = get_parameter("enable_dynamic_filter").as_bool();

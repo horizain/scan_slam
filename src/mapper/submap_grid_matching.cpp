@@ -1094,4 +1094,117 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
   return out;
 }
 
+SubmapGrid::TsdfNormalEquations SubmapGrid::evaluateTsdfNormalEquations(
+  const Pose2 & pose_in_sm,
+  const Scan & scan,
+  double huber_delta,
+  int point_subsample,
+  bool apply_degeneracy_guard) const
+{
+  TsdfNormalEquations out;
+  if (empty() || scan.points.empty() || (tsdf_.empty() && tsdf_i8_.empty()) ||
+    width_ < 2 || height_ < 2)
+  {
+    return out;
+  }
+
+  const double inv_res = 1.0 / cfg_.resolution;
+  const double tau = static_cast<double>(tsdf_trunc_);
+  const double tsdf_huber = std::max(0.03, std::min(huber_delta, 0.5 * tau));
+  const std::uint8_t * p8 = prob_u8_.data();
+  const bool has_p8 = !prob_u8_.empty();
+  const std::size_t step = static_cast<std::size_t>(std::max(1, point_subsample));
+
+  const double c = std::cos(pose_in_sm.theta);
+  const double s = std::sin(pose_in_sm.theta);
+  double h00 = 0.0, h01 = 0.0, h02 = 0.0;
+  double h11 = 0.0, h12 = 0.0, h22 = 0.0;
+  double b0 = 0.0, b1 = 0.0, b2 = 0.0;
+  double cost = 0.0;
+  int used_pts = 0;
+
+  for (std::size_t i = 0; i < scan.points.size(); i += step) {
+    const auto & pt = scan.points[i];
+    const double rx = c * pt.x() - s * pt.y();
+    const double ry = s * pt.x() + c * pt.y();
+    const double wx = pose_in_sm.x + rx;
+    const double wy = pose_in_sm.y + ry;
+    double d = 0.0;
+    Eigen::Vector2d grad;
+    if (!tsdfAtWorld(wx, wy, d, &grad)) {
+      continue;
+    }
+    const double ad = std::abs(d);
+    if (ad >= 0.98 * tau) {
+      continue;
+    }
+    double w = (ad <= tsdf_huber) ? 1.0 : (tsdf_huber / ad);
+    if (has_p8) {
+      const int cix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+      const int ciy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+      if (static_cast<unsigned>(cix) < static_cast<unsigned>(width_) &&
+        static_cast<unsigned>(ciy) < static_cast<unsigned>(height_))
+      {
+        const std::uint8_t pv = p8[static_cast<std::size_t>(ciy) * width_ + cix];
+        if (pv != 255u && pv <= 31u) {
+          w *= 0.25;
+        }
+      }
+    }
+    const double j0 = grad.x();
+    const double j1 = grad.y();
+    const double j2 = -j0 * ry + j1 * rx;
+    const double wj0 = w * j0;
+    const double wj1 = w * j1;
+    const double wj2 = w * j2;
+    h00 += wj0 * j0;
+    h01 += wj0 * j1;
+    h02 += wj0 * j2;
+    h11 += wj1 * j1;
+    h12 += wj1 * j2;
+    h22 += wj2 * j2;
+    b0 += wj0 * d;
+    b1 += wj1 * d;
+    b2 += wj2 * d;
+    cost += 0.5 * w * d * d;
+    ++used_pts;
+  }
+
+  out.used_points = used_pts;
+  if (used_pts < 8) {
+    return out;
+  }
+  out.H << h00, h01, h02,
+    h01, h11, h12,
+    h02, h12, h22;
+  out.b = Eigen::Vector3d(b0, b1, b2);
+  out.cost = cost;
+
+  if (apply_degeneracy_guard) {
+    const ScanDegeneracyInfo deg_info = analyze_scan_1d_degeneracy(scan);
+    if (deg_info.soft_degenerate) {
+      out.degenerate = true;
+      attenuate_degenerate_direction(
+        rotate_dir(pose_in_sm.theta, deg_info.deg_dir_scan),
+        deg_info.obs_weight, out.H, out.b);
+    } else {
+      const Eigen::Matrix2d H_xy = out.H.topLeftCorner<2, 2>();
+      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_h(H_xy);
+      if (eig_h.info() == Eigen::Success) {
+        const double lmin = std::max(1e-6, eig_h.eigenvalues()(0));
+        const double lmax = std::max(1e-6, eig_h.eigenvalues()(1));
+        const double r_h = lmin / lmax;
+        if (r_h < 0.065) {
+          out.degenerate = true;
+          const Eigen::Vector2d deg_dir = eig_h.eigenvectors().col(0).normalized();
+          const double obs_w = (r_h <= 0.03) ? 0.0 :
+            (((r_h - 0.03) / (0.065 - 0.03)) * ((r_h - 0.03) / (0.065 - 0.03)));
+          attenuate_degenerate_direction(deg_dir, obs_w, out.H, out.b);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 }  // namespace sloc

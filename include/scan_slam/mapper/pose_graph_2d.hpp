@@ -114,6 +114,7 @@ public:
   int addNode(const Pose2 & pose, bool fixed = false);
   void addEdge(const PoseEdge2D & edge);
   bool removeEdgeByIndex(std::size_t edge_index);
+  bool updateSequentialEdgeMeasurement(int from_id, int to_id, const Pose2 & measurement);
 
   void setNodePose(int node_id, const Pose2 & pose);
   Pose2 nodePose(int node_id) const;

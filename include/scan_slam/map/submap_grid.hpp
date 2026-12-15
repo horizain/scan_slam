@@ -162,6 +162,23 @@ public:
     const MatchOptions & opt,
     double tsdf_obs_var = 0.08) const;
 
+  // 计算指定子图系位姿处的连续 TSDF 残差正规方程 (H, b) 与 Huber 鲁棒代价（含 1D 走廊退化子空间平滑衰减）
+  struct TsdfNormalEquations
+  {
+    Eigen::Matrix3d H{Eigen::Matrix3d::Zero()};
+    Eigen::Vector3d b{Eigen::Vector3d::Zero()};
+    double cost{0.0};
+    int used_points{0};
+    bool degenerate{false};
+  };
+
+  TsdfNormalEquations evaluateTsdfNormalEquations(
+    const Pose2 & pose_in_sm,
+    const Scan & scan,
+    double huber_delta = 0.10,
+    int point_subsample = 1,
+    bool apply_degeneracy_guard = true) const;
+
   // 计算已观测区域的几何中心（世界系），供闭环空间近邻筛选
   Vec2 centerWorld() const;
 

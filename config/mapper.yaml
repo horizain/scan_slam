@@ -77,6 +77,9 @@ scan_mapper:
     enable_imu_scale_guard: true
     enable_joint_calib_opt: false
     enable_frontend_ieskf: false
+    enable_local_fixed_lag_smoother: false
+    local_smoother_window_size: 6
+    local_smoother_use_direct_tsdf: true
     use_continuous_time_frontend: false
     ct_window_size: 1
     ct_odom_vel_weight: 10.0

@@ -141,6 +141,7 @@ set(SLOC_MAPPER_SRCS
   src/mapper/bev_feature_index.cpp
   src/mapper/intensity_loop_index.cpp
   src/mapper/continuous_time_spline.cpp
+  src/mapper/local_fixed_lag_smoother.cpp
   src/mapper/mapper_core.cpp
   src/mapper/mapper_core_loop.cpp
   src/mapper/mapper_core_map.cpp
@@ -462,6 +463,9 @@ if(BUILD_TESTING)
     scan_slam_core)
   sloc_add_gtest(test_mapper_core
     test/test_mapper_core.cpp
+    scan_slam_core scan_slam_sim_lib)
+  sloc_add_gtest(test_local_fixed_lag_smoother
+    test/test_local_fixed_lag_smoother.cpp
     scan_slam_core scan_slam_sim_lib)
   sloc_add_gtest(test_mapper_pipeline
     test/test_mapper_pipeline.cpp

@@ -243,7 +243,7 @@ MapperCore::~MapperCore()
 }
 
 MapperCore::MapperCore(const MapperConfig & cfg)
-: cfg_(cfg), online_calib_(cfg.online_calib)
+: cfg_(cfg), local_smoother_(cfg.local_smoother), online_calib_(cfg.online_calib)
 {
   cfg_.submap_num_scans = std::max(6, cfg_.submap_num_scans);
   if (cfg_.enable_coarse_loop_field) {
@@ -294,6 +294,12 @@ void MapperCore::reset()
   kf_raw_odom_delta_ = Pose2{};
   kf_raw_odom_fwd_m_ = 0.0;
   kf_has_raw_odom_ = false;
+  kf_eff_odom_delta_ = Pose2{};
+  kf_has_eff_odom_ = false;
+  kf_smoother_imu_dyaw_ = 0.0;
+  kf_smoother_imu_dt_ = 0.0;
+  kf_smoother_used_imu_ = false;
+  local_smoother_.reset();
   has_imu_tilt_ = false;
   adaptive_trim_.reset();
   imu_roll_ = 0.0;
@@ -716,6 +722,18 @@ MapperUpdate MapperCore::handleFirstOrResumedScan(
 
   keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, CompactScan::fromScan(scan)});
   last_kf_pose_ = current_pose_;
+  local_smoother_.reset();
+  if (cfg_.local_smoother.enabled) {
+    LocalSmootherNode init_node;
+    init_node.kf_id = kf_id;
+    init_node.submap_id = active_submaps_.front().id;
+    init_node.pose = current_pose_;
+    init_node.match_obs_world = current_pose_;
+    init_node.match_info_world = Eigen::Matrix3d::Identity() * 200.0;
+    init_node.has_odom_edge = false;
+    init_node.scan = scan;
+    local_smoother_.pushKeyframe(std::move(init_node));
+  }
 
   out.pose = current_pose_;
   out.keyframe_inserted = true;
@@ -778,6 +796,13 @@ MapperCore::FrontendPriorStep MapperCore::buildFrontendPrior(
     pred_delta.theta = debiased_dyaw;
     kf_imu_dyaw_ = wrap_angle(kf_imu_dyaw_ + debiased_dyaw);
     kf_imu_dt_ += p.step_imu_dt;
+    kf_smoother_imu_dyaw_ = wrap_angle(kf_smoother_imu_dyaw_ + debiased_dyaw);
+    kf_smoother_imu_dt_ += p.step_imu_dt;
+    kf_smoother_used_imu_ = true;
+  }
+  if (has_odom) {
+    kf_eff_odom_delta_ = kf_eff_odom_delta_ * p.eff_odom_delta;
+    kf_has_eff_odom_ = true;
   }
   p.prev_pose = current_pose_;
   p.prior_world = p.prev_pose * pred_delta;
@@ -1184,7 +1209,8 @@ MapperUpdate MapperCore::processScanWithDelta(
     return out;
   }
 
-  commitKeyframeAndSubmaps(stamp_s, scan, match_cov, out);
+  const Pose2 obs_world = match.match_ok ? (prior.sm_to_world * match.mr.pose) : est_world;
+  commitKeyframeAndSubmaps(stamp_s, scan, obs_world, match_cov, out);
   return out;
 }
 
@@ -1200,7 +1226,8 @@ std::size_t MapperCore::numCachedLoopFields() const
 }
 
 void MapperCore::commitKeyframeAndSubmaps(
-  double stamp_s, const Scan & scan, const Cov3 & match_cov, MapperUpdate & out)
+  double stamp_s, const Scan & scan, const Pose2 & obs_world,
+  const Cov3 & match_cov, MapperUpdate & out)
 {
   // 3. 插入新关键帧与相邻位姿图边
   const int prev_kf_id = keyframes_.back().id;
@@ -1233,6 +1260,66 @@ void MapperCore::commitKeyframeAndSubmaps(
   kf_raw_odom_delta_ = Pose2{};
   kf_raw_odom_fwd_m_ = 0.0;
   kf_has_raw_odom_ = false;
+
+  // 3.5 可选前端短滑窗固定滞后平滑：在当前关键帧写入活跃子图前完成多帧联合平滑与回写
+  if (cfg_.local_smoother.enabled && !active_submaps_.empty() && active_submaps_.front().grid) {
+    const auto & primary_sm = active_submaps_.front();
+    const Pose2 anchor_now = graph_.nodePose(primary_sm.anchor_kf_id);
+    const Pose2 world_to_sm = primary_sm.anchor_pose_at_creation * anchor_now.inverse();
+
+    LocalSmootherNode snode;
+    snode.kf_id = kf_id;
+    snode.submap_id = primary_sm.id;
+    snode.pose = current_pose_;
+    snode.match_obs_world = obs_world;
+    snode.match_info_world = covarianceToInfo(match_cov, 1.0);
+    Pose2 rel_motion = kf_has_eff_odom_ ? kf_eff_odom_delta_ : scan_match_edge.measurement;
+    if (kf_smoother_used_imu_) {
+      rel_motion.theta = wrap_angle(kf_smoother_imu_dyaw_);
+    }
+    snode.odom_rel_from_prev = rel_motion;
+    snode.odom_info_local = LocalFixedLagSmoother::buildMotionInformation(
+      rel_motion, kf_has_eff_odom_, kf_smoother_used_imu_, kf_smoother_imu_dt_,
+      cfg_.prior_trans_var, cfg_.prior_rot_var);
+    snode.has_odom_edge = true;
+    snode.scan = scan;
+
+    local_smoother_.pushKeyframe(
+      std::move(snode), primary_sm.grid.get(), world_to_sm, primary_sm.id);
+    const LocalSmootherResult sm_res = local_smoother_.optimize(
+      primary_sm.grid.get(), world_to_sm, primary_sm.id);
+    if (sm_res.applied && !local_smoother_.window().empty()) {
+      const auto & win = local_smoother_.window();
+      bool synced_region_shifted = false;
+      for (std::size_t wi = 0; wi < win.size(); ++wi) {
+        const int wid = win[wi].kf_id;
+        const Pose2 old_p = graph_.nodePose(wid);
+        const Pose2 new_p = win[wi].pose;
+        if (static_cast<std::size_t>(wid) < synced_node_count_) {
+          const double dp = std::hypot(new_p.x - old_p.x, new_p.y - old_p.y);
+          const double da = std::abs(wrap_angle(new_p.theta - old_p.theta));
+          if (dp > 1.0e-2 || da > 1.0e-2) {
+            synced_region_shifted = true;
+          }
+        }
+        graph_.setNodePose(wid, new_p);
+      }
+      for (std::size_t wi = 1; wi < win.size(); ++wi) {
+        const Pose2 rel_smoothed = win[wi - 1u].pose.inverse() * win[wi].pose;
+        (void)graph_.updateSequentialEdgeMeasurement(
+          win[wi - 1u].kf_id, win[wi].kf_id, rel_smoothed);
+      }
+      if (synced_region_shifted) {
+        invalidateLoopGraphSync();
+      }
+      current_pose_ = win.back().pose;
+    }
+  }
+  kf_eff_odom_delta_ = Pose2{};
+  kf_has_eff_odom_ = false;
+  kf_smoother_imu_dyaw_ = 0.0;
+  kf_smoother_imu_dt_ = 0.0;
+  kf_smoother_used_imu_ = false;
 
   // 4. 更新全部活跃子图（主活跃子图同步写入供下帧配准，副活跃子图异步卸载至后台线程）
   const ScanDescriptor kf_desc = computeScanDescriptor(scan);
@@ -1367,6 +1454,7 @@ void MapperCore::commitKeyframeAndSubmaps(
         }
         current_pose_ = graph_.nodePose(kf_id);
         last_kf_pose_ = current_pose_;
+        local_smoother_.rebaseFromGraph(graph_);
         resetPoseCovarianceKeepBias();
         rebuildSubmapSpatialHash();
       }

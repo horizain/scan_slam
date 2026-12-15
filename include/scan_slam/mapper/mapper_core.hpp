@@ -48,6 +48,7 @@
 #include "scan_slam/map/global_map_stitcher.hpp"
 #include "scan_slam/mapper/intensity_loop_index.hpp"
 #include "scan_slam/mapper/continuous_time_spline.hpp"
+#include "scan_slam/mapper/local_fixed_lag_smoother.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 #include "scan_slam/map/submap_grid.hpp"
 #include "scan_slam/matching/matchers.hpp"
@@ -180,6 +181,8 @@ struct MapperConfig
   // 可选反射纹理转折点回环 SE(2) 初值索引（默认关闭零开销；后台异步建索引）
   bool use_intensity_loop{false};
   IntensityLoopConfig intensity_loop{};
+  // 可选前端短滑窗固定滞后平滑器（Schur 补边缘化 + 局部多帧直接 TSDF/运动联合平滑）
+  LocalFixedLagConfig local_smoother{};
 };
 
 // 紧凑关键帧点云存储：常规 <=32.5m 室内点云按 1mm int16_t 量化（4B/点，较 double 降 75% 内存），
@@ -481,6 +484,7 @@ public:
   JointCalibState jointCalibState() const {return graph_.jointCalibState();}
   std::uint64_t ieskfDirectFrames() const {return ieskf_direct_frames_;}
   std::uint64_t ieskfFallbackFrames() const {return ieskf_fallback_frames_;}
+  LocalSmootherDiagnostics localSmootherDiagnostics() const {return local_smoother_.diagnostics();}
   bool hasStraightYawBiasAlarm(
     double * deg_per_100m_out = nullptr, double * sigma_out = nullptr) const;
 
@@ -571,7 +575,8 @@ private:
     const FrontendPriorStep & prior, const FrontendMatchStep & match, bool has_odom,
     Pose2 & est_world, Cov3 & match_cov, std::uint32_t & fault_flags);
   void commitKeyframeAndSubmaps(
-    double stamp_s, const Scan & scan, const Cov3 & match_cov, MapperUpdate & out);
+    double stamp_s, const Scan & scan, const Pose2 & obs_world,
+    const Cov3 & match_cov, MapperUpdate & out);
 
   // IMU 航向增量累积与 4D 各向异性 EKF [x, y, theta, b_g]
   double imu_dyaw_{0.0};
@@ -582,6 +587,12 @@ private:
   Pose2 kf_raw_odom_delta_{};
   double kf_raw_odom_fwd_m_{0.0};
   bool kf_has_raw_odom_{false};
+  Pose2 kf_eff_odom_delta_{};
+  bool kf_has_eff_odom_{false};
+  double kf_smoother_imu_dyaw_{0.0};
+  double kf_smoother_imu_dt_{0.0};
+  bool kf_smoother_used_imu_{false};
+  LocalFixedLagSmoother local_smoother_{};
   AdaptiveThreshold adaptive_trim_{0.40, 0.15, 0.80, 0.05};
   bool has_imu_tilt_{false};
   double imu_roll_{0.0};

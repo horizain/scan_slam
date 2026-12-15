@@ -790,6 +790,7 @@ double MapperCore::alignToDominantWallAxis()
   invalidateLoopGraphSync();
   current_pose_ = rot * current_pose_;
   last_kf_pose_ = rot * last_kf_pose_;
+  local_smoother_.rebaseFromGraph(graph_);
   ++map_version_;
   return rot_rad;
 }

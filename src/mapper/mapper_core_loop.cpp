@@ -917,6 +917,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
     current_pose_ = tail_corr * current_pose_;
     if (!keyframes_.empty()) {
       last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
+      local_smoother_.rebaseFromGraph(graph_);
       resetPoseCovarianceKeepBias();
     }
     pending_unoptimized_loop_edges_ = 0;
@@ -1028,6 +1029,7 @@ PoseGraphStats MapperCore::optimizeGraph()
     last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
     current_pose_ = last_kf_pose_ * rel_since_last_kf;
     current_pose_.theta = wrap_angle(current_pose_.theta);
+    local_smoother_.rebaseFromGraph(graph_);
     resetPoseCovarianceKeepBias();
   }
   online_calib_.break_continuity();
