@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <cmath>
+#include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -276,4 +278,133 @@ TEST(LocalFixedLagSmootherTest, MapperCoreIntegrationWarehouseAndCorridor)
   const double mean_ate = sum_ate / static_cast<double>(n_kf);
   EXPECT_LT(mean_ate, 0.12);
   EXPECT_LT(max_ate, 0.25);
+}
+
+TEST(LocalFixedLagSmootherTest, AdaptiveObservabilityGatesMotionWeight)
+{
+  // 1. 双端强 2D 几何可观房间：自适应降权应显著压低轮速漂移对真值激光位姿的拉扯
+  auto run_room = [](double floor_scale, double slip_dx) -> double {
+    LocalFixedLagConfig cfg;
+    cfg.enabled = true;
+    cfg.window_size = 5;
+    cfg.use_direct_tsdf_factors = false;
+    cfg.well_constrained_motion_scale = floor_scale;
+    LocalFixedLagSmoother smoother(cfg);
+
+    for (int i = 0; i < 5; ++i) {
+      LocalSmootherNode node;
+      node.kf_id = i;
+      node.submap_id = 0;
+      const Pose2 gt{0.5 * static_cast<double>(i), 0.0, 0.0};
+      node.pose = gt;
+      node.match_obs_world = gt;
+      node.match_info_world = Eigen::Vector3d(80.0, 80.0, 150.0).asDiagonal();
+      if (i > 0) {
+        node.has_odom_edge = true;
+        node.odom_rel_from_prev = Pose2{0.5 + slip_dx, 0.015, 0.03};
+        node.odom_info_local = Eigen::Vector3d(400.0, 800.0, 1200.0).asDiagonal();
+      }
+      smoother.pushKeyframe(std::move(node));
+    }
+    const auto res = smoother.optimize();
+    EXPECT_TRUE(res.applied);
+    const Pose2 est_last = smoother.window().back().pose;
+    return std::hypot(est_last.x - 2.0, est_last.y);
+  };
+
+  const double err_full_weight = run_room(1.0, 0.025);
+  const double err_adaptive = run_room(0.08, 0.025);
+  EXPECT_GT(err_full_weight, 0.03);
+  EXPECT_LT(err_adaptive, err_full_weight * 0.35);
+  EXPECT_LT(err_adaptive, 0.015);
+
+  // 1b. 强可观房间内严重轮滑离群边（>5 sigma）：外置 Cauchy 核仍应按 mot_scale 衰减离群拉力
+  const double slip_err_full = run_room(1.0, 0.35);
+  const double slip_err_adapt = run_room(0.08, 0.35);
+  EXPECT_GT(slip_err_full, 0.01);
+  EXPECT_LT(slip_err_adapt, slip_err_full * 0.25);
+
+  // 2. 1D 走廊退化（含非对称入口边与纯航向退化）：自适应门控保持 1.0 全权重传递
+  auto run_degenerate = [](double floor_scale, const Eigen::Vector3d & info_diag,
+                           bool asymmetric) -> Pose2 {
+    LocalFixedLagConfig cfg;
+    cfg.enabled = true;
+    cfg.window_size = 5;
+    cfg.use_direct_tsdf_factors = false;
+    cfg.well_constrained_motion_scale = floor_scale;
+    LocalFixedLagSmoother smoother(cfg);
+
+    for (int i = 0; i < 5; ++i) {
+      LocalSmootherNode node;
+      node.kf_id = i;
+      node.submap_id = 0;
+      const double true_x = 0.5 * static_cast<double>(i);
+      node.pose = Pose2{true_x - (i > 0 ? 0.05 : 0.0), 0.0, i > 0 ? -0.04 : 0.0};
+      node.match_obs_world = node.pose;
+      if (asymmetric && i == 0) {
+        node.match_info_world = Eigen::Vector3d(80.0, 80.0, 150.0).asDiagonal();
+      } else {
+        node.match_info_world = info_diag.asDiagonal();
+      }
+      if (i > 0) {
+        node.has_odom_edge = true;
+        node.odom_rel_from_prev = Pose2{0.5, 0.0, 0.0};
+        node.odom_info_local = Eigen::Vector3d(400.0, 800.0, 1200.0).asDiagonal();
+      }
+      smoother.pushKeyframe(std::move(node));
+    }
+    const auto res = smoother.optimize();
+    EXPECT_TRUE(res.applied);
+    return smoother.window().back().pose;
+  };
+
+  // 2a. 走廊沿 X 退化（aniso < 0.10）
+  const Pose2 corr_full = run_degenerate(1.0, Eigen::Vector3d(0.5, 200.0, 200.0), false);
+  const Pose2 corr_adapt = run_degenerate(0.08, Eigen::Vector3d(0.5, 200.0, 200.0), false);
+  EXPECT_NEAR(corr_adapt.x, corr_full.x, 1e-6);
+  EXPECT_NEAR(corr_adapt.x, 2.0, 0.02);
+
+  // 2b. 走廊入口非对称边（首帧强可观 + 后续退化）
+  const Pose2 asym_full = run_degenerate(1.0, Eigen::Vector3d(0.5, 200.0, 200.0), true);
+  const Pose2 asym_adapt = run_degenerate(0.08, Eigen::Vector3d(0.5, 200.0, 200.0), true);
+  EXPECT_NEAR(asym_adapt.x, asym_full.x, 1e-6);
+
+  // 2c. 圆形对称房间（XY 强可观但航向退化 yaw_info = 1.0 < 2.0）：保持航向全权重
+  const Pose2 yaw_full = run_degenerate(1.0, Eigen::Vector3d(100.0, 100.0, 1.0), false);
+  const Pose2 yaw_adapt = run_degenerate(0.08, Eigen::Vector3d(100.0, 100.0, 1.0), false);
+  EXPECT_NEAR(yaw_adapt.theta, yaw_full.theta, 1e-6);
+  EXPECT_NEAR(yaw_adapt.theta, 0.0, 0.01);
+
+  // 3. NaN/Inf 配置与非有限信息矩阵防御（不得污染求解器）
+  LocalFixedLagConfig bad_cfg;
+  bad_cfg.enabled = true;
+  bad_cfg.window_size = 4;
+  bad_cfg.use_direct_tsdf_factors = false;
+  bad_cfg.well_constrained_motion_scale = std::numeric_limits<double>::quiet_NaN();
+  bad_cfg.unary_match_prior_weight = std::numeric_limits<double>::quiet_NaN();
+  LocalFixedLagSmoother guarded(bad_cfg);
+  EXPECT_NEAR(guarded.config().well_constrained_motion_scale, 0.08, 1e-9);
+  EXPECT_NEAR(guarded.config().unary_match_prior_weight, 0.50, 1e-9);
+
+  for (int i = 0; i < 4; ++i) {
+    LocalSmootherNode node;
+    node.kf_id = i;
+    node.pose = Pose2{0.5 * static_cast<double>(i), 0.0, 0.0};
+    node.match_obs_world = node.pose;
+    node.match_info_world = Eigen::Vector3d(
+      i == 2 ? std::numeric_limits<double>::infinity() : 50.0, 50.0, 100.0).asDiagonal();
+    if (i > 0) {
+      node.has_odom_edge = true;
+      node.odom_rel_from_prev = Pose2{0.5, 0.0, 0.0};
+      node.odom_info_local = Eigen::Vector3d(100.0, 100.0, 200.0).asDiagonal();
+    }
+    guarded.pushKeyframe(std::move(node));
+  }
+  const auto bad_res = guarded.optimize();
+  (void)bad_res;
+  for (const auto & nd : guarded.window()) {
+    EXPECT_TRUE(std::isfinite(nd.pose.x));
+    EXPECT_TRUE(std::isfinite(nd.pose.y));
+    EXPECT_TRUE(std::isfinite(nd.pose.theta));
+  }
 }

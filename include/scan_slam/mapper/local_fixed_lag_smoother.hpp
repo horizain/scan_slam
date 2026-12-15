@@ -54,9 +54,10 @@ struct LocalFixedLagConfig
   double max_pose_correction_lin_m{0.25};  // 单次滑窗修正平移安全上限 (m)
   double max_pose_correction_ang_rad{0.15};  // 单次滑窗修正航向安全上限 (rad)
   bool use_direct_tsdf_factors{true};      // 启用活跃子图直接多帧 TSDF 重线性化
-  double unary_match_prior_weight{0.35};   // 存在直接 TSDF 时一元配准因子的弱锚定权重
+  double unary_match_prior_weight{0.50};   // 存在直接 TSDF 时一元配准因子的锚定权重
   double prior_info_min_eig{1.0};          // Schur 边缘化先验特征值下界（防奇异）
   double prior_info_max_eig{2000.0};       // Schur 边缘化先验特征值上界（防过度自信）
+  double well_constrained_motion_scale{0.08};  // 双端强可观时运动因子自适应降权下界
 };
 
 struct LocalSmootherNode
@@ -163,6 +164,9 @@ private:
 
   static Eigen::Matrix3d clampPriorInfo(
     const Eigen::Matrix3d & info, double min_eig, double max_eig);
+  static double computeNodeObservabilityHealth(const Eigen::Matrix3d & match_info_world);
+  double computeAdaptiveMotionScale(
+    const LocalSmootherNode & prev_node, const LocalSmootherNode & cur_node) const;
 
   LocalFixedLagConfig cfg_{};
   std::deque<LocalSmootherNode> window_;
