@@ -44,6 +44,15 @@ SubmapGrid::SubmapGrid(int id, const Pose2 & anchor_pose, const SubmapConfig & c
   l_min_ = probToLogOdds(cfg_.min_prob);
   l_max_ = probToLogOdds(cfg_.max_prob);
   tsdf_trunc_ = static_cast<float>(std::max(cfg_.tsdf_trunc_m, 3.0 * cfg_.resolution));
+  SparseTsdfConfig scfg;
+  scfg.resolution_m = cfg_.resolution;
+  scfg.trunc_m = static_cast<double>(tsdf_trunc_);
+  scfg.max_range_m = cfg_.max_ray_range;
+  scfg.max_weight = 30.0f;
+  // 活跃短生命周期子图（~35-45 帧）沿用单层瞬态 TSDF 语义，避免远距首帧过早锁死永久层
+  scfg.promote_min_weight = 1.0e6f;
+  sparse_tsdf_ = SparseTsdf2D(scfg);
+  tsdf_trunc_ = static_cast<float>(sparse_tsdf_.truncM());
 }
 
 std::shared_ptr<SubmapGrid> SubmapGrid::fromCompressed(
@@ -70,6 +79,8 @@ std::shared_ptr<SubmapGrid> SubmapGrid::fromCompressed(
   sm->height_ = height;
   sm->origin_x_ = origin_x;
   sm->origin_y_ = origin_y;
+  sm->origin_gx_ = static_cast<int>(std::lround(origin_x / sm->cfg_.resolution));
+  sm->origin_gy_ = static_cast<int>(std::lround(origin_y / sm->cfg_.resolution));
   sm->num_inserts_ = std::max(0, num_inserts);
   sm->prob_u8_ = std::move(prob_u8);
   if (tsdf_i8.size() == expected) {
@@ -104,6 +115,8 @@ void SubmapGrid::ensureBounds(
     const int max_iy = static_cast<int>(std::floor(max_wy / res)) + pad;
     width_ = std::max(1, max_ix - min_ix + 1);
     height_ = std::max(1, max_iy - min_iy + 1);
+    origin_gx_ = min_ix;
+    origin_gy_ = min_iy;
     origin_x_ = static_cast<double>(min_ix) * res;
     origin_y_ = static_cast<double>(min_iy) * res;
     const std::size_t n = static_cast<std::size_t>(width_) * height_;
@@ -117,10 +130,7 @@ void SubmapGrid::ensureBounds(
       miss_count_.assign(n, 0u);
       hit_streak_.assign(n, 0u);
     }
-    if (cfg_.use_tsdf_matching) {
-      tsdf_.assign(n, tsdf_trunc_);
-      tsdf_w_.assign(n, 0.0f);
-    }
+
     return;
   }
 
@@ -163,13 +173,6 @@ void SubmapGrid::ensureBounds(
     new_misses.assign(new_n, 0u);
     new_streak.assign(new_n, 0u);
   }
-  const bool has_tsdf = (tsdf_.size() == log_odds_.size() && !tsdf_.empty());
-  std::vector<float> new_tsdf;
-  std::vector<float> new_tw;
-  if (has_tsdf) {
-    new_tsdf.assign(new_n, tsdf_trunc_);
-    new_tw.assign(new_n, 0.0f);
-  }
 
   for (int y = 0; y < height_; ++y) {
     const std::size_t old_row = static_cast<std::size_t>(y) * width_;
@@ -187,14 +190,12 @@ void SubmapGrid::ensureBounds(
       std::copy_n(miss_count_.data() + old_row, width_, new_misses.data() + dst_row);
       std::copy_n(hit_streak_.data() + old_row, width_, new_streak.data() + dst_row);
     }
-    if (has_tsdf) {
-      std::copy_n(tsdf_.data() + old_row, width_, new_tsdf.data() + dst_row);
-      std::copy_n(tsdf_w_.data() + old_row, width_, new_tw.data() + dst_row);
-    }
   }
 
-  origin_x_ += static_cast<double>(new_min_ix) * res;
-  origin_y_ += static_cast<double>(new_min_iy) * res;
+  origin_gx_ += new_min_ix;
+  origin_gy_ += new_min_iy;
+  origin_x_ = static_cast<double>(origin_gx_) * res;
+  origin_y_ = static_cast<double>(origin_gy_) * res;
   width_ = new_w;
   height_ = new_h;
   log_odds_.swap(new_lo);
@@ -206,10 +207,6 @@ void SubmapGrid::ensureBounds(
   if (has_dyn_counters) {
     miss_count_.swap(new_misses);
     hit_streak_.swap(new_streak);
-  }
-  if (has_tsdf) {
-    tsdf_.swap(new_tsdf);
-    tsdf_w_.swap(new_tw);
   }
 }
 
@@ -276,13 +273,9 @@ void SubmapGrid::updateCell(
       }
     }
   }
-  // 动态障碍擦除：自由空间射线穿透已有负/零 TSDF 障碍时，向 +tau 推回清除残影
-  if (delta_l < 0.0f && !tsdf_.empty() && tsdf_w_[idx] > 0.0f && tsdf_[idx] < tsdf_trunc_) {
-    const float w_old = tsdf_w_[idx];
-    const float w_erase = 0.65f;
-    const float w_new = std::min(w_old + w_erase, 30.0f);
-    tsdf_[idx] = (tsdf_[idx] * w_old + tsdf_trunc_ * w_erase) / (w_old + w_erase);
-    tsdf_w_[idx] = w_new;
+  // 动态障碍擦除：自由空间射线穿透已分配稀疏 TSDF 障碍时，向 +tau 推回清除残影
+  if (delta_l < 0.0f && !sparse_tsdf_.empty()) {
+    sparse_tsdf_.eraseDynamicCell(origin_gx_ + ix, origin_gy_ + iy, 0.65f);
   }
 }
 
@@ -317,25 +310,18 @@ bool SubmapGrid::isDynamicGhostCell(std::size_t idx) const
 
 void SubmapGrid::updateTsdfCell(int ix, int iy, float sd_m, float weight)
 {
-  if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_ || tsdf_.empty()) {
+  if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_ ||
+    !cfg_.use_tsdf_matching || compressed_)
+  {
     return;
   }
-  const std::size_t idx = static_cast<std::size_t>(iy) * width_ + ix;
-  const float clamped = std::clamp(sd_m, -tsdf_trunc_, tsdf_trunc_);
-  const float w_old = tsdf_w_[idx];
-  if (w_old <= 0.0f) {
-    tsdf_[idx] = clamped;
-    tsdf_w_[idx] = weight;
-  } else {
-    const float denom = w_old + weight;
-    tsdf_[idx] = (tsdf_[idx] * w_old + clamped * weight) / denom;
-    tsdf_w_[idx] = std::min(denom, 30.0f);
-  }
+  const bool is_surface = std::abs(sd_m) <= static_cast<float>(cfg_.resolution) * 1.5f;
+  sparse_tsdf_.updateCellWeighted(origin_gx_ + ix, origin_gy_ + iy, sd_m, weight, is_surface);
 }
 
 void SubmapGrid::updateRayTsdf(double ox, double oy, double hx, double hy)
 {
-  if (tsdf_.empty()) {
+  if (!cfg_.use_tsdf_matching || compressed_) {
     return;
   }
   const double dx = hx - ox;
@@ -597,7 +583,7 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
   }
 
   // Pass 3：在自由空间涂白之后写入 2D 连续 TSDF，避免同帧自由空间射线误擦刚写入的墙前 TSDF 带宽
-  if (!tsdf_.empty()) {
+  if (cfg_.use_tsdf_matching && !compressed_) {
     for (const auto & r : rays) {
       const int x1 = static_cast<int>(std::floor((r.hx - origin_x_) * inv_res));
       const int y1 = static_cast<int>(std::floor((r.hy - origin_y_) * inv_res));
@@ -663,9 +649,9 @@ double SubmapGrid::computeKnownOverlapRatio(
 bool SubmapGrid::tsdfAtWorld(
   double wx, double wy, double & dist_m, Eigen::Vector2d * grad) const
 {
-  const bool use_f32 = !tsdf_.empty() && tsdf_.size() == tsdf_w_.size();
-  const bool use_i8 = !use_f32 && !tsdf_i8_.empty();
-  if ((!use_f32 && !use_i8) || width_ < 2 || height_ < 2) {
+  const bool use_sparse = !sparse_tsdf_.empty();
+  const bool use_i8 = !use_sparse && !tsdf_i8_.empty();
+  if ((!use_sparse && !use_i8) || width_ < 2 || height_ < 2) {
     return false;
   }
   const double inv_res = 1.0 / cfg_.resolution;
@@ -684,18 +670,12 @@ bool SubmapGrid::tsdfAtWorld(
   if (cfg_.resolution >= 0.04 && ix >= 1 && iy >= 1 && ix + 2 < width_ && iy + 2 < height_) {
     double v[4][4];
     bool all_valid = true;
-    for (int r = 0; r < 4 && all_valid; ++r) {
-      const std::size_t row_off = static_cast<std::size_t>(iy - 1 + r) * stride +
-        static_cast<std::size_t>(ix - 1);
-      if (use_f32) {
-        for (int c = 0; c < 4; ++c) {
-          if (tsdf_w_[row_off + static_cast<std::size_t>(c)] <= 0.0f) {
-            all_valid = false;
-            break;
-          }
-          v[r][c] = static_cast<double>(tsdf_[row_off + static_cast<std::size_t>(c)]);
-        }
-      } else {
+    if (use_sparse) {
+      all_valid = sparse_tsdf_.samplePatch4x4(origin_gx_ + ix - 1, origin_gy_ + iy - 1, v);
+    } else {
+      for (int r = 0; r < 4 && all_valid; ++r) {
+        const std::size_t row_off = static_cast<std::size_t>(iy - 1 + r) * stride +
+          static_cast<std::size_t>(ix - 1);
         for (int c = 0; c < 4; ++c) {
           const std::int8_t q = tsdf_i8_[row_off + static_cast<std::size_t>(c)];
           if (q == -128) {
@@ -737,22 +717,16 @@ bool SubmapGrid::tsdfAtWorld(
       return true;
     }
   }
-  const std::size_t i00 = static_cast<std::size_t>(iy) * stride + static_cast<std::size_t>(ix);
-  const std::size_t i10 = i00 + 1u;
-  const std::size_t i01 = i00 + stride;
-  const std::size_t i11 = i01 + 1u;
   double d00 = 0.0, d10 = 0.0, d01 = 0.0, d11 = 0.0;
-  if (use_f32) {
-    if (tsdf_w_[i00] <= 0.0f || tsdf_w_[i10] <= 0.0f ||
-      tsdf_w_[i01] <= 0.0f || tsdf_w_[i11] <= 0.0f)
-    {
+  if (use_sparse) {
+    if (!sparse_tsdf_.samplePatch2x2(origin_gx_ + ix, origin_gy_ + iy, d00, d10, d01, d11)) {
       return false;
     }
-    d00 = static_cast<double>(tsdf_[i00]);
-    d10 = static_cast<double>(tsdf_[i10]);
-    d01 = static_cast<double>(tsdf_[i01]);
-    d11 = static_cast<double>(tsdf_[i11]);
   } else {
+    const std::size_t i00 = static_cast<std::size_t>(iy) * stride + static_cast<std::size_t>(ix);
+    const std::size_t i10 = i00 + 1u;
+    const std::size_t i01 = i00 + stride;
+    const std::size_t i11 = i01 + 1u;
     const std::int8_t q00 = tsdf_i8_[i00];
     const std::int8_t q10 = tsdf_i8_[i10];
     const std::int8_t q01 = tsdf_i8_[i01];

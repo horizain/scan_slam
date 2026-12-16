@@ -498,7 +498,7 @@ MatchResult SubmapGrid::matchScan(
   // 回退至 prob_u8_ 以避免 TSDF 掠射偏置；纯 1D 硬退化（hard）下纵向已完全投影置零，
   // 保持 TSDF 以获得高精度法向与航向收敛
   const bool try_tsdf =
-    cfg_.use_tsdf_matching && !tsdf_.empty() && num_inserts_ >= 1 &&
+    cfg_.use_tsdf_matching && hasActiveTsdf() && num_inserts_ >= 1 &&
     (!deg_info.soft_degenerate || deg_info.hard_degenerate);
   bool used_tsdf_gn = false;
 
@@ -781,7 +781,7 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
 {
   IeskfMatchResult out;
   out.posterior_P4 = P4_prior_sm;
-  if (empty() || scan.points.empty() || (tsdf_.empty() && tsdf_i8_.empty()) ||
+  if (empty() || scan.points.empty() || (!hasActiveTsdf() && tsdf_i8_.empty()) ||
     width_ < 2 || height_ < 2) {
     return out;
   }
@@ -1071,7 +1071,7 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
 
   // 与 FieldGnMatcher::matchIeskf 同口径：结合 TSDF 量化步长与实际残差方差构造
   // 诚实后验协方差并施加下限，防止单帧过自信导致跨子图边界连续马氏拒帧锁死
-  const double quant_step = tsdf_.empty() ? (tau / 127.0) : (0.25 * cfg_.resolution);
+  const double quant_step = !hasActiveTsdf() ? (tau / 127.0) : (0.25 * cfg_.resolution);
   const double quant_var = quant_step * quant_step;
   const double eff_obs_var = std::max(
     std::max(1e-4, tsdf_obs_var), 2.0 * std::max(last_ravg, quant_var));
@@ -1102,7 +1102,7 @@ SubmapGrid::TsdfNormalEquations SubmapGrid::evaluateTsdfNormalEquations(
   bool apply_degeneracy_guard) const
 {
   TsdfNormalEquations out;
-  if (empty() || scan.points.empty() || (tsdf_.empty() && tsdf_i8_.empty()) ||
+  if (empty() || scan.points.empty() || (!hasActiveTsdf() && tsdf_i8_.empty()) ||
     width_ < 2 || height_ < 2)
   {
     return out;
