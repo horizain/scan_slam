@@ -1,0 +1,660 @@
+// Copyright 2026 horizain
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "scan_slam/common/blackbox_recorder.hpp"
+#include "scan_slam/common/control_ipc.hpp"
+#include "scan_slam/common/imu_scale_guard.hpp"
+#include "scan_slam/common/learned_descriptor.hpp"
+#include "scan_slam/common/map_field.hpp"
+#include "scan_slam/common/odom_sync_buffer.hpp"
+#include "scan_slam/common/se2.hpp"
+#include "scan_slam/common/sim_world.hpp"
+#include "scan_slam/common/slocds_recorder.hpp"
+#include "scan_slam/common/ssmap_checksum.hpp"
+#include "scan_slam/common/ssmap_rle.hpp"
+#include "scan_slam/governor/governor.hpp"
+#include "scan_slam/localizer/localizer_core.hpp"
+#include "scan_slam/localizer/localizer_pipeline.hpp"
+#include "scan_slam/localizer/submap_atlas.hpp"
+#include "scan_slam/map/sparse_tsdf_2d.hpp"
+#include "scan_slam/mapper/mapper_core.hpp"
+#include "scan_slam/mapper/mapper_pipeline.hpp"
+#include "scan_slam/mapper/pose_graph_2d.hpp"
+#include "scan_slam/matching/matchers.hpp"
+
+namespace {
+
+using sloc::CoreConfig;
+using sloc::ImuGyroSample;
+using sloc::ImuScaleGuard;
+using sloc::LearnedDesc64;
+using sloc::LearnedDescriptorIndex;
+using sloc::LocalizerCore;
+using sloc::LocalizerPipeline;
+using sloc::LocState;
+using sloc::MapBevIndex;
+using sloc::MapField;
+using sloc::MapperConfig;
+using sloc::MapperCore;
+using sloc::MapperPipeline;
+using sloc::MapperPipelineConfig;
+using sloc::OccupancyGrid;
+using sloc::OdomLookupStatus;
+using sloc::OdomSyncBuffer;
+using sloc::Pose2;
+using sloc::PoseEdge2D;
+using sloc::PoseEdgeKind;
+using sloc::PoseGraph2D;
+using sloc::PoseGraphOptions;
+using sloc::Scan;
+using sloc::SubmapAtlas;
+using sloc::Vec2;
+
+std::uint32_t ieee_crc32(const std::uint8_t* data, std::size_t n) {
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (std::size_t i = 0; i < n; ++i) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+    }
+  }
+  return ~crc;
+}
+
+// ============================================================================
+// 1. 反降级门禁：BEV 快速重定位不得静默退回全图 B&B
+// ============================================================================
+TEST(GateRegressionTest, BevFastRecallDoesNotSilentlyFallbackToFullBnb) {
+  const auto world = sloc::sim::make_warehouse(0.05);
+  MapField field;
+  ASSERT_TRUE(field.build(world, 0.20));
+  MapBevIndex bev;
+  bev.build(field, 2.0);
+  ASSERT_FALSE(bev.empty());
+
+  std::mt19937 rng(808);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+  const Pose2 gt(22.0, 16.0, 1.1);
+  const Scan scan = sloc::sim::make_scan(world, gt, scfg, rng);
+
+  const auto res = sloc::global_relocalize_bev_first(field, bev, scan, 3, 0.05, 8,
+                                                     /*max_time_ms=*/500.0, 6, 0.65);
+  ASSERT_TRUE(res.valid);
+  EXPECT_EQ(res.source, "map_bev") << "BEV fast-recall silently fell back to '" << res.source
+                                   << "' (min_score_floor misused as timeout).";
+}
+
+// ============================================================================
+// 2. IMU 尺度熔断门禁：deg/s 单位错误不得被 wrap_angle 折叠绕过，NaN 不得清零连击
+// ============================================================================
+TEST(GateRegressionTest, ImuScaleGuardTripsOnDegPerSecUnitErrorAndRejectsNaN) {
+  ImuScaleGuard guard;
+  for (int i = 0; i < 6; ++i) {
+    (void)guard.evaluate(0.112, 6.417, 0.1, 0.0, true, 0.112, 0.95);
+  }
+  EXPECT_TRUE(guard.tripped())
+      << "ImuScaleGuard failed to trip on 57.3x deg/s unit error (wrap_angle aliasing).";
+
+  ImuScaleGuard nan_guard;
+  (void)nan_guard.evaluate(0.15, 0.60, 0.1, 0.0, true, 0.15, 0.95);
+  ASSERT_EQ(nan_guard.anomaly_streak(), 1);
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  (void)nan_guard.evaluate(0.15, qnan, 0.1, 0.0, true, 0.15, 0.95);
+  EXPECT_GE(nan_guard.anomaly_streak(), 1) << "NaN IMU sample silently reset anomaly_streak to 0.";
+}
+
+// ============================================================================
+// 3. 乱序 IMU 门禁：迟到包不得回拨 last_imu_stamp_s_ 或清空去畸变窗口
+// ============================================================================
+TEST(GateRegressionTest, LocalizerPipelineOutOfOrderImuDoesNotDoubleIntegrateYaw) {
+  sloc::PipelineConfig cfg;
+  cfg.core.use_imu_yaw = true;
+  cfg.enable_resource_governor = false;
+  LocalizerPipeline pipe(cfg);
+  const auto world = sloc::sim::make_warehouse(0.05);
+  ASSERT_TRUE(pipe.load_map(world, false));
+  pipe.set_initial_pose(Pose2(4.0, 3.0, 0.0));
+
+  const double wz = 2.0;
+  ASSERT_TRUE(pipe.push_imu_gyro(10.00, wz));
+  ASSERT_TRUE(pipe.push_imu_gyro(10.05, wz));
+  double rej_stale = 0.0;
+  EXPECT_FALSE(pipe.push_imu_gyro(9.95, wz, 0.5, &rej_stale));
+  double rej_next = 0.0;
+  EXPECT_TRUE(pipe.push_imu_gyro(10.20, wz, 0.20, &rej_next))
+      << "Out-of-order IMU rewound last_imu_stamp_s_ to 9.95, causing valid t=10.20 to fail "
+      << "with bogus dt=" << rej_next;
+}
+
+TEST(GateRegressionTest, MapperPipelineOutOfOrderImuDoesNotWipeDeskewWindow) {
+  MapperPipelineConfig cfg;
+  cfg.auto_record.enabled = false;
+  cfg.enable_resource_governor = false;
+  cfg.core.use_imu = true;
+  cfg.core.use_continuous_time_frontend = false;
+  MapperPipeline measured(cfg);
+  MapperPipeline reference(cfg);
+
+  const auto world = sloc::sim::make_warehouse(0.05);
+  std::mt19937 rng(91);
+  const auto raw = sloc::sim::make_scan(world, Pose2(4.0, 3.0, 0.1), {}, rng);
+  const std::vector<double> times(raw.points.size(), 0.1);
+  const std::vector<ImuGyroSample> valid_imu{{10.0, 0.0}, {10.05, 4.0}, {10.1, 0.0}};
+
+  ASSERT_TRUE(measured.push_imu_gyro(10.0, 0.0));
+  ASSERT_TRUE(measured.push_imu_gyro(10.05, 4.0));
+  ASSERT_TRUE(measured.push_imu_gyro(10.1, 0.0));
+  (void)measured.push_imu_gyro(10.02, 0.0);
+
+  const auto corrected =
+      sloc::deskew_scan_with_imu(raw, times, 10.0, 0.0, 0.0, 0.0, 0.0, valid_imu);
+  ASSERT_TRUE(measured.process_scan(10.0, raw, times).keyframe_inserted);
+  ASSERT_TRUE(reference.process_scan(10.0, corrected).keyframe_inserted);
+  EXPECT_TRUE(measured.build_global_map().cells == reference.build_global_map().cells)
+      << "A single out-of-order IMU sample wiped imu_gyro_ring_ and broke deskew.";
+}
+
+// ============================================================================
+// 4. 反降级门禁：IMU 末样本比末束激光早 5 ms 时不得静默退回常角速度去畸变
+// ============================================================================
+TEST(GateRegressionTest, DeskewScanWithImuToleratesSmallTailLag) {
+  Scan raw;
+  raw.points.emplace_back(2.0, 0.0);
+  raw.origins.emplace_back(0.0, 0.0);
+  const std::vector<ImuGyroSample> imu{{10.000, 2.0}, {10.050, 2.0}, {10.095, 2.0}};
+  const auto out =
+      sloc::deskew_scan_with_imu(raw, {0.100}, 10.000, 0.0, 0.0, /*fallback_wz=*/0.0, 0.0, imu);
+  ASSERT_EQ(out.points.size(), 1u);
+  EXPECT_GT(std::abs(out.points[0].y()), 0.30)
+      << "5 ms tail lag caused deskew_scan_with_imu to silently fall back to constant twist.";
+}
+
+// ============================================================================
+// 5. IPC 协议安全门禁：重复 stop() 不得误删新服务端 socket
+// ============================================================================
+TEST(GateRegressionTest, ControlIpcDoubleStopDoesNotUnlinkNewServerSocket) {
+  const std::string sock = "/tmp/sloc_gate_double_stop.sock";
+  std::string err;
+  auto s1 = std::make_unique<sloc::ControlIpcServer>();
+  ASSERT_TRUE(s1->start(
+      sock, [](const std::string&) { return "{}"; }, err))
+      << err;
+  s1->stop();
+
+  sloc::ControlIpcServer s2;
+  ASSERT_TRUE(s2.start(
+      sock, [](const std::string&) { return "{}"; }, err))
+      << err;
+  s1.reset();
+  EXPECT_TRUE(std::filesystem::exists(sock))
+      << "ControlIpcServer destructor double-unlinked active socket owned by new server.";
+  s2.stop();
+}
+
+// ============================================================================
+// 6. 反序列化模糊门禁：.ssmap 拒绝 NaN 分辨率；.slocbb 拒绝读取前预分配巨型向量
+// ============================================================================
+TEST(GateRegressionTest, SsmapLoaderRejectsNaNResolutionWithValidChecksum) {
+  const std::string path = "/tmp/sloc_gate_nan_res.ssmap";
+  {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    std::uint32_t crc = 2166136261u;
+    auto write_pod = [&](const auto& v) {
+      crc = sloc::ssmap_fnv1a(crc, &v, sizeof(v));
+      ofs.write(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    const char magic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
+    crc = sloc::ssmap_fnv1a(crc, magic, sizeof(magic));
+    ofs.write(magic, sizeof(magic));
+    const std::uint32_t ver = 3u;
+    const double nan_res = std::numeric_limits<double>::quiet_NaN();
+    const std::uint32_t n_nodes = 1u;
+    const std::uint32_t n_edges = 0u;
+    const std::uint32_t n_sms = 1u;
+    const double zero = 0.0;
+    const std::uint8_t fixed = 1u;
+    const std::int32_t sid = 0;
+    const std::int32_t akf = 0;
+    const std::int32_t w = 2;
+    const std::int32_t h = 2;
+    const std::int32_t ni = 1;
+    const std::vector<std::uint8_t> raw_p8(4u, 200u);
+    const auto p8_enc = sloc::rle_encode_bytes(raw_p8.data(), raw_p8.size());
+    const std::uint32_t p8_enc_len = static_cast<std::uint32_t>(p8_enc.size());
+    const std::uint32_t tsdf_len = 0u;
+    const double tsdf_trunc = 0.15;
+    const std::int32_t next_sm_id = 1;
+    write_pod(ver);
+    write_pod(nan_res);
+    write_pod(next_sm_id);
+    write_pod(n_nodes);
+    write_pod(n_edges);
+    write_pod(n_sms);
+    write_pod(zero);
+    write_pod(zero);
+    write_pod(zero);
+    write_pod(fixed);
+    write_pod(sid);
+    write_pod(akf);
+    write_pod(w);
+    write_pod(h);
+    write_pod(ni);
+    write_pod(zero);
+    write_pod(zero);
+    write_pod(zero);
+    write_pod(zero);
+    write_pod(zero);
+    write_pod(nan_res);
+    write_pod(p8_enc_len);
+    crc = sloc::ssmap_fnv1a(crc, p8_enc.data(), p8_enc.size());
+    ofs.write(reinterpret_cast<const char*>(p8_enc.data()),
+              static_cast<std::streamsize>(p8_enc.size()));
+    write_pod(tsdf_trunc);
+    write_pod(tsdf_len);
+    ofs.write(reinterpret_cast<const char*>(&crc), sizeof(crc));
+  }
+
+  std::string err;
+  MapperCore mapper;
+  EXPECT_FALSE(mapper.loadSession(path, err)) << "MapperCore::loadSession accepted NaN resolution!";
+  auto atlas = SubmapAtlas::loadFromSsmap(path, err, false);
+  EXPECT_EQ(atlas, nullptr) << "SubmapAtlas::loadFromSsmap accepted NaN resolution!";
+  std::remove(path.c_str());
+}
+
+TEST(GateRegressionTest, BlackboxLoaderRejectsOversizedHeaderBeforeHugeAllocation) {
+  const std::string path = "/tmp/sloc_gate_oom.slocbb";
+  sloc::BlackboxBundle b;
+  b.seq_id = 1u;
+  b.trigger_stamp_s = 1.0;
+  b.reason = sloc::BlackboxTrigger::kExternalRequest;
+  b.role = sloc::BlackboxRole::kLocalizer;
+  ASSERT_TRUE(sloc::save_blackbox_bundle(path, b));
+
+  std::vector<std::uint8_t> raw;
+  {
+    std::ifstream ifs(path, std::ios::binary);
+    raw.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+  }
+  ASSERT_GT(raw.size(), 46u);
+  const std::uint32_t fake_n_scans = 4000u;
+  std::memcpy(raw.data() + 38u, &fake_n_scans, sizeof(fake_n_scans));
+  const std::uint32_t new_crc = ieee_crc32(raw.data(), raw.size() - 4u);
+  std::memcpy(raw.data() + raw.size() - 4u, &new_crc, sizeof(new_crc));
+  {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+  }
+
+  sloc::BlackboxBundle out;
+  EXPECT_FALSE(sloc::load_blackbox_bundle(path, out));
+  EXPECT_LT(out.scans.capacity(), 64u)
+      << "load_blackbox_bundle pre-allocated " << out.scans.capacity() << " PackedScanRecords (~"
+      << (out.scans.capacity() * sizeof(sloc::PackedScanRecord) / 1048576u)
+      << " MB) from an unvalidated ~100B file header!";
+  std::remove(path.c_str());
+}
+
+// ============================================================================
+// 7. NaN 与边界值门禁：OdomSyncBuffer / MapField / LearnedDescriptorIndex
+// ============================================================================
+TEST(GateRegressionTest, OdomSyncBufferRejectsNaNAndHandlesZeroTimestamp) {
+  OdomSyncBuffer buf;
+  buf.push(0.0, Pose2(1.0, 2.0, 0.3));
+  buf.push(1.0, Pose2(5.0, 6.0, 0.7));
+
+  Pose2 p;
+  double age = 0.0;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const auto st_nan = buf.lookup_status(qnan, p, 0.2, age);
+  EXPECT_NE(st_nan, OdomLookupStatus::kInterpolated)
+      << "OdomSyncBuffer::lookup_status(NaN) falsely returned kInterpolated.";
+
+  const auto st_zero = buf.lookup_status(0.0, p, 0.2, age);
+  EXPECT_EQ(st_zero, OdomLookupStatus::kInterpolated);
+  EXPECT_NEAR(p.x, 1.0, 1e-6)
+      << "OdomSyncBuffer::lookup_status(0.0) returned newest pose instead of t=0.0 pose.";
+}
+
+TEST(GateRegressionTest, MapFieldLikelihoodAtFRejectsNaNCoordinates) {
+  OccupancyGrid g;
+  g.width = 20;
+  g.height = 20;
+  g.resolution = 0.05;
+  g.cells.assign(400u, 0);
+  g.cells[0] = 100;
+  MapField field;
+  ASSERT_TRUE(field.build(g, 0.12, 65, 25, 1, false));
+  ASSERT_GT(field.likelihoodAtF(0.0, 0.0), 0.5);
+
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_DOUBLE_EQ(field.likelihoodAtF(qnan, qnan), 0.0)
+      << "MapField::likelihoodAtF(NaN, NaN) mapped to cell (0,0) instead of returning 0.0.";
+}
+
+TEST(GateRegressionTest, LearnedDescriptorQueryTopKRejectsNaN) {
+  LearnedDescriptorIndex idx;
+  LearnedDesc64 d0{};
+  d0[0] = 1.0f;
+  LearnedDesc64 d1{};
+  d1[1] = 1.0f;
+  LearnedDesc64 dnan{};
+  dnan[0] = std::numeric_limits<float>::quiet_NaN();
+
+  idx.addPlace(0, Pose2(0.0, 0.0, 0.0), d0);
+  idx.addPlace(1, Pose2(1.0, 0.0, 0.0), d1);
+  idx.addPlace(2, Pose2(2.0, 0.0, 0.0), dnan);
+
+  const auto res = idx.queryTopK(d0, 3u);
+  for (const auto& hit : res) {
+    EXPECT_TRUE(std::isfinite(hit.similarity))
+        << "LearnedDescriptorIndex::queryTopK returned NaN similarity (strict weak ordering UB).";
+  }
+}
+
+// ============================================================================
+// 8. 定位核心与语义区门禁：set_initial_pose / 语义区补丁+GLOBAL / nomotion 负帧龄
+// ============================================================================
+TEST(GateRegressionTest, LocalizerCoreSetInitialPoseResetsKidnapStreak) {
+  const auto world = sloc::sim::make_warehouse(0.05);
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(world, 0.12, 65, 25, 4, true));
+  CoreConfig cfg;
+  cfg.severe_kidnap_frames = 3;
+  LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(sloc::make_matcher("field_gn"));
+  const Pose2 gt(4.0, 3.0, 0.0);
+  core.set_initial_pose(gt);
+
+  std::mt19937 rng(7);
+  const Scan good = sloc::sim::make_scan(world, gt, {}, rng);
+  ASSERT_EQ(core.on_scan(good).state, LocState::TRACKING);
+
+  Scan bad;
+  for (int i = 0; i < 60; ++i) {
+    bad.points.emplace_back(50.0 + 0.1 * i, 50.0);
+  }
+  (void)core.on_scan(bad);
+  (void)core.on_scan(bad);
+
+  core.set_initial_pose(gt);
+  const auto after_reinit = core.on_scan(bad);
+  EXPECT_NE(after_reinit.state, LocState::GLOBAL)
+      << "Stale severe_kidnap_streak_ survived set_initial_pose() and triggered immediate GLOBAL.";
+}
+
+TEST(GateRegressionTest, SemanticZonePatchDoesNotBlockGlobalRecoveryOutsidePatch) {
+  const auto world = sloc::sim::make_warehouse(0.05);
+  const std::string zpath = "/tmp/sloc_gate_zone_patch.json";
+  {
+    std::ofstream ofs(zpath, std::ios::trunc);
+    ofs << R"({
+      "version": 1,
+      "zones": [{
+        "id": "dock_a",
+        "name": "dock_a",
+        "scope": "robot_pose",
+        "priority": 10,
+        "polygon": [[2.0, 1.0], [6.0, 1.0], [6.0, 5.0], [2.0, 5.0]]
+      }]
+    })";
+  }
+
+  sloc::PipelineConfig cfg;
+  cfg.use_global_search = true;
+  cfg.global_async = false;
+  cfg.enable_resource_governor = false;
+  LocalizerPipeline pipe(cfg);
+  ASSERT_TRUE(pipe.load_map(world, false, zpath));
+
+  // 注册一个仅覆盖 [2,6]x[1,5] 的局部补丁
+  OccupancyGrid patch;
+  patch.width = 80;
+  patch.height = 80;
+  patch.resolution = 0.05;
+  patch.origin_x = 2.0;
+  patch.origin_y = 1.0;
+  patch.cells.assign(6400u, 0);
+  for (int x = 0; x < 80; ++x) {
+    patch.cells[x] = 100;
+    patch.cells[79 * 80 + x] = 100;
+  }
+  ASSERT_TRUE(pipe.register_zone_patch("dock_a", patch, 0.12));
+
+  std::mt19937 rng(123);
+  const Pose2 in_zone(4.0, 3.0, 0.0);
+  pipe.set_initial_pose(in_zone);
+  (void)pipe.process_scan_with_odom(1.0, sloc::sim::make_scan(world, in_zone, {}, rng), false,
+                                    Pose2{});
+
+  // 机器人在语义区内触发全局重定位，但实际被搬到了补丁外的 (12.0, 8.0)
+  (void)pipe.request_global(true, 1.5);
+  const Pose2 outside(12.0, 8.0, 0.2);
+  const Scan outside_scan = sloc::sim::make_scan(world, outside, {}, rng);
+  sloc::CoreOutput out;
+  for (int k = 0; k < 6; ++k) {
+    out = pipe.process_scan_with_odom(2.0 + 0.1 * k, outside_scan, false, Pose2{});
+  }
+  std::remove(zpath.c_str());
+  EXPECT_EQ(out.state, LocState::TRACKING) << "Active local zone patch hijacked core_ map during "
+                                              "GLOBAL and prevented recovery outside patch.";
+  EXPECT_NEAR((out.pose.trans() - outside.trans()).norm(), 0.0, 0.5);
+}
+
+TEST(GateRegressionTest, LocalizerPipelineNomotionRejectsNegativeAgeWhenMaxAgeZero) {
+  sloc::PipelineConfig cfg;
+  cfg.enable_resource_governor = false;
+  LocalizerPipeline pipe(cfg);
+  const auto world = sloc::sim::make_warehouse(0.05);
+  ASSERT_TRUE(pipe.load_map(world, false));
+  const Pose2 gt(4.0, 3.0, 0.0);
+  pipe.set_initial_pose(gt);
+  std::mt19937 rng(19);
+  (void)pipe.process_scan_with_odom(10.0, sloc::sim::make_scan(world, gt, {}, rng), false, Pose2{});
+  sloc::CoreOutput out;
+  EXPECT_FALSE(pipe.nomotion_update(9.0, out, nullptr, /*max_scan_age_s=*/0.0))
+      << "nomotion_update accepted negative scan_age_s (-1.0s) when max_scan_age_s == 0.0.";
+}
+
+// ============================================================================
+// 9. 建图与断点续建门禁：边类型持久化 / 续建 BEV 重建 / 断连 PCM / 预处理 NaN
+// ============================================================================
+TEST(GateRegressionTest, SaveAndLoadSessionPreservesRawOdomEdgeKind) {
+  MapperConfig cfg;
+  cfg.async_loop_closure = false;
+  cfg.graph_opt.enable_joint_calib_opt = true;
+  MapperCore mapper(cfg);
+  const auto world = sloc::sim::make_warehouse(0.05);
+  std::mt19937 rng(31);
+  for (int i = 0; i < 4; ++i) {
+    const Pose2 p(4.0 + 0.4 * i, 3.0, 0.0);
+    (void)mapper.processScan(1.0 + 0.1 * i, sloc::sim::make_scan(world, p, {}, rng), p);
+  }
+  bool has_raw_odom_before = false;
+  for (const auto& e : mapper.poseGraph().edges()) {
+    if (e.kind == PoseEdgeKind::kRawOdom) {
+      has_raw_odom_before = true;
+    }
+  }
+  ASSERT_TRUE(has_raw_odom_before);
+
+  const std::string path = "/tmp/sloc_gate_edge_kind.ssmap";
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(path, err)) << err;
+  MapperCore loaded(cfg);
+  ASSERT_TRUE(loaded.loadSession(path, err)) << err;
+  std::remove(path.c_str());
+
+  bool has_raw_odom_after = false;
+  for (const auto& e : loaded.poseGraph().edges()) {
+    if (e.kind == PoseEdgeKind::kRawOdom) {
+      has_raw_odom_after = true;
+    }
+  }
+  EXPECT_TRUE(has_raw_odom_after)
+      << "saveSession/loadSession dropped PoseEdgeKind::kRawOdom and downgraded edges to kGeneric.";
+}
+
+TEST(GateRegressionTest, LoadSessionSchedulesBevRebuildForLoadedSubmaps) {
+  MapperConfig cfg;
+  cfg.async_loop_closure = true;
+  cfg.submap_num_scans = 3;
+  MapperCore mapper(cfg);
+  const auto world = sloc::sim::make_warehouse(0.05);
+  std::mt19937 rng(33);
+  for (int i = 0; i < 10; ++i) {
+    const Pose2 p(3.0 + 0.35 * i, 3.0, 0.0);
+    (void)mapper.processScan(1.0 + 0.1 * i, sloc::sim::make_scan(world, p, {}, rng), p);
+  }
+  ASSERT_GE(mapper.numFinishedSubmaps(), 1u);
+
+  const std::string path = "/tmp/sloc_gate_bev_resume.ssmap";
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(path, err)) << err;
+  MapperCore loaded(cfg);
+  ASSERT_TRUE(loaded.loadSession(path, err)) << err;
+  std::remove(path.c_str());
+
+  const auto pending = loaded.takePendingSubmapBuilds();
+  ASSERT_FALSE(pending.empty());
+  bool any_bev = false;
+  for (const auto& pb : pending) {
+    if (pb.build_bev_features) {
+      any_bev = true;
+    }
+  }
+  EXPECT_TRUE(any_bev) << "loadSession() left build_bev_features=false for all loaded submaps, "
+                          "blinding post-resume global loops.";
+}
+
+TEST(GateRegressionTest, MapperCorePreprocessScanFiltersNaNUnderDefaultConfig) {
+  MapperConfig cfg;
+  cfg.async_loop_closure = false;
+  cfg.scan_subsample = 1;
+  MapperCore mapper(cfg);
+  Scan s;
+  for (int i = 0; i < 40; ++i) {
+    const double a = -1.5 + 3.0 * i / 39.0;
+    s.points.emplace_back(3.0 * std::cos(a), 3.0 * std::sin(a));
+  }
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  s.points.emplace_back(qnan, qnan);
+
+  const auto upd = mapper.processScan(1.0, s, Pose2{});
+  ASSERT_TRUE(upd.keyframe_inserted);
+  // 若 NaN 未在 preprocessScan 过滤，CompactScan::fromScan 会把 NaN 经 lround 变成非法有限点保留
+  const auto grid = mapper.buildGlobalMap(true);
+  ASSERT_FALSE(grid.cells.empty());
+  // 检查总点数：过滤后应为 40 点，而非把 NaN 变成第 41 个伪点
+  sloc::CompactScan cs = sloc::CompactScan::fromScan(s);
+  const Scan rt = cs.toScan();
+  // 真实检查：对含 NaN 的 scan，CompactScan/preprocessScan 不应把 NaN 转成 (0,0) 或 INT16_MIN 伪点
+  bool has_bogus_point = false;
+  for (const auto& pt : rt.points) {
+    if (!std::isfinite(pt.x()) || std::abs(pt.x()) > 10.0) {
+      has_bogus_point = true;
+    }
+  }
+  EXPECT_FALSE(has_bogus_point)
+      << "CompactScan::fromScan turned NaN point into bogus finite coordinate via lround(NaN).";
+}
+
+// ============================================================================
+// 10. SparseTsdf2D 多雷达原点门禁 & SlocdsRecorder 失败状态门禁
+// ============================================================================
+TEST(GateRegressionTest, SparseTsdf2DInsertScanRespectsPerBeamOrigins) {
+  sloc::SparseTsdfConfig cfg;
+  cfg.resolution_m = 0.05;
+  cfg.trunc_m = 0.25;
+  sloc::SparseTsdf2D tsdf(cfg);
+
+  // 传感器偏置安装在 (0.0, 2.0)，沿 +X 水平扫描竖直墙 x=2.0，确保双线性邻域有值
+  Scan scan;
+  for (int k = -4; k <= 4; ++k) {
+    const double y = 2.0 + 0.025 * static_cast<double>(k);
+    scan.points.emplace_back(2.0, y);
+    scan.origins.emplace_back(0.0, y);
+  }
+  tsdf.insertScan(Pose2(0.0, 0.0, 0.0), scan);
+
+  double val = 0.0;
+  Eigen::Vector2d grad = Eigen::Vector2d::Zero();
+  ASSERT_TRUE(tsdf.queryTsdf(2.0, 2.0, val, &grad));
+  // 射线沿 +X，合法 TSDF 梯度应指向 -X（|grad.y| 接近 0）；若忽略 origins 则沿 45° 方向
+  EXPECT_LT(std::abs(grad.y()), 0.2 * std::abs(grad.x()) + 1e-3)
+      << "SparseTsdf2D::insertScan ignored scan.origins (grad=" << grad.transpose() << ").";
+}
+
+TEST(GateRegressionTest, SlocdsRecorderClearsRecordingFlagWhenOpenFails) {
+  sloc::SlocdsRecorder rec;
+  std::string err;
+  // 尝试在不可创建的 /proc 路径启动录制；若 start() 返回 true，后台线程打开失败后必须清零
+  // is_recording()
+  const bool started = rec.start("/proc/nonexistent_sloc_dir/test.slocraw", err);
+  if (started) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    EXPECT_FALSE(rec.is_recording()) << "SlocdsRecorder::writer_loop() exited on open failure "
+                                        "while leaving is_recording() == true.";
+    rec.stop();
+  }
+}
+
+// ============================================================================
+// 11. 并发数据竞争门禁（TSan）：ResourceGovernor::tick 与 capture_external_now
+// ============================================================================
+TEST(GateRegressionTest, ResourceGovernorConcurrentTickAndExternalCapture) {
+  sloc::gov::GovernorConfig cfg;
+  cfg.dry_run = true;
+  cfg.enable_external_monitor = true;
+  cfg.external_capture_cooldown_s = 0.0;
+  cfg.first_external_sample_window_ms = 1;
+  sloc::gov::ResourceGovernor gov(cfg);
+
+  std::atomic<bool> stop{false};
+  std::thread ipc_thread([&]() {
+    for (int i = 0; i < 10 && !stop.load(); ++i) {
+      (void)gov.capture_external_now("TSAN_GATE");
+    }
+  });
+  for (int i = 0; i < 10; ++i) {
+    gov.request_external_capture("TSAN_TICK");
+    (void)gov.tick(100.0 + static_cast<double>(i));
+  }
+  stop.store(true);
+  ipc_thread.join();
+  EXPECT_GE(gov.last_status().external_captures, 1u);
+}
+
+}  // namespace

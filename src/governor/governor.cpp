@@ -21,75 +21,71 @@
 #include <cmath>
 #include <string>
 #include <unordered_set>
-#include <vector>
 #include <utility>
+#include <vector>
 
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 
-namespace sloc::gov
-{
+namespace sloc::gov {
 
 ResourceGovernor::ResourceGovernor(GovernorConfig cfg)
-: cfg_(std::move(cfg)),
-  topo_(detect_cpu_topology(cfg_.sysfs_cpu_root)),
-  monitor_(cfg_.proc_root, cfg_.thermal_root, cfg_.sysfs_cpu_root, cfg_.disk_watch_path),
-  cgroup_(cfg_.cgroup_root, cfg_.dry_run),
-  policy_(cfg_.policy)
-{
+    : cfg_(std::move(cfg)),
+      topo_(detect_cpu_topology(cfg_.sysfs_cpu_root)),
+      monitor_(cfg_.proc_root, cfg_.thermal_root, cfg_.sysfs_cpu_root, cfg_.disk_watch_path),
+      cgroup_(cfg_.cgroup_root, cfg_.dry_run),
+      policy_(cfg_.policy) {
   apply_pool_configs(cfg_.policy.bg_cpu_max_normal_pct);
 }
 
-ResourceGovernor::~ResourceGovernor()
-{
+ResourceGovernor::~ResourceGovernor() {
   stop();
 }
 
-void ResourceGovernor::set_shed_callback(ShedCallback cb)
-{
+void ResourceGovernor::set_shed_callback(ShedCallback cb) {
   std::lock_guard<std::mutex> lk(mtx_);
   shed_cb_ = std::move(cb);
 }
 
-void ResourceGovernor::set_anomaly_callback(AnomalyCallback cb)
-{
+void ResourceGovernor::set_anomaly_callback(AnomalyCallback cb) {
   std::lock_guard<std::mutex> lk(mtx_);
   anomaly_cb_ = std::move(cb);
 }
 
-void ResourceGovernor::set_process_snapshot_callback(ProcessSnapshotCallback cb)
-{
+void ResourceGovernor::set_process_snapshot_callback(ProcessSnapshotCallback cb) {
   std::lock_guard<std::mutex> lk(mtx_);
   proc_snap_cb_ = std::move(cb);
 }
 
-void ResourceGovernor::report_scan_dt_ms(double dt_ms)
-{
-  if (!std::isfinite(dt_ms) || dt_ms <= 0.0) {return;}
+void ResourceGovernor::report_scan_dt_ms(double dt_ms) {
+  if (!std::isfinite(dt_ms) || dt_ms <= 0.0) {
+    return;
+  }
   double prev = pending_scan_dt_ms_.load(std::memory_order_relaxed);
   while (dt_ms > prev && !pending_scan_dt_ms_.compare_exchange_weak(
-      prev, dt_ms, std::memory_order_release, std::memory_order_relaxed))
-  {
+                             prev, dt_ms, std::memory_order_release, std::memory_order_relaxed)) {
   }
   if (cfg_.enable_external_monitor && dt_ms >= cfg_.external_capture_scan_dt_ms) {
     request_external_capture("SCAN_DT_ANOMALY");
   }
 }
 
-void ResourceGovernor::request_external_capture(const std::string & reason)
-{
-  if (!cfg_.enable_external_monitor) {return;}
+void ResourceGovernor::request_external_capture(const std::string& reason) {
+  if (!cfg_.enable_external_monitor) {
+    return;
+  }
   {
     std::lock_guard<std::mutex> lk(stop_mtx_);
-    force_capture_requested_ = true;
+    force_capture_requested_.store(true, std::memory_order_release);
     pending_capture_reason_ = reason.empty() ? "EXTERNAL_REQUEST" : reason;
   }
   stop_cv_.notify_one();
 }
 
-void ResourceGovernor::apply_pool_configs(int bg_cpu_max_pct)
-{
-  if (bg_cpu_max_pct == last_bg_pct_) {return;}
+void ResourceGovernor::apply_pool_configs(int bg_cpu_max_pct) {
+  if (bg_cpu_max_pct == last_bg_pct_) {
+    return;
+  }
   last_bg_pct_ = bg_cpu_max_pct;
 
   PoolLimits rt;
@@ -111,16 +107,15 @@ void ResourceGovernor::apply_pool_configs(int bg_cpu_max_pct)
   cgroup_.configure_pool(WorkloadRole::kBackground, bg);
 }
 
-const ThreadRule * ResourceGovernor::match_rule(
-  const std::string & proc_comm, const std::string & thread_comm) const
-{
+const ThreadRule* ResourceGovernor::match_rule(const std::string& proc_comm,
+                                               const std::string& thread_comm) const {
   // 优先匹配更精确的线程名（如 sloc_global 优先于父进程 scan_localizer）
-  for (const auto & r : cfg_.rules) {
+  for (const auto& r : cfg_.rules) {
     if (!r.pattern.empty() && thread_comm.find(r.pattern) != std::string::npos) {
       return &r;
     }
   }
-  for (const auto & r : cfg_.rules) {
+  for (const auto& r : cfg_.rules) {
     if (!r.pattern.empty() && proc_comm.find(r.pattern) != std::string::npos) {
       return &r;
     }
@@ -128,11 +123,10 @@ const ThreadRule * ResourceGovernor::match_rule(
   return nullptr;
 }
 
-GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
-{
+GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms) {
   std::vector<std::string> patterns;
   patterns.reserve(cfg_.rules.size());
-  for (const auto & r : cfg_.rules) {
+  for (const auto& r : cfg_.rules) {
     patterns.push_back(r.pattern);
   }
 
@@ -149,10 +143,12 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
 
   std::size_t managed = 0;
   std::unordered_set<int> alive_tids;
-  for (const auto & proc : snap.processes) {
-    for (const auto & th : proc.threads) {
-      const ThreadRule * rule = match_rule(proc.comm, th.thread_comm);
-      if (rule == nullptr) {continue;}
+  for (const auto& proc : snap.processes) {
+    for (const auto& th : proc.threads) {
+      const ThreadRule* rule = match_rule(proc.comm, th.thread_comm);
+      if (rule == nullptr) {
+        continue;
+      }
       ++managed;
       alive_tids.insert(th.tid);
       // 仅对新发现或角色变更的线程执行一次绑核，绝不每周期重复迁核打穿缓存
@@ -164,7 +160,7 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
       }
     }
   }
-  for (auto it = pinned_tids_.begin(); it != pinned_tids_.end(); ) {
+  for (auto it = pinned_tids_.begin(); it != pinned_tids_.end();) {
     if (alive_tids.find(it->first) == alive_tids.end()) {
       it = pinned_tids_.erase(it);
     } else {
@@ -173,25 +169,23 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
   }
 
   // 评估 6 类整机健康异常并并入 anomalies（复用现有故障闭环）
-  const auto & h = snap.health;
+  const auto& h = snap.health;
   if (h.cpu_freq_valid && h.cpu_freq_ratio < cfg_.freq_throttle_ratio &&
-    (h.system_cpu_pct >= 50.0 || (h.temp_valid && h.max_temp_c >= cfg_.policy.temp_low_c)))
-  {
+      (h.system_cpu_pct >= 50.0 || (h.temp_valid && h.max_temp_c >= cfg_.policy.temp_low_c))) {
     dec.anomalies.push_back({0, 0, "cpu_freq_throttled", "CPU_FREQ_THROTTLED", h.cpu_freq_ratio});
   }
   if (h.iowait_pct >= cfg_.io_stall_iowait_pct || h.psi_io_some10 >= cfg_.io_stall_psi_pct) {
-    dec.anomalies.push_back({
-      0, 0, "sys_io_stall", "IO_STALL", std::max(h.iowait_pct, h.psi_io_some10)});
+    dec.anomalies.push_back(
+        {0, 0, "sys_io_stall", "IO_STALL", std::max(h.iowait_pct, h.psi_io_some10)});
   }
   const bool mem_low =
-    (h.mem_available_mb > 0.0 && h.mem_available_mb < cfg_.mem_pressure_avail_mb) ||
-    (h.mem_total_mb > 0.0 && h.mem_available_mb > 0.0 &&
-    (h.mem_available_mb / h.mem_total_mb) < 0.10) ||
-    (h.psi_mem_some10 >= cfg_.mem_pressure_psi_pct);
+      (h.mem_available_mb > 0.0 && h.mem_available_mb < cfg_.mem_pressure_avail_mb) ||
+      (h.mem_total_mb > 0.0 && h.mem_available_mb > 0.0 &&
+       (h.mem_available_mb / h.mem_total_mb) < 0.10) ||
+      (h.psi_mem_some10 >= cfg_.mem_pressure_psi_pct);
   if (mem_low) {
-    dec.anomalies.push_back({
-      0, 0, "sys_mem_pressure", "MEMORY_PRESSURE",
-      h.mem_available_mb > 0.0 ? h.mem_available_mb : h.psi_mem_some10});
+    dec.anomalies.push_back({0, 0, "sys_mem_pressure", "MEMORY_PRESSURE",
+                             h.mem_available_mb > 0.0 ? h.mem_available_mb : h.psi_mem_some10});
   }
   if (h.clock_jump_ms >= cfg_.clock_jump_warn_ms) {
     dec.anomalies.push_back({0, 0, "sys_clock_jump", "CLOCK_JUMP", h.clock_jump_ms});
@@ -207,7 +201,7 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
     acfg.expected_exclusive_cpus = cfg_.expected_exclusive_cpus;
     acfg.stolen_warn_pct = cfg_.core_stolen_warn_pct;
     acfg.nonvoluntary_ctx_warn = cfg_.core_nonvoluntary_ctx_warn;
-    for (const auto & r : cfg_.rules) {
+    for (const auto& r : cfg_.rules) {
       if (r.role == WorkloadRole::kRealtime && !r.pattern.empty()) {
         acfg.rt_thread_patterns.push_back(r.pattern);
       }
@@ -215,19 +209,16 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
     const int period = std::max(1, cfg_.static_audit_period_ticks);
     const bool scan_static = (core_audit_ticks_ == 0) || ((core_audit_ticks_ % period) == 0);
     ++core_audit_ticks_;
-    core_audit = monitor_.audit_core_exclusivity(
-      acfg, static_cast<int>(::getpid()), scan_static);
+    core_audit = monitor_.audit_core_exclusivity(acfg, static_cast<int>(::getpid()), scan_static);
 
-    if (!has_logged_core_compliance_ ||
-      core_audit.compliant != last_core_compliant_ ||
-      (!core_audit.compliant && core_audit.summary != last_core_audit_summary_))
-    {
+    if (!has_logged_core_compliance_ || core_audit.compliant != last_core_compliant_ ||
+        (!core_audit.compliant && core_audit.summary != last_core_audit_summary_)) {
       if (core_audit.compliant) {
-        sloc::log_message(
-          sloc::LogLevel::kInfo, "governor", "core_audit OK: " + core_audit.summary);
+        sloc::log_message(sloc::LogLevel::kInfo, "governor",
+                          "core_audit OK: " + core_audit.summary);
       } else {
-        sloc::log_message(
-          sloc::LogLevel::kWarn, "governor", "core_audit MISMATCH: " + core_audit.summary);
+        sloc::log_message(sloc::LogLevel::kWarn, "governor",
+                          "core_audit MISMATCH: " + core_audit.summary);
       }
       has_logged_core_compliance_ = true;
       last_core_compliant_ = core_audit.compliant;
@@ -235,14 +226,11 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
     }
 
     if (core_audit.contention_active) {
-      dec.anomalies.push_back({
-        0, 0, core_audit.summary, "CORE_CONTENTION", core_audit.max_stolen_cpu_pct});
-      if (last_core_contention_log_s_ < -1e17 ||
-        (now_s - last_core_contention_log_s_) >= 10.0)
-      {
-        sloc::log_message(
-          sloc::LogLevel::kWarn, "governor",
-          "core_audit CONTENTION: " + core_audit.summary);
+      dec.anomalies.push_back(
+          {0, 0, core_audit.summary, "CORE_CONTENTION", core_audit.max_stolen_cpu_pct});
+      if (last_core_contention_log_s_ < -1e17 || (now_s - last_core_contention_log_s_) >= 10.0) {
+        sloc::log_message(sloc::LogLevel::kWarn, "governor",
+                          "core_audit CONTENTION: " + core_audit.summary);
         last_core_contention_log_s_ = now_s;
       }
     }
@@ -253,10 +241,9 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
   std::string force_reason;
   {
     std::lock_guard<std::mutex> lk(stop_mtx_);
-    if (force_capture_requested_) {
+    if (force_capture_requested_.exchange(false, std::memory_order_acq_rel)) {
       force_cap = true;
       force_reason = std::move(pending_capture_reason_);
-      force_capture_requested_ = false;
       pending_capture_reason_.clear();
     }
   }
@@ -270,10 +257,10 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
     } else if (h.system_cpu_pct >= cfg_.external_capture_cpu_pct) {
       trigger_reason = "HIGH_CPU";
     } else if (h.iowait_pct >= cfg_.external_capture_iowait_pct ||
-      h.psi_io_some10 >= cfg_.io_stall_psi_pct) {
+               h.psi_io_some10 >= cfg_.io_stall_psi_pct) {
       trigger_reason = "HIGH_IOWAIT";
-    } else if (mem_low ||
-      (h.mem_available_mb > 0.0 && h.mem_available_mb < cfg_.external_capture_mem_avail_mb)) {
+    } else if (mem_low || (h.mem_available_mb > 0.0 &&
+                           h.mem_available_mb < cfg_.external_capture_mem_avail_mb)) {
       trigger_reason = "LOW_MEM";
     } else if (dec.shed_level >= 1) {
       trigger_reason = "GOV_SHED";
@@ -282,16 +269,15 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
 
   bool captured_proc_snap = false;
   SystemProcessSnapshot proc_snap;
-  const bool cooldown_ok = force_cap ||
-    (last_ext_capture_s_ < -1e17) ||
-    ((now_s - last_ext_capture_s_) >= cfg_.external_capture_cooldown_s);
+  const bool cooldown_ok = force_cap || (last_ext_capture_s_ < -1e17) ||
+                           ((now_s - last_ext_capture_s_) >= cfg_.external_capture_cooldown_s);
   if (!trigger_reason.empty() && cooldown_ok) {
-    proc_snap = monitor_.sample_top_processes(
-      now_s, trigger_reason, snap.health,
-      cfg_.top_cpu_count, cfg_.top_mem_count, cfg_.first_external_sample_window_ms);
+    proc_snap =
+        monitor_.sample_top_processes(now_s, trigger_reason, snap.health, cfg_.top_cpu_count,
+                                      cfg_.top_mem_count, cfg_.first_external_sample_window_ms);
     snap.health.d_state_count = proc_snap.health.d_state_count;
     last_ext_capture_s_ = now_s;
-    ++external_captures_;
+    external_captures_.fetch_add(1u, std::memory_order_acq_rel);
     captured_proc_snap = true;
   }
 
@@ -306,7 +292,6 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
   st.cgroup_active = cgroup_.cgroup_available();
   st.managed_threads = managed;
   st.health = snap.health;
-  st.external_captures = external_captures_;
   st.core_audit = std::move(core_audit);
   st.anomalies = dec.anomalies;
 
@@ -315,13 +300,18 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
   ProcessSnapshotCallback pscb;
   {
     std::lock_guard<std::mutex> lk(mtx_);
+    st.external_captures = external_captures_.load(std::memory_order_acquire);
     last_status_ = st;
     if (captured_proc_snap) {
       last_proc_snapshot_ = proc_snap;
       pscb = proc_snap_cb_;
     }
-    if (dec.state_changed) {cb = shed_cb_;}
-    if (!dec.anomalies.empty()) {acb = anomaly_cb_;}
+    if (dec.state_changed) {
+      cb = shed_cb_;
+    }
+    if (!dec.anomalies.empty()) {
+      acb = anomaly_cb_;
+    }
   }
   if (pscb) {
     pscb(proc_snap);
@@ -335,28 +325,27 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms)
   return st;
 }
 
-void ResourceGovernor::run_loop()
-{
+void ResourceGovernor::run_loop() {
   (void)set_current_thread_name("sloc_gov");
   const int sleep_ms = (cfg_.interval_ms > 100) ? cfg_.interval_ms : 1000;
   double last_jitter_ms = 0.0;
   while (running_.load(std::memory_order_acquire)) {
-    const double now_s = std::chrono::duration<double>(
-      std::chrono::steady_clock::now().time_since_epoch()).count();
+    const double now_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     (void)tick(now_s, last_jitter_ms);
     const auto t_sleep0 = std::chrono::steady_clock::now();
     bool woken_early = false;
     {
       std::unique_lock<std::mutex> lk(stop_mtx_);
-      woken_early = stop_cv_.wait_for(
-        lk, std::chrono::milliseconds(sleep_ms),
-        [this]() {
-          return !running_.load(std::memory_order_acquire) || force_capture_requested_;
-        });
+      woken_early = stop_cv_.wait_for(lk, std::chrono::milliseconds(sleep_ms), [this]() {
+        return !running_.load(std::memory_order_acquire) ||
+               force_capture_requested_.load(std::memory_order_acquire);
+      });
     }
     if (!woken_early) {
-      const double actual_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t_sleep0).count();
+      const double actual_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sleep0)
+              .count();
       last_jitter_ms = std::max(0.0, actual_ms - static_cast<double>(sleep_ms));
     } else {
       last_jitter_ms = 0.0;
@@ -364,56 +353,52 @@ void ResourceGovernor::run_loop()
   }
 }
 
-void ResourceGovernor::start()
-{
-  if (running_.exchange(true, std::memory_order_acq_rel)) {return;}
+void ResourceGovernor::start() {
+  if (running_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
   worker_ = std::thread(&ResourceGovernor::run_loop, this);
 }
 
-void ResourceGovernor::stop()
-{
-  if (!running_.exchange(false, std::memory_order_acq_rel)) {return;}
-  {
-    std::lock_guard<std::mutex> lk(stop_mtx_);
+void ResourceGovernor::stop() {
+  if (!running_.exchange(false, std::memory_order_acq_rel)) {
+    return;
   }
+  { std::lock_guard<std::mutex> lk(stop_mtx_); }
   stop_cv_.notify_all();
   if (worker_.joinable()) {
     worker_.join();
   }
 }
 
-GovernorStatus ResourceGovernor::last_status() const
-{
+GovernorStatus ResourceGovernor::last_status() const {
   std::lock_guard<std::mutex> lk(mtx_);
   return last_status_;
 }
 
-SystemProcessSnapshot ResourceGovernor::last_process_snapshot() const
-{
+SystemProcessSnapshot ResourceGovernor::last_process_snapshot() const {
   std::lock_guard<std::mutex> lk(mtx_);
   return last_proc_snapshot_;
 }
 
-SystemProcessSnapshot ResourceGovernor::capture_external_now(const std::string & reason)
-{
-  const double now_s = std::chrono::duration<double>(
-    std::chrono::steady_clock::now().time_since_epoch()).count();
+SystemProcessSnapshot ResourceGovernor::capture_external_now(const std::string& reason) {
+  const double now_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   SystemHealthMetrics health;
   {
     std::lock_guard<std::mutex> lk(mtx_);
     health = last_status_.health;
   }
-  ProcMonitor tmp_mon(
-    cfg_.proc_root, cfg_.thermal_root, cfg_.sysfs_cpu_root, cfg_.disk_watch_path);
+  ProcMonitor tmp_mon(cfg_.proc_root, cfg_.thermal_root, cfg_.sysfs_cpu_root, cfg_.disk_watch_path);
   tmp_mon.read_system_health(now_s, health);
   SystemProcessSnapshot snap = tmp_mon.sample_top_processes(
-    now_s, reason.empty() ? "IPC_QUERY" : reason, health,
-    cfg_.top_cpu_count, cfg_.top_mem_count, cfg_.first_external_sample_window_ms);
+      now_s, reason.empty() ? "IPC_QUERY" : reason, health, cfg_.top_cpu_count, cfg_.top_mem_count,
+      cfg_.first_external_sample_window_ms);
   {
     std::lock_guard<std::mutex> lk(mtx_);
     last_proc_snapshot_ = snap;
-    ++external_captures_;
-    last_status_.external_captures = external_captures_;
+    const std::uint64_t cap_cnt = external_captures_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    last_status_.external_captures = cap_cnt;
   }
   return snap;
 }

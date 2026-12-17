@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+// ROS 2 headers
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
@@ -48,24 +49,22 @@
 
 #include "scan_slam/localizer/localizer_pipeline.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
 class LocalizerNode : public rclcpp_lifecycle::LifecycleNode {
-public:
-  explicit LocalizerNode(const rclcpp::NodeOptions & opts);
+ public:
+  explicit LocalizerNode(const rclcpp::NodeOptions& opts);
   ~LocalizerNode() override;
 
   // 生命周期回调
-  CallbackReturn on_configure(const rclcpp_lifecycle::State &) override;
-  CallbackReturn on_activate(const rclcpp_lifecycle::State &) override;
-  CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) override;
-  CallbackReturn on_cleanup(const rclcpp_lifecycle::State &) override;
-  CallbackReturn on_shutdown(const rclcpp_lifecycle::State &) override;
+  CallbackReturn on_configure(const rclcpp_lifecycle::State&) override;
+  CallbackReturn on_activate(const rclcpp_lifecycle::State&) override;
+  CallbackReturn on_deactivate(const rclcpp_lifecycle::State&) override;
+  CallbackReturn on_cleanup(const rclcpp_lifecycle::State&) override;
+  CallbackReturn on_shutdown(const rclcpp_lifecycle::State&) override;
 
-private:
-  struct OutputSnapshot
-  {
+ private:
+  struct OutputSnapshot {
     CoreOutput out;
     Pose2 map_to_odom;
     bool publish_tf{false};
@@ -96,9 +95,9 @@ private:
   };
 
   // 工具方法
-  static double quatToYaw(const geometry_msgs::msg::Quaternion & q);
-  static bool isValidMatcherName(const std::string & name);
-  Pose2 odomToPose(const nav_msgs::msg::Odometry & m) const;
+  static double quatToYaw(const geometry_msgs::msg::Quaternion& q);
+  static bool isValidMatcherName(const std::string& name);
+  Pose2 odomToPose(const nav_msgs::msg::Odometry& m) const;
   PipelineConfig buildPipelineConfigLocked() const;
   std::shared_ptr<LocalizerPipeline> getPipeline() const;
 
@@ -106,20 +105,19 @@ private:
   void declareParameters();
   bool readAndValidateParameters();
   rcl_interfaces::msg::SetParametersResult onSetParameters(
-    const std::vector<rclcpp::Parameter> & params);
+      const std::vector<rclcpp::Parameter>& params);
 
   // 资源统一清理（cleanup / shutdown / configure 失败回滚共用）
   void resetResources();
 
   // 统一建图与切图入口（委托 LocalizerPipeline 锁外构场与原子交换）
-  bool applyMap(
-    std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
-    const std::string & map_yaml_hint = "");
-  bool loadMapFromYaml(const std::string & yaml_path);
-  bool loadMapFromSsmap(const std::string & ssmap_path);
+  bool applyMap(std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
+                const std::string& map_yaml_hint = "");
+  bool loadMapFromYaml(const std::string& yaml_path);
+  bool loadMapFromSsmap(const std::string& ssmap_path);
 
   // Odom 查询：优先 TF2，回退 LocalizerPipeline 插值缓冲
-  bool lookupOdomAt(const rclcpp::Time & stamp, Pose2 & out, bool & stale);
+  bool lookupOdomAt(const rclcpp::Time& stamp, Pose2& out, bool& stale);
 
   // 回调
   void onMap(const nav_msgs::msg::OccupancyGrid::SharedPtr msg);
@@ -128,31 +126,23 @@ private:
   void onMapPath(const std_msgs::msg::String::SharedPtr msg);
   void onHypotheses(const geometry_msgs::msg::PoseArray::SharedPtr msg);
   void onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg);
-  void onSecondaryScan(
-    std::size_t idx, const sensor_msgs::msg::LaserScan::SharedPtr msg);
-  bool parseLaserScan(
-    const sensor_msgs::msg::LaserScan & msg,
-    bool populate_origins, Scan & out_scan, rclcpp::Time & out_stamp);
-  void onInitialPose(
-    const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);
-  void onGlobalRelocalize(
-    const std_srvs::srv::Trigger::Request::SharedPtr req,
-    std_srvs::srv::Trigger::Response::SharedPtr res);
-  void onSetFineMode(
-    const std_srvs::srv::SetBool::Request::SharedPtr req,
-    std_srvs::srv::SetBool::Response::SharedPtr res);
-  void onNoMotionUpdate(
-    const std_srvs::srv::Empty::Request::SharedPtr req,
-    std_srvs::srv::Empty::Response::SharedPtr res);
+  void onSecondaryScan(std::size_t idx, const sensor_msgs::msg::LaserScan::SharedPtr msg);
+  bool parseLaserScan(const sensor_msgs::msg::LaserScan& msg, bool populate_origins, Scan& out_scan,
+                      rclcpp::Time& out_stamp, bool require_tf = false);
+  void onInitialPose(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);
+  void onGlobalRelocalize(const std_srvs::srv::Trigger::Request::SharedPtr req,
+                          std_srvs::srv::Trigger::Response::SharedPtr res);
+  void onSetFineMode(const std_srvs::srv::SetBool::Request::SharedPtr req,
+                     std_srvs::srv::SetBool::Response::SharedPtr res);
+  void onNoMotionUpdate(const std_srvs::srv::Empty::Request::SharedPtr req,
+                        std_srvs::srv::Empty::Response::SharedPtr res);
   void onTfKeepaliveTimer();
   void onWatchdogTimer();
 
   // 构造快照并在锁外发布 TF / 位姿 / 诊断 / 假设
-  OutputSnapshot buildSnapshot(
-    const LocalizerPipeline & pipe,
-    const CoreOutput & out, bool odom_stale, double scan_ms = 0.0) const;
-  void publishOutputs(
-    const OutputSnapshot & snap, const rclcpp::Time & stamp);
+  OutputSnapshot buildSnapshot(const LocalizerPipeline& pipe, const CoreOutput& out,
+                               bool odom_stale, double scan_ms = 0.0) const;
+  void publishOutputs(const OutputSnapshot& snap, const rclcpp::Time& stamp);
 
   // ---------- 生命周期与并发 ----------
   std::atomic<bool> active_{false};
@@ -223,7 +213,7 @@ private:
   double tf_lookup_timeout_{0.05};
   int scan_subsample_{1};
   int min_scan_points_{10};
-  double range_max_{0.0};    // 0 = 用消息自带 range_max
+  double range_max_{0.0};  // 0 = 用消息自带 range_max
   double scan_self_crop_radius_{0.0};
   double scan_outlier_radius_{0.0};
   std::atomic<double> max_imu_dt_{0.5};
@@ -253,8 +243,7 @@ private:
   double imu_roll_{0.0};
   double imu_pitch_{0.0};
 
-  struct SecondaryScanCache
-  {
+  struct SecondaryScanCache {
     Scan scan;
     double stamp_s{0.0};
     bool valid{false};
@@ -269,15 +258,13 @@ private:
   rclcpp::TimerBase::SharedPtr autostart_timer_;
   rclcpp::TimerBase::SharedPtr tf_keepalive_timer_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;
-  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr
-    param_cb_handle_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
 
-  rclcpp_lifecycle::LifecyclePublisher<
-    geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_pub_;
-  rclcpp_lifecycle::LifecyclePublisher<
-    diagnostic_msgs::msg::DiagnosticArray>::SharedPtr status_pub_;
-  rclcpp_lifecycle::LifecyclePublisher<
-    geometry_msgs::msg::PoseArray>::SharedPtr hypotheses_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
+      pose_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
+      status_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseArray>::SharedPtr hypotheses_pub_;
 
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
@@ -285,14 +272,12 @@ private:
 
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr map_sub_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
-  std::vector<rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr>
-  secondary_scan_subs_;
+  std::vector<rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr> secondary_scan_subs_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr map_path_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr hyp_sub_;
-  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
-    initpose_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initpose_sub_;
 
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr global_srv_;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr fine_srv_;

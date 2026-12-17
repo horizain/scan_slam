@@ -12,23 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_slam/mapper/mapper_core.hpp"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
-
 #include <cstring>
 #include <limits>
 #include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
+#include "scan_slam/mapper/mapper_core.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
-GlobalMapSnapshot MapperCore::captureGlobalMapSnapshot() const
-{
+GlobalMapSnapshot MapperCore::captureGlobalMapSnapshot() const {
   GlobalMapSnapshot snap;
   snap.version = map_version_;
   snap.resolution = std::max(1e-3, cfg_.submap.resolution);
@@ -39,7 +35,7 @@ GlobalMapSnapshot MapperCore::captureGlobalMapSnapshot() const
   }
 
   snap.slices.reserve(finished_submaps_.size() + active_submaps_.size());
-  for (const auto & sm : finished_submaps_) {
+  for (const auto& sm : finished_submaps_) {
     if (!sm.grid || sm.grid->empty()) {
       continue;
     }
@@ -55,7 +51,7 @@ GlobalMapSnapshot MapperCore::captureGlobalMapSnapshot() const
     snap.slices.push_back(std::move(sl));
   }
   flushSecondarySubmapWriter();
-  for (const auto & sm : active_submaps_) {
+  for (const auto& sm : active_submaps_) {
     if (!sm.grid || sm.grid->empty()) {
       continue;
     }
@@ -73,12 +69,10 @@ GlobalMapSnapshot MapperCore::captureGlobalMapSnapshot() const
   return snap;
 }
 
-namespace
-{
+namespace {
 
-struct StitchedSubmapItem
-{
-  const std::uint8_t * p8{nullptr};
+struct StitchedSubmapItem {
+  const std::uint8_t* p8{nullptr};
   int sw{0};
   int sh{0};
   double s_ox{0.0};
@@ -92,34 +86,31 @@ struct StitchedSubmapItem
   bool is_frozen{false};
 };
 
-inline void fnv1a_mix(std::uint64_t & h, std::uint64_t v)
-{
+inline void fnv1a_mix(std::uint64_t& h, std::uint64_t v) {
   h ^= v;
   h *= 1099511628211ull;
 }
 
-inline std::uint64_t double_bits(double v)
-{
+inline std::uint64_t double_bits(double v) {
   std::uint64_t b = 0u;
   static_assert(sizeof(b) == sizeof(v), "double must be 64-bit");
   std::memcpy(&b, &v, sizeof(b));
   return b;
 }
 
-std::uint64_t compute_frozen_signature(const GlobalMapSnapshot & snap)
-{
+std::uint64_t compute_frozen_signature(const GlobalMapSnapshot& snap) {
   std::uint64_t h = 14695981039346656037ull;
   fnv1a_mix(h, double_bits(snap.resolution));
   fnv1a_mix(h, double_bits(snap.occ_thresh));
   fnv1a_mix(h, double_bits(snap.free_thresh));
   std::uint64_t frozen_cnt = 0u;
-  for (const auto & sl : snap.slices) {
+  for (const auto& sl : snap.slices) {
     if (!sl.immutable_grid || sl.width <= 0 || sl.height <= 0) {
       continue;
     }
     ++frozen_cnt;
-    fnv1a_mix(h, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
-      sl.immutable_grid.get())));
+    fnv1a_mix(
+        h, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sl.immutable_grid.get())));
     fnv1a_mix(h, static_cast<std::uint64_t>(sl.width));
     fnv1a_mix(h, static_cast<std::uint64_t>(sl.height));
     fnv1a_mix(h, double_bits(sl.sm_to_world.x));
@@ -130,11 +121,8 @@ std::uint64_t compute_frozen_signature(const GlobalMapSnapshot & snap)
   return (h == 0u) ? 1u : h;
 }
 
-void build_stitched_items(
-  const GlobalMapSnapshot & snap,
-  std::vector<StitchedSubmapItem> & items,
-  double & g_min_x, double & g_min_y, double & g_max_x, double & g_max_y)
-{
+void build_stitched_items(const GlobalMapSnapshot& snap, std::vector<StitchedSubmapItem>& items,
+                          double& g_min_x, double& g_min_y, double& g_max_x, double& g_max_y) {
   items.clear();
   items.reserve(snap.slices.size());
   g_min_x = std::numeric_limits<double>::infinity();
@@ -142,18 +130,16 @@ void build_stitched_items(
   g_max_x = -std::numeric_limits<double>::infinity();
   g_max_y = -std::numeric_limits<double>::infinity();
 
-  for (const auto & sl : snap.slices) {
+  for (const auto& sl : snap.slices) {
     const bool is_frozen = (sl.immutable_grid != nullptr);
-    const std::uint8_t * p8 = is_frozen ?
-      sl.immutable_grid->quantizedProbData().data() :
-      sl.copied_prob_u8.data();
-    const std::size_t expected =
-      static_cast<std::size_t>(std::max(0, sl.width)) *
-      static_cast<std::size_t>(std::max(0, sl.height));
+    const std::uint8_t* p8 =
+        is_frozen ? sl.immutable_grid->quantizedProbData().data() : sl.copied_prob_u8.data();
+    const std::size_t expected = static_cast<std::size_t>(std::max(0, sl.width)) *
+                                 static_cast<std::size_t>(std::max(0, sl.height));
     if (p8 == nullptr || expected == 0u) {
       continue;
     }
-    const Pose2 & sm_to_w = sl.sm_to_world;
+    const Pose2& sm_to_w = sl.sm_to_world;
     const Pose2 w_to_sm = sm_to_w.inverse();
     const double sx0 = sl.origin_x;
     const double sy0 = sl.origin_y;
@@ -193,24 +179,19 @@ void build_stitched_items(
   }
 }
 
-void accumulate_item_into_region(
-  const StitchedSubmapItem & it,
-  double ox, double oy, double res, double inv_res,
-  int reg_x0, int reg_y0, int reg_w, int reg_h,
-  const std::array<float, 256> & u8_to_lo,
-  float lo_occ,
-  std::vector<float> & sum_lo,
-  std::vector<float> & sum_w)
-{
+void accumulate_item_into_region(const StitchedSubmapItem& it, double ox, double oy, double res,
+                                 double inv_res, int reg_x0, int reg_y0, int reg_w, int reg_h,
+                                 const std::array<float, 256>& u8_to_lo, float lo_occ,
+                                 std::vector<float>& sum_lo, std::vector<float>& sum_w) {
   const int gy0 = std::max(reg_y0, static_cast<int>(std::floor((it.min_wy - oy) * inv_res)));
-  const int gy1 = std::min(
-    reg_y0 + reg_h - 1, static_cast<int>(std::ceil((it.max_wy - oy) * inv_res)));
+  const int gy1 =
+      std::min(reg_y0 + reg_h - 1, static_cast<int>(std::ceil((it.max_wy - oy) * inv_res)));
   if (gy0 > gy1) {
     return;
   }
   const int gx0 = std::max(reg_x0, static_cast<int>(std::floor((it.min_wx - ox) * inv_res)));
-  const int gx1 = std::min(
-    reg_x0 + reg_w - 1, static_cast<int>(std::ceil((it.max_wx - ox) * inv_res)));
+  const int gx1 =
+      std::min(reg_x0 + reg_w - 1, static_cast<int>(std::ceil((it.max_wx - ox) * inv_res)));
   if (gx0 > gx1) {
     return;
   }
@@ -243,19 +224,19 @@ void accumulate_item_into_region(
   const std::int64_t step_sx_fp = static_cast<std::int64_t>(std::llround(step_sx * kFpScale));
   const std::int64_t step_sy_fp = static_cast<std::int64_t>(std::llround(step_sy * kFpScale));
 
-  auto clip_axis = [](double v0, double dv, double hi, double & t_lo, double & t_hi) -> bool {
-      if (std::abs(dv) < 1e-12) {
-        return v0 >= 0.0 && v0 < hi;
-      }
-      double a = (0.0 - v0) / dv;
-      double b = (hi - v0) / dv;
-      if (a > b) {
-        std::swap(a, b);
-      }
-      t_lo = std::max(t_lo, a);
-      t_hi = std::min(t_hi, b);
-      return t_lo <= t_hi;
-    };
+  auto clip_axis = [](double v0, double dv, double hi, double& t_lo, double& t_hi) -> bool {
+    if (std::abs(dv) < 1e-12) {
+      return v0 >= 0.0 && v0 < hi;
+    }
+    double a = (0.0 - v0) / dv;
+    double b = (hi - v0) / dv;
+    if (a > b) {
+      std::swap(a, b);
+    }
+    t_lo = std::max(t_lo, a);
+    t_hi = std::min(t_hi, b);
+    return t_lo <= t_hi;
+  };
 
   const double wx0 = ox + (static_cast<double>(gx0) + 0.5) * res;
   const int gx_base_off = gx0 - reg_x0;
@@ -267,8 +248,7 @@ void accumulate_item_into_region(
     // 逐行解析裁剪旋转子图有效列区间，跳过 AABB 越界角区并消除内层每像素越界判断
     double t_lo = 0.0;
     double t_hi = static_cast<double>(n_cols - 1);
-    if (!clip_axis(sx0, step_sx, sw_d, t_lo, t_hi) ||
-      !clip_axis(sy0, step_sy, sh_d, t_lo, t_hi)) {
+    if (!clip_axis(sx0, step_sx, sw_d, t_lo, t_hi) || !clip_axis(sy0, step_sy, sh_d, t_lo, t_hi)) {
       continue;
     }
     int t_start = std::max(0, static_cast<int>(std::ceil(t_lo - 1e-9)));
@@ -280,12 +260,12 @@ void accumulate_item_into_region(
     const std::int64_t sx0_fp = static_cast<std::int64_t>(std::floor(sx0 * kFpScale));
     const std::int64_t sy0_fp = static_cast<std::int64_t>(std::floor(sy0 * kFpScale));
     auto fp_in_bounds = [&](int t) -> bool {
-        const int sx = static_cast<int>((sx0_fp + static_cast<std::int64_t>(t) * step_sx_fp) >>
-          kFpShift);
-        const int sy = static_cast<int>((sy0_fp + static_cast<std::int64_t>(t) * step_sy_fp) >>
-          kFpShift);
-        return static_cast<unsigned>(sx) < sw_u && static_cast<unsigned>(sy) < sh_u;
-      };
+      const int sx =
+          static_cast<int>((sx0_fp + static_cast<std::int64_t>(t) * step_sx_fp) >> kFpShift);
+      const int sy =
+          static_cast<int>((sy0_fp + static_cast<std::int64_t>(t) * step_sy_fp) >> kFpShift);
+      return static_cast<unsigned>(sx) < sw_u && static_cast<unsigned>(sy) < sh_u;
+    };
     while (t_start <= t_end && !fp_in_bounds(t_start)) {
       ++t_start;
     }
@@ -297,16 +277,16 @@ void accumulate_item_into_region(
     }
 
     const std::size_t local_row =
-      static_cast<std::size_t>(gy - reg_y0) * static_cast<std::size_t>(reg_w);
-    float * const lo_row = sum_lo.data() + local_row;
-    float * const w_row = sum_w.data() + local_row;
+        static_cast<std::size_t>(gy - reg_y0) * static_cast<std::size_t>(reg_w);
+    float* const lo_row = sum_lo.data() + local_row;
+    float* const w_row = sum_w.data() + local_row;
     std::int64_t sx_fp = sx0_fp + static_cast<std::int64_t>(t_start) * step_sx_fp;
     std::int64_t sy_fp = sy0_fp + static_cast<std::int64_t>(t_start) * step_sy_fp;
     for (int t = t_start; t <= t_end; ++t) {
       const int sx = static_cast<int>(sx_fp >> kFpShift);
       const int sy = static_cast<int>(sy_fp >> kFpShift);
       const std::uint8_t v =
-        it.p8[static_cast<std::size_t>(sy) * sw_sz + static_cast<std::size_t>(sx)];
+          it.p8[static_cast<std::size_t>(sy) * sw_sz + static_cast<std::size_t>(sx)];
       if (v != 255u) {
         const std::size_t col = static_cast<std::size_t>(gx_base_off + t);
         lo_row[col] += u8_to_wlo[v];
@@ -320,29 +300,23 @@ void accumulate_item_into_region(
 
 }  // namespace
 
-OccupancyGrid build_global_map_from_snapshot(const GlobalMapSnapshot & snap)
-{
+OccupancyGrid build_global_map_from_snapshot(const GlobalMapSnapshot& snap) {
   return MapperCore::buildGlobalMapFromSnapshot(snap, nullptr, nullptr);
 }
 
-OccupancyGrid build_global_map_from_snapshot(
-  const GlobalMapSnapshot & snap,
-  FrozenGlobalMapCache * frozen_cache,
-  bool * cache_hit_out)
-{
+OccupancyGrid build_global_map_from_snapshot(const GlobalMapSnapshot& snap,
+                                             FrozenGlobalMapCache* frozen_cache,
+                                             bool* cache_hit_out) {
   return MapperCore::buildGlobalMapFromSnapshot(snap, frozen_cache, cache_hit_out);
 }
 
-OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot & snap)
-{
+OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot& snap) {
   return buildGlobalMapFromSnapshot(snap, nullptr, nullptr);
 }
 
-OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
-  const GlobalMapSnapshot & snap,
-  FrozenGlobalMapCache * frozen_cache,
-  bool * cache_hit_out)
-{
+OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot& snap,
+                                                     FrozenGlobalMapCache* frozen_cache,
+                                                     bool* cache_hit_out) {
   const ScopedThreadName scoped_name("smap_mapbuild");
   if (cache_hit_out != nullptr) {
     *cache_hit_out = false;
@@ -380,9 +354,9 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
   u8_to_lo[255] = 0.0f;
 
   auto to_lo = [](double pr) {
-      const double c = std::clamp(pr, 1e-4, 1.0 - 1e-4);
-      return static_cast<float>(std::log(c / (1.0 - c)));
-    };
+    const double c = std::clamp(pr, 1e-4, 1.0 - 1e-4);
+    return static_cast<float>(std::log(c / (1.0 - c)));
+  };
   const float lo_occ = to_lo(snap.occ_thresh);
   const float lo_free = to_lo(snap.free_thresh);
 
@@ -394,7 +368,7 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
     double f_max_x = -std::numeric_limits<double>::infinity();
     double f_max_y = -std::numeric_limits<double>::infinity();
     std::size_t frozen_count = 0u;
-    for (const auto & it : items) {
+    for (const auto& it : items) {
       if (it.is_frozen) {
         ++frozen_count;
         f_min_x = std::min(f_min_x, it.min_wx);
@@ -413,12 +387,11 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
       const std::size_t f_cells = static_cast<std::size_t>(fw) * static_cast<std::size_t>(fh);
       if (f_cells <= kMaxCachedFrozenCells) {
         const std::uint64_t sig = compute_frozen_signature(snap);
-        const bool hit = (frozen_cache->signature == sig &&
-          frozen_cache->width == fw && frozen_cache->height == fh &&
-          frozen_cache->min_ix == f_min_ix && frozen_cache->min_iy == f_min_iy &&
-          frozen_cache->sum_lo.size() == f_cells &&
-          frozen_cache->sum_w.size() == f_cells &&
-          frozen_cache->cells.size() == f_cells);
+        const bool hit =
+            (frozen_cache->signature == sig && frozen_cache->width == fw &&
+             frozen_cache->height == fh && frozen_cache->min_ix == f_min_ix &&
+             frozen_cache->min_iy == f_min_iy && frozen_cache->sum_lo.size() == f_cells &&
+             frozen_cache->sum_w.size() == f_cells && frozen_cache->cells.size() == f_cells);
         if (cache_hit_out != nullptr) {
           *cache_hit_out = hit;
         }
@@ -436,11 +409,10 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
           frozen_cache->cells.assign(f_cells, static_cast<std::int8_t>(-1));
           const double f_ox = static_cast<double>(f_min_ix) * res;
           const double f_oy = static_cast<double>(f_min_iy) * res;
-          for (const auto & it : items) {
+          for (const auto& it : items) {
             if (it.is_frozen) {
-              accumulate_item_into_region(
-                it, f_ox, f_oy, res, inv_res, 0, 0, fw, fh,
-                u8_to_lo, lo_occ, frozen_cache->sum_lo, frozen_cache->sum_w);
+              accumulate_item_into_region(it, f_ox, f_oy, res, inv_res, 0, 0, fw, fh, u8_to_lo,
+                                          lo_occ, frozen_cache->sum_lo, frozen_cache->sum_w);
             }
           }
           for (std::size_t i = 0; i < f_cells; ++i) {
@@ -472,14 +444,11 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
           grid.cells.assign(n_cells, static_cast<std::int8_t>(-1));
           for (int fy = 0; fy < fh; ++fy) {
             const std::size_t dst_off =
-              static_cast<std::size_t>(dy_f + fy) * static_cast<std::size_t>(W) +
-              static_cast<std::size_t>(dx_f);
-            const std::size_t src_off =
-              static_cast<std::size_t>(fy) * static_cast<std::size_t>(fw);
-            std::copy_n(
-              frozen_cache->cells.begin() + static_cast<std::ptrdiff_t>(src_off),
-              fw,
-              grid.cells.begin() + static_cast<std::ptrdiff_t>(dst_off));
+                static_cast<std::size_t>(dy_f + fy) * static_cast<std::size_t>(W) +
+                static_cast<std::size_t>(dx_f);
+            const std::size_t src_off = static_cast<std::size_t>(fy) * static_cast<std::size_t>(fw);
+            std::copy_n(frozen_cache->cells.begin() + static_cast<std::ptrdiff_t>(src_off), fw,
+                        grid.cells.begin() + static_cast<std::ptrdiff_t>(dst_off));
           }
         }
 
@@ -487,18 +456,18 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
         int act_y0 = H;
         int act_x1 = -1;
         int act_y1 = -1;
-        for (const auto & it : items) {
+        for (const auto& it : items) {
           if (it.is_frozen) {
             continue;
           }
-          act_x0 = std::min(
-            act_x0, std::max(0, static_cast<int>(std::floor((it.min_wx - ox) * inv_res))));
-          act_y0 = std::min(
-            act_y0, std::max(0, static_cast<int>(std::floor((it.min_wy - oy) * inv_res))));
+          act_x0 = std::min(act_x0,
+                            std::max(0, static_cast<int>(std::floor((it.min_wx - ox) * inv_res))));
+          act_y0 = std::min(act_y0,
+                            std::max(0, static_cast<int>(std::floor((it.min_wy - oy) * inv_res))));
           act_x1 = std::max(
-            act_x1, std::min(W - 1, static_cast<int>(std::ceil((it.max_wx - ox) * inv_res))));
+              act_x1, std::min(W - 1, static_cast<int>(std::ceil((it.max_wx - ox) * inv_res))));
           act_y1 = std::max(
-            act_y1, std::min(H - 1, static_cast<int>(std::ceil((it.max_wy - oy) * inv_res))));
+              act_y1, std::min(H - 1, static_cast<int>(std::ceil((it.max_wy - oy) * inv_res))));
         }
         if (act_x0 <= act_x1 && act_y0 <= act_y1) {
           const int rw = act_x1 - act_x0 + 1;
@@ -516,36 +485,30 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
             const int ov_w = ov_x1 - ov_x0 + 1;
             for (int gy = ov_y0; gy <= ov_y1; ++gy) {
               const std::size_t f_off =
-                static_cast<std::size_t>(gy - dy_f) * static_cast<std::size_t>(fw) +
-                static_cast<std::size_t>(ov_x0 - dx_f);
+                  static_cast<std::size_t>(gy - dy_f) * static_cast<std::size_t>(fw) +
+                  static_cast<std::size_t>(ov_x0 - dx_f);
               const std::size_t r_off =
-                static_cast<std::size_t>(gy - act_y0) * static_cast<std::size_t>(rw) +
-                static_cast<std::size_t>(ov_x0 - act_x0);
-              std::copy_n(
-                frozen_cache->sum_lo.begin() + static_cast<std::ptrdiff_t>(f_off),
-                ov_w,
-                roi_lo.begin() + static_cast<std::ptrdiff_t>(r_off));
-              std::copy_n(
-                frozen_cache->sum_w.begin() + static_cast<std::ptrdiff_t>(f_off),
-                ov_w,
-                roi_w.begin() + static_cast<std::ptrdiff_t>(r_off));
+                  static_cast<std::size_t>(gy - act_y0) * static_cast<std::size_t>(rw) +
+                  static_cast<std::size_t>(ov_x0 - act_x0);
+              std::copy_n(frozen_cache->sum_lo.begin() + static_cast<std::ptrdiff_t>(f_off), ov_w,
+                          roi_lo.begin() + static_cast<std::ptrdiff_t>(r_off));
+              std::copy_n(frozen_cache->sum_w.begin() + static_cast<std::ptrdiff_t>(f_off), ov_w,
+                          roi_w.begin() + static_cast<std::ptrdiff_t>(r_off));
             }
           }
 
-          for (const auto & it : items) {
+          for (const auto& it : items) {
             if (!it.is_frozen) {
-              accumulate_item_into_region(
-                it, ox, oy, res, inv_res, act_x0, act_y0, rw, rh,
-                u8_to_lo, lo_occ, roi_lo, roi_w);
+              accumulate_item_into_region(it, ox, oy, res, inv_res, act_x0, act_y0, rw, rh,
+                                          u8_to_lo, lo_occ, roi_lo, roi_w);
             }
           }
 
           for (int ry = 0; ry < rh; ++ry) {
             const std::size_t g_row =
-              static_cast<std::size_t>(act_y0 + ry) * static_cast<std::size_t>(W) +
-              static_cast<std::size_t>(act_x0);
-            const std::size_t r_row =
-              static_cast<std::size_t>(ry) * static_cast<std::size_t>(rw);
+                static_cast<std::size_t>(act_y0 + ry) * static_cast<std::size_t>(W) +
+                static_cast<std::size_t>(act_x0);
+            const std::size_t r_row = static_cast<std::size_t>(ry) * static_cast<std::size_t>(rw);
             for (int rx = 0; rx < rw; ++rx) {
               const std::size_t ridx = r_row + static_cast<std::size_t>(rx);
               if (roi_w[ridx] <= 0.0f) {
@@ -581,27 +544,24 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
   // 按行条带流式累加 Log-Odds，避免高分辨率大图一次性分配 W*H*(4+2) 字节瞬时内存峰值
   constexpr int kStripRows = 128;
   const int strip_h_max = std::min(H, kStripRows);
-  const std::size_t strip_cap =
-    static_cast<std::size_t>(W) * static_cast<std::size_t>(strip_h_max);
+  const std::size_t strip_cap = static_cast<std::size_t>(W) * static_cast<std::size_t>(strip_h_max);
   std::vector<float> sum_lo(strip_cap, 0.0f);
   std::vector<float> sum_w(strip_cap, 0.0f);
 
   for (int strip_y0 = 0; strip_y0 < H; strip_y0 += kStripRows) {
     const int strip_y1 = std::min(H - 1, strip_y0 + kStripRows - 1);
     const int strip_h = strip_y1 - strip_y0 + 1;
-    const std::size_t strip_cells =
-      static_cast<std::size_t>(strip_h) * static_cast<std::size_t>(W);
+    const std::size_t strip_cells = static_cast<std::size_t>(strip_h) * static_cast<std::size_t>(W);
     std::fill_n(sum_lo.begin(), strip_cells, 0.0f);
     std::fill_n(sum_w.begin(), strip_cells, 0.0f);
 
-    for (const auto & it : items) {
-      accumulate_item_into_region(
-        it, ox, oy, res, inv_res, 0, strip_y0, W, strip_h,
-        u8_to_lo, lo_occ, sum_lo, sum_w);
+    for (const auto& it : items) {
+      accumulate_item_into_region(it, ox, oy, res, inv_res, 0, strip_y0, W, strip_h, u8_to_lo,
+                                  lo_occ, sum_lo, sum_w);
     }
 
     const std::size_t global_offset =
-      static_cast<std::size_t>(strip_y0) * static_cast<std::size_t>(W);
+        static_cast<std::size_t>(strip_y0) * static_cast<std::size_t>(W);
     for (std::size_t i = 0; i < strip_cells; ++i) {
       if (sum_w[i] <= 0.0f) {
         continue;
@@ -617,8 +577,7 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(
   return grid;
 }
 
-OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
-{
+OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const {
   const ScopedThreadName scoped_name("smap_mapbuild");
   if (keyframes_.empty() && finished_submaps_.empty()) {
     return OccupancyGrid{};
@@ -643,8 +602,8 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
     }
     ScanFilterConfig reproj_filter;
     reproj_filter.max_grazing_angle_deg = cfg_.reproj_grazing_angle_deg;
-    const bool use_grazing = (cfg_.reproj_grazing_angle_deg > 10.0 &&
-      cfg_.reproj_grazing_angle_deg < 89.5);
+    const bool use_grazing =
+        (cfg_.reproj_grazing_angle_deg > 10.0 && cfg_.reproj_grazing_angle_deg < 89.5);
     SubmapGrid global_grid(-1, Pose2{}, reproj_cfg);
     double min_wx = std::numeric_limits<double>::infinity();
     double min_wy = std::numeric_limits<double>::infinity();
@@ -652,19 +611,19 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
     double max_wy = -std::numeric_limits<double>::infinity();
     bool any_valid_ray = false;
     const double max_r2 = reproj_cfg.max_ray_range * reproj_cfg.max_ray_range;
-    for (const auto & kf : keyframes_) {
+    for (const auto& kf : keyframes_) {
       const Pose2 p = graph_.nodePose(kf.id);
       const double c = std::cos(p.theta);
       const double s = std::sin(p.theta);
       const std::size_t n_pts = kf.scan.pointCount();
       bool kf_has_ray = false;
       for (std::size_t i = 0; i < n_pts; ++i) {
-        const double lx = kf.scan.use_float_fallback ?
-          static_cast<double>(kf.scan.xy_f32[2u * i]) :
-          static_cast<double>(kf.scan.xy_mm[2u * i]) * 1e-3;
-        const double ly = kf.scan.use_float_fallback ?
-          static_cast<double>(kf.scan.xy_f32[2u * i + 1u]) :
-          static_cast<double>(kf.scan.xy_mm[2u * i + 1u]) * 1e-3;
+        const double lx = kf.scan.use_float_fallback
+                              ? static_cast<double>(kf.scan.xy_f32[2u * i])
+                              : static_cast<double>(kf.scan.xy_mm[2u * i]) * 1e-3;
+        const double ly = kf.scan.use_float_fallback
+                              ? static_cast<double>(kf.scan.xy_f32[2u * i + 1u])
+                              : static_cast<double>(kf.scan.xy_mm[2u * i + 1u]) * 1e-3;
         if (!std::isfinite(lx) || !std::isfinite(ly)) {
           continue;
         }
@@ -691,10 +650,11 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
     if (any_valid_ray) {
       global_grid.reserveBounds(min_wx, min_wy, max_wx, max_wy);
     }
-    for (const auto & kf : keyframes_) {
+    for (const auto& kf : keyframes_) {
       const Scan kf_scan = kf.scan.toScan();
-      const Scan filtered = (use_grazing && kf_scan.points.size() >= 32u) ?
-        filter_scan(kf_scan, reproj_filter) : kf_scan;
+      const Scan filtered = (use_grazing && kf_scan.points.size() >= 32u)
+                                ? filter_scan(kf_scan, reproj_filter)
+                                : kf_scan;
       global_grid.insertScan(graph_.nodePose(kf.id), filtered);
     }
     return global_grid.toOccupancyGrid();
@@ -702,8 +662,7 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
   return buildGlobalMapFromSnapshot(captureGlobalMapSnapshot());
 }
 
-double MapperCore::alignToDominantWallAxis()
-{
+double MapperCore::alignToDominantWallAxis() {
   if (keyframes_.empty() || graph_.numNodes() == 0u) {
     return 0.0;
   }
@@ -715,7 +674,7 @@ double MapperCore::alignToDominantWallAxis()
   int total_chords = 0;
   const std::size_t kf_step = std::max<std::size_t>(1u, keyframes_.size() / 200u);
   for (std::size_t ki = 0; ki < keyframes_.size(); ki += kf_step) {
-    const auto & kf = keyframes_[ki];
+    const auto& kf = keyframes_[ki];
     const Scan kf_scan = kf.scan.toScan();
     const std::size_t n = kf_scan.points.size();
     if (n < 16u) {
@@ -726,8 +685,8 @@ double MapperCore::alignToDominantWallAxis()
     const double s = std::sin(p.theta);
     const std::size_t stride = std::max<std::size_t>(1u, n / 180u);
     for (std::size_t i = 0; i + stride < n; i += stride) {
-      const Vec2 & a = kf_scan.points[i];
-      const Vec2 & b = kf_scan.points[i + stride];
+      const Vec2& a = kf_scan.points[i];
+      const Vec2& b = kf_scan.points[i + stride];
       const double dxb = b.x() - a.x();
       const double dyb = b.y() - a.y();
       const double len = std::hypot(dxb, dyb);
@@ -755,11 +714,9 @@ double MapperCore::alignToDominantWallAxis()
   int best_bin = 0;
   double best_val = -1.0;
   for (int i = 0; i < kBins; ++i) {
-    const auto at = [&](int idx) {
-        return hist[static_cast<std::size_t>((idx + kBins) % kBins)];
-      };
-    const double v = (at(i - 2) + 4.0 * at(i - 1) + 6.0 * at(i) +
-      4.0 * at(i + 1) + at(i + 2)) / 16.0;
+    const auto at = [&](int idx) { return hist[static_cast<std::size_t>((idx + kBins) % kBins)]; };
+    const double v =
+        (at(i - 2) + 4.0 * at(i - 1) + 6.0 * at(i) + 4.0 * at(i + 1) + at(i + 2)) / 16.0;
     smooth[static_cast<std::size_t>(i)] = v;
     sum += v;
     if (v > best_val) {
@@ -775,10 +732,11 @@ double MapperCore::alignToDominantWallAxis()
   const double y1 = smooth[static_cast<std::size_t>(best_bin)];
   const double y2 = smooth[static_cast<std::size_t>((best_bin + 1) % kBins)];
   const double denom = (y0 - 2.0 * y1 + y2);
-  const double delta = (std::abs(denom) > 1e-9) ?
-    std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5) : 0.0;
-  const double dom_ang = ((static_cast<double>(best_bin) + 0.5 + delta) /
-    static_cast<double>(kBins)) * kHalfPi - kQuarterPi;
+  const double delta =
+      (std::abs(denom) > 1e-9) ? std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5) : 0.0;
+  const double dom_ang =
+      ((static_cast<double>(best_bin) + 0.5 + delta) / static_cast<double>(kBins)) * kHalfPi -
+      kQuarterPi;
   const double rot_rad = -dom_ang;
   if (std::abs(rot_rad) < 0.0035) {
     return 0.0;
@@ -792,13 +750,14 @@ double MapperCore::alignToDominantWallAxis()
   current_pose_ = rot * current_pose_;
   last_kf_pose_ = rot * last_kf_pose_;
   local_smoother_.rebaseFromGraph(graph_);
+  online_calib_.break_continuity();
+  rebuildSubmapSpatialHash();
   ++map_version_;
   return rot_rad;
 }
 
-bool MapperCore::saveMapYaml(
-  const std::string & base_path, std::string & err, bool force_auto_align)
-{
+bool MapperCore::saveMapYaml(const std::string& base_path, std::string& err,
+                             bool force_auto_align) {
   optimizeGraph();
   if (cfg_.enable_map_auto_align || force_auto_align) {
     (void)alignToDominantWallAxis();
@@ -811,16 +770,11 @@ bool MapperCore::saveMapYaml(
   return save_map_yaml(grid, base_path, err);
 }
 
-
-OccupancyGrid MapperCore::buildRoiPatchMap(
-  double min_x, double max_x, double min_y, double max_y,
-  double resolution_m, double margin_m) const
-{
+OccupancyGrid MapperCore::buildRoiPatchMap(double min_x, double max_x, double min_y, double max_y,
+                                           double resolution_m, double margin_m) const {
   const ScopedThreadName scoped_name("smap_patch");
   if (keyframes_.empty() || !std::isfinite(min_x) || !std::isfinite(max_x) ||
-    !std::isfinite(min_y) || !std::isfinite(max_y) ||
-    max_x <= min_x || max_y <= min_y)
-  {
+      !std::isfinite(min_y) || !std::isfinite(max_y) || max_x <= min_x || max_y <= min_y) {
     return OccupancyGrid{};
   }
   const double res = std::clamp(resolution_m, 0.01, 0.10);
@@ -837,11 +791,10 @@ OccupancyGrid MapperCore::buildRoiPatchMap(
   const double reach = std::max(2.0, std::min(pcfg.max_ray_range, 16.0));
   SubmapGrid fine_sm(-2, Pose2{}, pcfg);
   int inserted = 0;
-  for (const auto & kf : keyframes_) {
+  for (const auto& kf : keyframes_) {
     const Pose2 p = graph_.nodePose(kf.id);
-    if (p.x < roi_x0 - reach || p.x > roi_x1 + reach ||
-      p.y < roi_y0 - reach || p.y > roi_y1 + reach)
-    {
+    if (p.x < roi_x0 - reach || p.x > roi_x1 + reach || p.y < roi_y0 - reach ||
+        p.y > roi_y1 + reach) {
       continue;
     }
     fine_sm.insertScan(p, kf.scan.toScan());
@@ -856,13 +809,14 @@ OccupancyGrid MapperCore::buildRoiPatchMap(
     return OccupancyGrid{};
   }
   const int ix0 = std::clamp(
-    static_cast<int>(std::floor((roi_x0 - full.origin_x) / full.resolution)), 0, full.width - 1);
+      static_cast<int>(std::floor((roi_x0 - full.origin_x) / full.resolution)), 0, full.width - 1);
   const int ix1 = std::clamp(
-    static_cast<int>(std::ceil((roi_x1 - full.origin_x) / full.resolution)), ix0 + 1, full.width);
+      static_cast<int>(std::ceil((roi_x1 - full.origin_x) / full.resolution)), ix0 + 1, full.width);
   const int iy0 = std::clamp(
-    static_cast<int>(std::floor((roi_y0 - full.origin_y) / full.resolution)), 0, full.height - 1);
-  const int iy1 = std::clamp(
-    static_cast<int>(std::ceil((roi_y1 - full.origin_y) / full.resolution)), iy0 + 1, full.height);
+      static_cast<int>(std::floor((roi_y0 - full.origin_y) / full.resolution)), 0, full.height - 1);
+  const int iy1 =
+      std::clamp(static_cast<int>(std::ceil((roi_y1 - full.origin_y) / full.resolution)), iy0 + 1,
+                 full.height);
 
   OccupancyGrid patch;
   patch.resolution = full.resolution;
@@ -870,29 +824,26 @@ OccupancyGrid MapperCore::buildRoiPatchMap(
   patch.height = iy1 - iy0;
   patch.origin_x = full.origin_x + static_cast<double>(ix0) * full.resolution;
   patch.origin_y = full.origin_y + static_cast<double>(iy0) * full.resolution;
-  patch.cells.assign(
-    static_cast<std::size_t>(patch.width) * static_cast<std::size_t>(patch.height), -1);
+  patch.cells.assign(static_cast<std::size_t>(patch.width) * static_cast<std::size_t>(patch.height),
+                     -1);
   for (int y = 0; y < patch.height; ++y) {
     const int sy = iy0 + y;
     for (int x = 0; x < patch.width; ++x) {
       const int sx = ix0 + x;
       patch.cells[static_cast<std::size_t>(y) * static_cast<std::size_t>(patch.width) +
-        static_cast<std::size_t>(x)] =
-        full.cells[static_cast<std::size_t>(sy) * static_cast<std::size_t>(full.width) +
-        static_cast<std::size_t>(sx)];
+                  static_cast<std::size_t>(x)] =
+          full.cells[static_cast<std::size_t>(sy) * static_cast<std::size_t>(full.width) +
+                     static_cast<std::size_t>(sx)];
     }
   }
   return patch;
 }
 
-bool MapperCore::saveRoiPatchMapYaml(
-  const std::string & base_path,
-  double min_x, double max_x, double min_y, double max_y,
-  double resolution_m, std::string & err, double margin_m)
-{
+bool MapperCore::saveRoiPatchMapYaml(const std::string& base_path, double min_x, double max_x,
+                                     double min_y, double max_y, double resolution_m,
+                                     std::string& err, double margin_m) {
   optimizeGraph();
-  const OccupancyGrid patch = buildRoiPatchMap(
-    min_x, max_x, min_y, max_y, resolution_m, margin_m);
+  const OccupancyGrid patch = buildRoiPatchMap(min_x, max_x, min_y, max_y, resolution_m, margin_m);
   if (patch.width <= 0 || patch.height <= 0) {
     err = "MapperCore::saveRoiPatchMapYaml: empty ROI patch map";
     return false;

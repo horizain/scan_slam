@@ -34,36 +34,29 @@
 
 #include "scan_slam/matching/matchers.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
 class SubmapAtlas;
 
 // 使用 SubmapAtlas 的子图级 HBST BEV 索引执行 O(log M) 全局候选召回与物理门控验证
-GlobalResult try_atlas_bev_relocalize(
-  const SubmapAtlas & atlas,
-  const MapField & field,
-  const Scan & scan,
-  double max_time_ms = 80.0,
-  int top_k = 5);
+GlobalResult try_atlas_bev_relocalize(const SubmapAtlas& atlas, const MapField& field,
+                                      const Scan& scan, double max_time_ms = 80.0, int top_k = 5);
 
-struct GlobalWorkerConfig
-{
+struct GlobalWorkerConfig {
   int beams_subsample{3};
-  double ang_step{0.0};            // <=0 表示按有效射程 p90 与 σ 自动推导
+  double ang_step{0.0};  // <=0 表示按有效射程 p90 与 σ 自动推导
   int n_hypotheses{8};
-  double max_time_ms{220.0};       // 墙钟熔断预算 (ms)，<=0 表示不限
-  bool enable_bev_recall{true};    // 开启旋转不变 BEV 描述子 Top-K 快速召回（未命中无缝回退全图 B&B）
+  double max_time_ms{220.0};  // 墙钟熔断预算 (ms)，<=0 表示不限
+  bool enable_bev_recall{true};  // 开启旋转不变 BEV 描述子 Top-K 快速召回（未命中无缝回退全图 B&B）
   // 单帧冷启动默认跳过子图 HBST BEV（单帧稀疏特征与多帧子图分布差异大），直走 MapBevIndex
   bool enable_atlas_bev_single_scan{false};
   int bev_top_k{6};
-  std::vector<int> cpu_affinity;   // Linux 绑核列表（例如 RK3399 可设 {5} 或 {2, 3}）
-  int nice_value{10};              // Linux 调度 nice 降权值（越大优先级越低，0 表示不调整）
+  std::vector<int> cpu_affinity;  // Linux 绑核列表（例如 RK3399 可设 {5} 或 {2, 3}）
+  int nice_value{10};  // Linux 调度 nice 降权值（越大优先级越低，0 表示不调整）
   std::string thread_name{"sloc_global"};  // OS 线程名（Linux 最长 15 字符）
 };
 
-struct GlobalWorkerResult
-{
+struct GlobalWorkerResult {
   std::uint64_t request_id{0};
   double stamp_s{0.0};
   double elapsed_ms{0.0};
@@ -72,43 +65,46 @@ struct GlobalWorkerResult
 };
 
 class AsyncGlobalWorker {
-public:
+ public:
   explicit AsyncGlobalWorker(GlobalWorkerConfig cfg = {});
   ~AsyncGlobalWorker();
 
-  AsyncGlobalWorker(const AsyncGlobalWorker &) = delete;
-  AsyncGlobalWorker & operator=(const AsyncGlobalWorker &) = delete;
+  AsyncGlobalWorker(const AsyncGlobalWorker&) = delete;
+  AsyncGlobalWorker& operator=(const AsyncGlobalWorker&) = delete;
 
   // 实时线程调用：提交全局重定位请求（若前一待处理槽尚未开始，直接覆盖防积压；
   // max_time_ms_override >= 0 时仅对本次任务覆写墙钟预算，用于超时退避重试）
-  std::uint64_t submit(
-    double stamp_s, std::shared_ptr<const MapField> field, Scan scan,
-    double max_time_ms_override = -1.0,
-    std::shared_ptr<const SubmapAtlas> atlas = nullptr);
+  std::uint64_t submit(double stamp_s, std::shared_ptr<const MapField> field, Scan scan,
+                       double max_time_ms_override = -1.0,
+                       std::shared_ptr<const SubmapAtlas> atlas = nullptr);
 
   // 实时线程调用：非阻塞拉取最新完成的重定位结果
-  bool poll_result(GlobalWorkerResult & out);
+  bool poll_result(GlobalWorkerResult& out);
 
   // 同步等待下一份结果（供测试或阻塞式恢复调用）
-  bool wait_result(GlobalWorkerResult & out, int timeout_ms = 5000);
+  bool wait_result(GlobalWorkerResult& out, int timeout_ms = 5000);
 
   // 动态更新参数（下一次搜索生效）
-  void update_config(const GlobalWorkerConfig & cfg);
+  void update_config(const GlobalWorkerConfig& cfg);
 
   // 递增代际号并丢弃待执行及已完成但尚未消费的结果（切图/重设位姿/重入 GLOBAL 时防陈旧污染）
   void invalidate();
 
-  bool is_busy() const {return busy_.load(std::memory_order_acquire);}
-  std::uint64_t dropped_count() const {return dropped_.load(std::memory_order_acquire);}
-  std::uint64_t completed_count() const {return completed_.load(std::memory_order_acquire);}
-  double last_cpu_ms() const
-  {
+  bool is_busy() const {
+    return busy_.load(std::memory_order_acquire);
+  }
+  std::uint64_t dropped_count() const {
+    return dropped_.load(std::memory_order_acquire);
+  }
+  std::uint64_t completed_count() const {
+    return completed_.load(std::memory_order_acquire);
+  }
+  double last_cpu_ms() const {
     return static_cast<double>(last_cpu_us_.load(std::memory_order_acquire)) * 1e-3;
   }
 
-private:
-  struct Job
-  {
+ private:
+  struct Job {
     std::uint64_t request_id{0};
     std::uint64_t epoch{0};
     double stamp_s{0.0};
@@ -127,6 +123,7 @@ private:
   GlobalWorkerConfig cfg_;
   bool stop_{false};
   bool isolation_dirty_{false};
+  bool bev_cache_dirty_{false};
   bool has_pending_{false};
   bool running_{false};
   Job pending_job_{};
@@ -134,7 +131,7 @@ private:
   GlobalWorkerResult latest_result_{};
   std::uint64_t next_id_{1};
   std::uint64_t epoch_{0};
-  const MapField * cached_bev_field_{nullptr};
+  const MapField* cached_bev_field_{nullptr};
   MapBevIndex cached_bev_index_{};
 
   std::atomic<bool> busy_{false};

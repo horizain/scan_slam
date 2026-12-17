@@ -14,7 +14,6 @@
 
 #include "scan_slam/mapper/mapper_core.hpp"
 
-
 #ifdef __unix__
 #include <fcntl.h>
 #include <unistd.h>
@@ -30,42 +29,35 @@
 #include <string>
 #include <utility>
 #include <vector>
+
 #include "scan_slam/common/ssmap_checksum.hpp"
 #include "scan_slam/common/ssmap_rle.hpp"
 #include "scan_slam/map/ssmap_session_commit.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
-namespace
-{
+namespace {
 
 constexpr char kSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
-constexpr std::uint32_t kSsmapVersion = 3u;
+constexpr std::uint32_t kSsmapVersion = 4u;
 
-template<typename T>
-bool write_pod(std::ostream & os, const T & v, std::uint32_t & crc)
-{
+template <typename T>
+bool write_pod(std::ostream& os, const T& v, std::uint32_t& crc) {
   crc = ssmap_fnv1a(crc, &v, sizeof(T));
-  return static_cast<bool>(os.write(reinterpret_cast<const char *>(&v), sizeof(T)));
+  return static_cast<bool>(os.write(reinterpret_cast<const char*>(&v), sizeof(T)));
 }
 
-template<typename T>
-bool read_pod(std::istream & is, T & v, std::uint32_t & crc)
-{
-  if (!is.read(reinterpret_cast<char *>(&v), sizeof(T))) {
+template <typename T>
+bool read_pod(std::istream& is, T& v, std::uint32_t& crc) {
+  if (!is.read(reinterpret_cast<char*>(&v), sizeof(T))) {
     return false;
   }
   crc = ssmap_fnv1a(crc, &v, sizeof(T));
   return true;
 }
 
-
-bool write_session_durable_atomic(
-  const std::string & path,
-  const std::string & payload,
-  std::string & err)
-{
+bool write_session_durable_atomic(const std::string& path, const std::string& payload,
+                                  std::string& err) {
   namespace fs = std::filesystem;
   const fs::path dst(path);
   const fs::path tmp = dst.string() + ".tmp";
@@ -76,7 +68,7 @@ bool write_session_durable_atomic(
     err = "MapperCore::saveSession: cannot open temp file for writing";
     return false;
   }
-  const char * ptr = payload.data();
+  const char* ptr = payload.data();
   std::size_t remaining = payload.size();
   while (remaining > 0u) {
     const ssize_t n = ::write(fd, ptr, remaining);
@@ -129,7 +121,9 @@ bool write_session_durable_atomic(
           fs::copy_file(dst, staging, ec);
         }
       }
-      if (!ec) {fs::rename(staging, bak, ec);}
+      if (!ec) {
+        fs::rename(staging, bak, ec);
+      }
       if (ec) {
         fs::remove(staging, ec);
         fs::remove(tmp, ec);
@@ -159,23 +153,22 @@ bool write_session_durable_atomic(
 
 }  // namespace
 
-bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
-{
+bool MapperCore::saveSession(const std::string& ssmap_path, std::string& err) {
   if (ssmap_path.empty()) {
     err = "MapperCore::saveSession: empty path";
     return false;
   }
   optimizeGraph();
 
-  std::vector<const SubmapRecord *> all_sms;
+  std::vector<const SubmapRecord*> all_sms;
   all_sms.reserve(finished_submaps_.size() + active_submaps_.size());
-  for (const auto & sm : finished_submaps_) {
+  for (const auto& sm : finished_submaps_) {
     if (sm.grid && !sm.grid->empty()) {
       all_sms.push_back(&sm);
     }
   }
   flushSecondarySubmapWriter();
-  for (const auto & sm : active_submaps_) {
+  for (const auto& sm : active_submaps_) {
     if (sm.grid && !sm.grid->empty()) {
       all_sms.push_back(&sm);
     }
@@ -198,44 +191,48 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
   const std::uint32_t n_edges = static_cast<std::uint32_t>(graph_.numEdges());
   const std::uint32_t n_sms = static_cast<std::uint32_t>(all_sms.size());
 
-  bool ok = write_pod(ofs, ver, crc) &&
-    write_pod(ofs, res, crc) &&
-    write_pod(ofs, next_sm_id, crc) &&
-    write_pod(ofs, n_nodes, crc) &&
-    write_pod(ofs, n_edges, crc) &&
-    write_pod(ofs, n_sms, crc);
+  bool ok = write_pod(ofs, ver, crc) && write_pod(ofs, res, crc) &&
+            write_pod(ofs, next_sm_id, crc) && write_pod(ofs, n_nodes, crc) &&
+            write_pod(ofs, n_edges, crc) && write_pod(ofs, n_sms, crc);
 
   for (std::uint32_t i = 0; i < n_nodes && ok; ++i) {
     const Pose2 p = graph_.nodePose(static_cast<int>(i));
     const std::uint8_t fixed = graph_.isNodeFixed(static_cast<int>(i)) ? 1u : 0u;
-    ok = write_pod(ofs, p.x, crc) &&
-      write_pod(ofs, p.y, crc) &&
-      write_pod(ofs, p.theta, crc) &&
-      write_pod(ofs, fixed, crc);
+    ok = write_pod(ofs, p.x, crc) && write_pod(ofs, p.y, crc) && write_pod(ofs, p.theta, crc) &&
+         write_pod(ofs, fixed, crc);
   }
 
-  for (const auto & e : graph_.edges()) {
-    if (!ok) {break;}
+  for (const auto& e : graph_.edges()) {
+    if (!ok) {
+      break;
+    }
     const std::int32_t fid = e.from_id;
     const std::int32_t tid = e.to_id;
     const std::uint8_t is_loop = e.is_loop_closure ? 1u : 0u;
-    ok = write_pod(ofs, fid, crc) &&
-      write_pod(ofs, tid, crc) &&
-      write_pod(ofs, e.measurement.x, crc) &&
-      write_pod(ofs, e.measurement.y, crc) &&
-      write_pod(ofs, e.measurement.theta, crc);
+    ok = write_pod(ofs, fid, crc) && write_pod(ofs, tid, crc) &&
+         write_pod(ofs, e.measurement.x, crc) && write_pod(ofs, e.measurement.y, crc) &&
+         write_pod(ofs, e.measurement.theta, crc);
     for (int r = 0; r < 3 && ok; ++r) {
       for (int c = 0; c < 3 && ok; ++c) {
         const double v = e.information(r, c);
         ok = write_pod(ofs, v, crc);
       }
     }
-    ok = ok && write_pod(ofs, is_loop, crc);
+    const std::uint8_t kind_u8 = static_cast<std::uint8_t>(e.kind);
+    const std::uint8_t mfc_u8 = e.multi_frame_confirmed ? 1u : 0u;
+    const std::uint8_t streak_u8 = e.gnc_reject_streak;
+    const std::uint8_t dormant_u8 = e.gnc_dormant ? 1u : 0u;
+    ok = ok && write_pod(ofs, is_loop, crc) && write_pod(ofs, kind_u8, crc) &&
+         write_pod(ofs, mfc_u8, crc) && write_pod(ofs, streak_u8, crc) &&
+         write_pod(ofs, dormant_u8, crc) && write_pod(ofs, e.odom_forward_m, crc) &&
+         write_pod(ofs, e.imu_dt_s, crc);
   }
 
-  for (const SubmapRecord * sm : all_sms) {
-    if (!ok) {break;}
-    const SubmapGrid & sg = *sm->grid;
+  for (const SubmapRecord* sm : all_sms) {
+    if (!ok) {
+      break;
+    }
+    const SubmapGrid& sg = *sm->grid;
     const std::int32_t sid = sm->id;
     const std::int32_t akf = sm->anchor_kf_id;
     const std::int32_t w = sg.width();
@@ -244,33 +241,27 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
     const double ox = sg.originX();
     const double oy = sg.originY();
     const double sres = sg.resolution();
-    const auto & p8 = sg.quantizedProbData();
-    ok = write_pod(ofs, sid, crc) &&
-      write_pod(ofs, akf, crc) &&
-      write_pod(ofs, w, crc) &&
-      write_pod(ofs, h, crc) &&
-      write_pod(ofs, ni, crc) &&
-      write_pod(ofs, sm->anchor_pose_at_creation.x, crc) &&
-      write_pod(ofs, sm->anchor_pose_at_creation.y, crc) &&
-      write_pod(ofs, sm->anchor_pose_at_creation.theta, crc) &&
-      write_pod(ofs, ox, crc) &&
-      write_pod(ofs, oy, crc) &&
-      write_pod(ofs, sres, crc);
+    const auto& p8 = sg.quantizedProbData();
+    ok = write_pod(ofs, sid, crc) && write_pod(ofs, akf, crc) && write_pod(ofs, w, crc) &&
+         write_pod(ofs, h, crc) && write_pod(ofs, ni, crc) &&
+         write_pod(ofs, sm->anchor_pose_at_creation.x, crc) &&
+         write_pod(ofs, sm->anchor_pose_at_creation.y, crc) &&
+         write_pod(ofs, sm->anchor_pose_at_creation.theta, crc) && write_pod(ofs, ox, crc) &&
+         write_pod(ofs, oy, crc) && write_pod(ofs, sres, crc);
     if (ok && !p8.empty()) {
       const auto p8_enc = rle_encode_bytes(p8.data(), p8.size());
       const std::uint32_t p8_enc_len = static_cast<std::uint32_t>(p8_enc.size());
       ok = write_pod(ofs, p8_enc_len, crc);
       if (ok && p8_enc_len > 0u) {
         crc = ssmap_fnv1a(crc, p8_enc.data(), p8_enc.size());
-        ok = static_cast<bool>(
-          ofs.write(reinterpret_cast<const char *>(p8_enc.data()),
-            static_cast<std::streamsize>(p8_enc.size())));
+        ok = static_cast<bool>(ofs.write(reinterpret_cast<const char*>(p8_enc.data()),
+                                         static_cast<std::streamsize>(p8_enc.size())));
       }
     }
     if (ok) {
       std::vector<std::int8_t> tsdf_buf;
-      const auto & qtsdf = sg.quantizedTsdfData();
-      const std::vector<std::int8_t> * tsdf_ptr = &qtsdf;
+      const auto& qtsdf = sg.quantizedTsdfData();
+      const std::vector<std::int8_t>* tsdf_ptr = &qtsdf;
       if (qtsdf.empty() && !sg.empty()) {
         auto comp = sg.createCompressedCopy();
         if (comp && !comp->quantizedTsdfData().empty()) {
@@ -283,20 +274,19 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
       ok = write_pod(ofs, trunc_m, crc) && write_pod(ofs, tsdf_len, crc);
       if (ok && tsdf_len > 0u) {
         const auto tsdf_enc = rle_encode_bytes(
-          reinterpret_cast<const std::uint8_t *>(tsdf_ptr->data()), tsdf_ptr->size());
+            reinterpret_cast<const std::uint8_t*>(tsdf_ptr->data()), tsdf_ptr->size());
         const std::uint32_t tsdf_enc_len = static_cast<std::uint32_t>(tsdf_enc.size());
         ok = write_pod(ofs, tsdf_enc_len, crc);
         if (ok && tsdf_enc_len > 0u) {
           crc = ssmap_fnv1a(crc, tsdf_enc.data(), tsdf_enc.size());
-          ok = static_cast<bool>(
-            ofs.write(reinterpret_cast<const char *>(tsdf_enc.data()),
-              static_cast<std::streamsize>(tsdf_enc.size())));
+          ok = static_cast<bool>(ofs.write(reinterpret_cast<const char*>(tsdf_enc.data()),
+                                           static_cast<std::streamsize>(tsdf_enc.size())));
         }
       }
     }
   }
 
-  ok = ok && static_cast<bool>(ofs.write(reinterpret_cast<const char *>(&crc), sizeof(crc)));
+  ok = ok && static_cast<bool>(ofs.write(reinterpret_cast<const char*>(&crc), sizeof(crc)));
   if (!ok || !ofs.good()) {
     err = "MapperCore::saveSession: serialization failed";
     return false;
@@ -304,12 +294,8 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
   return write_session_durable_atomic(ssmap_path, ofs.str(), err);
 }
 
-bool MapperCore::loadSession(
-  const std::string & ssmap_path,
-  std::string & err,
-  const Pose2 & resume_pose_hint,
-  bool has_resume_hint)
-{
+bool MapperCore::loadSession(const std::string& ssmap_path, std::string& err,
+                             const Pose2& resume_pose_hint, bool has_resume_hint) {
   if (loadSessionSingleFile(ssmap_path, err, resume_pose_hint, has_resume_hint)) {
     last_load_used_backup_ = false;
     err.clear();
@@ -329,12 +315,8 @@ bool MapperCore::loadSession(
   return false;
 }
 
-bool MapperCore::loadSessionSingleFile(
-  const std::string & ssmap_path,
-  std::string & err,
-  const Pose2 & resume_pose_hint,
-  bool has_resume_hint)
-{
+bool MapperCore::loadSessionSingleFile(const std::string& ssmap_path, std::string& err,
+                                       const Pose2& resume_pose_hint, bool has_resume_hint) {
   std::ifstream ifs(ssmap_path, std::ios::binary);
   if (!ifs) {
     err = "MapperCore::loadSession: cannot open file";
@@ -358,13 +340,15 @@ bool MapperCore::loadSessionSingleFile(
   std::uint32_t n_nodes = 0u;
   std::uint32_t n_edges = 0u;
   std::uint32_t n_sms = 0u;
-  if (!read_pod(ifs, ver, crc) || ver < 1u || ver > kSsmapVersion ||
-    !read_pod(ifs, res, crc) || res <= 0.0 ||
-    !read_pod(ifs, next_sm_id, crc) ||
-    !read_pod(ifs, n_nodes, crc) || n_nodes == 0u ||
-    !read_pod(ifs, n_edges, crc) ||
-    !read_pod(ifs, n_sms, crc) || n_sms == 0u)
-  {
+  constexpr std::uint32_t kMaxNodes = 1000000u;
+  constexpr std::uint32_t kMaxEdges = 5000000u;
+  constexpr std::uint32_t kMaxSubmaps = 100000u;
+  constexpr std::int32_t kMaxGridDim = 65536;
+  if (!read_pod(ifs, ver, crc) || ver < 1u || ver > kSsmapVersion || !read_pod(ifs, res, crc) ||
+      !std::isfinite(res) || res <= 0.0 || !read_pod(ifs, next_sm_id, crc) ||
+      !read_pod(ifs, n_nodes, crc) || n_nodes == 0u || n_nodes > kMaxNodes ||
+      !read_pod(ifs, n_edges, crc) || n_edges > kMaxEdges || !read_pod(ifs, n_sms, crc) ||
+      n_sms == 0u || n_sms > kMaxSubmaps) {
     err = "MapperCore::loadSession: invalid header fields";
     return false;
   }
@@ -373,10 +357,10 @@ bool MapperCore::loadSessionSingleFile(
   for (std::uint32_t i = 0; i < n_nodes; ++i) {
     double x = 0.0, y = 0.0, th = 0.0;
     std::uint8_t fixed = 0u;
-    if (!read_pod(ifs, x, crc) || !read_pod(ifs, y, crc) ||
-      !read_pod(ifs, th, crc) || !read_pod(ifs, fixed, crc))
-    {
-      err = "MapperCore::loadSession: truncated node data";
+    if (!read_pod(ifs, x, crc) || !read_pod(ifs, y, crc) || !read_pod(ifs, th, crc) ||
+        !read_pod(ifs, fixed, crc) || !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(th)) {
+      err = "MapperCore::loadSession: truncated or non-finite node data";
       return false;
     }
     loaded_graph.addNode(Pose2{x, y, th}, fixed != 0u);
@@ -387,11 +371,12 @@ bool MapperCore::loadSessionSingleFile(
     PoseEdge2D e;
     std::uint8_t is_loop = 0u;
     if (!read_pod(ifs, fid, crc) || !read_pod(ifs, tid, crc) ||
-      !read_pod(ifs, e.measurement.x, crc) ||
-      !read_pod(ifs, e.measurement.y, crc) ||
-      !read_pod(ifs, e.measurement.theta, crc))
-    {
-      err = "MapperCore::loadSession: truncated edge data";
+        !read_pod(ifs, e.measurement.x, crc) || !read_pod(ifs, e.measurement.y, crc) ||
+        !read_pod(ifs, e.measurement.theta, crc) || fid < 0 || tid < 0 || fid == tid ||
+        static_cast<std::uint32_t>(fid) >= n_nodes || static_cast<std::uint32_t>(tid) >= n_nodes ||
+        !std::isfinite(e.measurement.x) || !std::isfinite(e.measurement.y) ||
+        !std::isfinite(e.measurement.theta)) {
+      err = "MapperCore::loadSession: invalid or truncated edge data";
       return false;
     }
     e.from_id = fid;
@@ -399,8 +384,8 @@ bool MapperCore::loadSessionSingleFile(
     for (int r = 0; r < 3; ++r) {
       for (int c = 0; c < 3; ++c) {
         double v = 0.0;
-        if (!read_pod(ifs, v, crc)) {
-          err = "MapperCore::loadSession: truncated edge info";
+        if (!read_pod(ifs, v, crc) || !std::isfinite(v)) {
+          err = "MapperCore::loadSession: invalid or truncated edge info";
           return false;
         }
         e.information(r, c) = v;
@@ -411,6 +396,24 @@ bool MapperCore::loadSessionSingleFile(
       return false;
     }
     e.is_loop_closure = (is_loop != 0u);
+    if (ver >= 4u) {
+      std::uint8_t kind_u8 = 0u, mfc_u8 = 0u, streak_u8 = 0u, dormant_u8 = 0u;
+      double odom_fwd = 0.0, imu_dt = 0.0;
+      if (!read_pod(ifs, kind_u8, crc) || !read_pod(ifs, mfc_u8, crc) ||
+          !read_pod(ifs, streak_u8, crc) || !read_pod(ifs, dormant_u8, crc) ||
+          !read_pod(ifs, odom_fwd, crc) || !read_pod(ifs, imu_dt, crc) ||
+          kind_u8 > static_cast<std::uint8_t>(PoseEdgeKind::kImuYaw) || !std::isfinite(odom_fwd) ||
+          !std::isfinite(imu_dt)) {
+        err = "MapperCore::loadSession: invalid or truncated v4 edge metadata";
+        return false;
+      }
+      e.kind = static_cast<PoseEdgeKind>(kind_u8);
+      e.multi_frame_confirmed = (mfc_u8 != 0u);
+      e.gnc_reject_streak = streak_u8;
+      e.gnc_dormant = (dormant_u8 != 0u);
+      e.odom_forward_m = odom_fwd;
+      e.imu_dt_s = imu_dt;
+    }
     loaded_graph.addEdge(e);
   }
 
@@ -420,27 +423,35 @@ bool MapperCore::loadSessionSingleFile(
     std::int32_t sid = 0, akf = 0, w = 0, h = 0, ni = 0;
     Pose2 ap{};
     double ox = 0.0, oy = 0.0, sres = 0.05;
-    if (!read_pod(ifs, sid, crc) || !read_pod(ifs, akf, crc) ||
-      !read_pod(ifs, w, crc) || !read_pod(ifs, h, crc) ||
-      !read_pod(ifs, ni, crc) ||
-      !read_pod(ifs, ap.x, crc) || !read_pod(ifs, ap.y, crc) ||
-      !read_pod(ifs, ap.theta, crc) ||
-      !read_pod(ifs, ox, crc) || !read_pod(ifs, oy, crc) ||
-      !read_pod(ifs, sres, crc) || w <= 0 || h <= 0 || sres <= 0.0)
-    {
-      err = "MapperCore::loadSession: truncated submap header";
+    if (!read_pod(ifs, sid, crc) || !read_pod(ifs, akf, crc) || !read_pod(ifs, w, crc) ||
+        !read_pod(ifs, h, crc) || !read_pod(ifs, ni, crc) || !read_pod(ifs, ap.x, crc) ||
+        !read_pod(ifs, ap.y, crc) || !read_pod(ifs, ap.theta, crc) || !read_pod(ifs, ox, crc) ||
+        !read_pod(ifs, oy, crc) || !read_pod(ifs, sres, crc) || sid < 0 || ni < 0 || akf < 0 ||
+        static_cast<std::uint32_t>(akf) >= n_nodes || w <= 0 || h <= 0 || w > kMaxGridDim ||
+        h > kMaxGridDim || !std::isfinite(sres) || sres <= 0.0 || !std::isfinite(ox) ||
+        !std::isfinite(oy) || !std::isfinite(ap.x) || !std::isfinite(ap.y) ||
+        !std::isfinite(ap.theta)) {
+      err = "MapperCore::loadSession: invalid or truncated submap header";
       return false;
     }
-    const std::size_t n_bytes = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    constexpr std::uint64_t kMaxSubmapCells = 64ull * 1024ull * 1024ull;
+    const std::uint64_t n_cells_u64 = static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h);
+    if (n_cells_u64 == 0u || n_cells_u64 > kMaxSubmapCells) {
+      err = "MapperCore::loadSession: submap grid too large";
+      return false;
+    }
+    const std::size_t n_bytes = static_cast<std::size_t>(n_cells_u64);
+    const std::size_t max_rle_bytes = n_bytes * 2u + 16u;
     std::vector<std::uint8_t> p8(n_bytes);
     if (ver >= 3u) {
       std::uint32_t p8_enc_len = 0u;
-      if (!read_pod(ifs, p8_enc_len, crc) || p8_enc_len == 0u) {
+      if (!read_pod(ifs, p8_enc_len, crc) || p8_enc_len == 0u ||
+          static_cast<std::size_t>(p8_enc_len) > max_rle_bytes) {
         err = "MapperCore::loadSession: invalid v3 rle header";
         return false;
       }
       std::vector<std::uint8_t> p8_enc(p8_enc_len);
-      if (!ifs.read(reinterpret_cast<char *>(p8_enc.data()), p8_enc_len)) {
+      if (!ifs.read(reinterpret_cast<char*>(p8_enc.data()), p8_enc_len)) {
         err = "MapperCore::loadSession: truncated v3 rle payload";
         return false;
       }
@@ -450,7 +461,7 @@ bool MapperCore::loadSessionSingleFile(
         return false;
       }
     } else {
-      if (!ifs.read(reinterpret_cast<char *>(p8.data()), static_cast<std::streamsize>(n_bytes))) {
+      if (!ifs.read(reinterpret_cast<char*>(p8.data()), static_cast<std::streamsize>(n_bytes))) {
         err = "MapperCore::loadSession: truncated submap payload";
         return false;
       }
@@ -462,20 +473,21 @@ bool MapperCore::loadSessionSingleFile(
     if (ver >= 2u) {
       std::uint32_t tsdf_len = 0u;
       if (!read_pod(ifs, tsdf_trunc_m, crc) || !read_pod(ifs, tsdf_len, crc) ||
-        (tsdf_len != 0u && tsdf_len != n_bytes))
-      {
+          !std::isfinite(tsdf_trunc_m) || tsdf_trunc_m <= 0.0 ||
+          (tsdf_len != 0u && tsdf_len != n_bytes)) {
         err = "MapperCore::loadSession: invalid tsdf header";
         return false;
       }
       if (tsdf_len > 0u) {
         if (ver >= 3u) {
           std::uint32_t tsdf_enc_len = 0u;
-          if (!read_pod(ifs, tsdf_enc_len, crc) || tsdf_enc_len == 0u) {
+          if (!read_pod(ifs, tsdf_enc_len, crc) || tsdf_enc_len == 0u ||
+              static_cast<std::size_t>(tsdf_enc_len) > max_rle_bytes) {
             err = "MapperCore::loadSession: invalid v3 tsdf rle header";
             return false;
           }
           std::vector<std::uint8_t> tsdf_enc(tsdf_enc_len);
-          if (!ifs.read(reinterpret_cast<char *>(tsdf_enc.data()), tsdf_enc_len)) {
+          if (!ifs.read(reinterpret_cast<char*>(tsdf_enc.data()), tsdf_enc_len)) {
             err = "MapperCore::loadSession: truncated v3 tsdf rle payload";
             return false;
           }
@@ -489,10 +501,8 @@ bool MapperCore::loadSessionSingleFile(
           std::memcpy(tsdf_i8.data(), tsdf_u8.data(), tsdf_len);
         } else {
           tsdf_i8.resize(tsdf_len);
-          if (!ifs.read(
-              reinterpret_cast<char *>(tsdf_i8.data()),
-              static_cast<std::streamsize>(tsdf_len)))
-          {
+          if (!ifs.read(reinterpret_cast<char*>(tsdf_i8.data()),
+                        static_cast<std::streamsize>(tsdf_len))) {
             err = "MapperCore::loadSession: truncated v2 tsdf payload";
             return false;
           }
@@ -508,20 +518,18 @@ bool MapperCore::loadSessionSingleFile(
     rec.id = sid;
     rec.anchor_kf_id = akf;
     rec.anchor_pose_at_creation = ap;
-    rec.grid = SubmapGrid::fromCompressed(
-      sid, ap, sc, w, h, ox, oy, ni,
-      std::move(p8), std::move(tsdf_i8), static_cast<float>(tsdf_trunc_m));
+    rec.grid = SubmapGrid::fromCompressed(sid, ap, sc, w, h, ox, oy, ni, std::move(p8),
+                                          std::move(tsdf_i8), static_cast<float>(tsdf_trunc_m));
     if (!cfg_.async_loop_closure) {
-      rec.field = rec.grid->freezeToMapField(
-        cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
+      rec.field = rec.grid->freezeToMapField(cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
+    } else {
+      rec.freeze_pending = true;
     }
     loaded_sms.push_back(std::move(rec));
   }
 
   std::uint32_t stored_crc = 0u;
-  if (!ifs.read(reinterpret_cast<char *>(&stored_crc), sizeof(stored_crc)) ||
-    stored_crc != crc)
-  {
+  if (!ifs.read(reinterpret_cast<char*>(&stored_crc), sizeof(stored_crc)) || stored_crc != crc) {
     err = "MapperCore::loadSession: checksum mismatch";
     return false;
   }
@@ -530,8 +538,12 @@ bool MapperCore::loadSessionSingleFile(
   cfg_.submap.resolution = res;
   graph_ = std::move(loaded_graph);
   finished_submaps_ = std::move(loaded_sms);
-  next_submap_id_ = std::max(next_sm_id, static_cast<int>(finished_submaps_.size()));
-  for (const auto & sm : finished_submaps_) {
+  int max_sid = -1;
+  for (const auto& sm : finished_submaps_) {
+    max_sid = std::max(max_sid, sm.id);
+  }
+  next_submap_id_ = std::max({next_sm_id, max_sid + 1, static_cast<int>(finished_submaps_.size())});
+  for (const auto& sm : finished_submaps_) {
     if (sm.field && sm.field->valid()) {
       field_lru_order_.push_back(sm.id);
     }
@@ -539,9 +551,8 @@ bool MapperCore::loadSessionSingleFile(
   enforceLoopFieldLru();
   rebuildSubmapSpatialHash();
 
-  current_pose_ = has_resume_hint ?
-    resume_pose_hint :
-    graph_.nodePose(static_cast<int>(graph_.numNodes() - 1u));
+  current_pose_ = has_resume_hint ? resume_pose_hint
+                                  : graph_.nodePose(static_cast<int>(graph_.numNodes() - 1u));
   last_kf_pose_ = current_pose_;
   initialized_ = true;
   resuming_session_ = true;
@@ -549,12 +560,9 @@ bool MapperCore::loadSessionSingleFile(
   return true;
 }
 
-int MapperCore::mergeSessionSubmap(
-  const SubmapGrid & world_session_grid,
-  double blend_alpha,
-  const SubmapGrid::LifelongMergeOptions & opt,
-  bool * guard_tripped_out)
-{
+int MapperCore::mergeSessionSubmap(const SubmapGrid& world_session_grid, double blend_alpha,
+                                   const SubmapGrid::LifelongMergeOptions& opt,
+                                   bool* guard_tripped_out) {
   if (guard_tripped_out != nullptr) {
     *guard_tripped_out = false;
   }
@@ -570,10 +578,9 @@ int MapperCore::mergeSessionSubmap(
   const double wr = 0.5 * std::hypot(wx_max - wx_min, wy_max - wy_min);
 
   int updated_count = 0;
-  for (auto & sm : finished_submaps_) {
+  for (auto& sm : finished_submaps_) {
     if (!sm.grid || sm.grid->empty() || sm.anchor_kf_id < 0 ||
-      static_cast<std::size_t>(sm.anchor_kf_id) >= graph_.numNodes())
-    {
+        static_cast<std::size_t>(sm.anchor_kf_id) >= graph_.numNodes()) {
       continue;
     }
     const Pose2 sm_to_w = graph_.nodePose(sm.anchor_kf_id) * sm.anchor_pose_at_creation.inverse();
@@ -582,16 +589,15 @@ int MapperCore::mergeSessionSubmap(
     const double sn = std::sin(sm_to_w.theta);
     const double scx = sm_to_w.x + cs * c_local.x() - sn * c_local.y();
     const double scy = sm_to_w.y + sn * c_local.x() + cs * c_local.y();
-    const double sr = 0.5 * std::hypot(
-      sm.grid->width() * sm.grid->resolution(),
-      sm.grid->height() * sm.grid->resolution());
+    const double sr = 0.5 * std::hypot(sm.grid->width() * sm.grid->resolution(),
+                                       sm.grid->height() * sm.grid->resolution());
     if (std::hypot(scx - wcx, scy - wcy) > sr + wr + 0.5) {
       continue;
     }
     bool changed = false;
     bool tripped = false;
-    auto merged = sm.grid->mergeWorldGridAndCompress(
-      sm_to_w, world_session_grid, blend_alpha, &changed, opt, &tripped);
+    auto merged = sm.grid->mergeWorldGridAndCompress(sm_to_w, world_session_grid, blend_alpha,
+                                                     &changed, opt, &tripped);
     if (tripped && guard_tripped_out != nullptr) {
       *guard_tripped_out = true;
     }
@@ -607,13 +613,12 @@ int MapperCore::mergeSessionSubmap(
   return updated_count;
 }
 
-bool MapperCore::replaceFinishedSubmapGrid(
-  int submap_id, std::shared_ptr<const SubmapGrid> new_grid)
-{
+bool MapperCore::replaceFinishedSubmapGrid(int submap_id,
+                                           std::shared_ptr<const SubmapGrid> new_grid) {
   if (!new_grid || new_grid->empty()) {
     return false;
   }
-  for (auto & sm : finished_submaps_) {
+  for (auto& sm : finished_submaps_) {
     if (sm.id == submap_id) {
       sm.grid = new_grid->createCompressedCopy();
       sm.field.reset();
@@ -624,8 +629,7 @@ bool MapperCore::replaceFinishedSubmapGrid(
   return false;
 }
 
-bool MapperCore::removeLoopEdgeAndReoptimize(std::size_t edge_index)
-{
+bool MapperCore::removeLoopEdgeAndReoptimize(std::size_t edge_index) {
   if (edge_index >= graph_.numEdges()) {
     return false;
   }
@@ -641,14 +645,10 @@ bool MapperCore::removeLoopEdgeAndReoptimize(std::size_t edge_index)
 }
 
 bool commit_ssmap_lifelong_patches(
-  const std::string & in_ssmap_path,
-  const std::string & out_ssmap_path,
-  const std::vector<std::pair<int, std::shared_ptr<const SubmapGrid>>> & dirty_submaps,
-  const SubmapGrid * session_submap,
-  double blend_alpha,
-  const SubmapGrid::LifelongMergeOptions & opt,
-  std::string & err)
-{
+    const std::string& in_ssmap_path, const std::string& out_ssmap_path,
+    const std::vector<std::pair<int, std::shared_ptr<const SubmapGrid>>>& dirty_submaps,
+    const SubmapGrid* session_submap, double blend_alpha,
+    const SubmapGrid::LifelongMergeOptions& opt, std::string& err) {
   MapperConfig mcfg;
   mcfg.async_loop_closure = false;
   MapperCore mapper(mcfg);
@@ -656,7 +656,7 @@ bool commit_ssmap_lifelong_patches(
     return false;
   }
   int total_updated = 0;
-  for (const auto & item : dirty_submaps) {
+  for (const auto& item : dirty_submaps) {
     if (item.second && mapper.replaceFinishedSubmapGrid(item.first, item.second)) {
       ++total_updated;
     }

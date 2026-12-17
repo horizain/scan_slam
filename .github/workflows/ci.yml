@@ -59,6 +59,7 @@ jobs:
           PYTHONPATH=. python3 -B test/test_bag_to_slocds.py -v
           PYTHONPATH=. python3 -B test/test_scan_slam_ctl.py -v
           PYTHONPATH=. python3 -B test/test_config_consistency.py -v
+          PYTHONPATH=. python3 -B test/test_gate_contracts.py -v
           PYTHONPATH=. python3 -B test/test_architecture_deps.py -v
 
   core-asan-ubsan:
@@ -106,7 +107,7 @@ jobs:
           cmake --build /tmp/sloc_tsan -j"$(nproc)"
           TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
             setarch "$(uname -m)" -R ctest --test-dir /tmp/sloc_tsan \
-            -R "test_async_global_worker|test_blackbox_recorder|test_odom_sync_buffer|test_localizer_core|test_map_io|test_mapper_pipeline" \
+            -R "test_async_global_worker|test_blackbox_recorder|test_odom_sync_buffer|test_localizer_core|test_map_io|test_mapper_pipeline|test_gate_regressions" \
             --output-on-failure
 
   aarch64-cross-compile:

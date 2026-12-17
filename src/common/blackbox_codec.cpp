@@ -12,21 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_slam/common/blackbox_recorder.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <utility>
 
+#include "scan_slam/common/blackbox_recorder.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/version.hpp"
 
-namespace sloc
-{
-namespace
-{
+namespace sloc {
+namespace {
 
 constexpr char kMagic[8] = {'S', 'L', 'O', 'C', 'B', 'B', '0', '3'};
 constexpr std::uint32_t kFormatVersion = 3u;
@@ -52,9 +49,8 @@ constexpr std::uint16_t kDiagExtraGyroBiasSat = 1u << 5;
 constexpr std::uint16_t kDiagExtraGlobalTimeoutLost = 1u << 6;
 
 // 标准 IEEE 802.3 CRC32（逐字节无查表依赖，零静态初始化竞争）
-std::uint32_t compute_crc32(const void * data, std::size_t len)
-{
-  const auto * bytes = static_cast<const std::uint8_t *>(data);
+std::uint32_t compute_crc32(const void* data, std::size_t len) {
+  const auto* bytes = static_cast<const std::uint8_t*>(data);
   std::uint32_t crc = 0xFFFFFFFFu;
   for (std::size_t i = 0; i < len; ++i) {
     crc ^= bytes[i];
@@ -66,88 +62,100 @@ std::uint32_t compute_crc32(const void * data, std::size_t len)
   return ~crc;
 }
 
-class BinaryWriter
-{
-public:
+class BinaryWriter {
+ public:
   std::vector<std::uint8_t> buf;
 
-  template<typename T>
-  void pod(const T & val)
-  {
-    const auto * p = reinterpret_cast<const std::uint8_t *>(&val);
+  template <typename T>
+  void pod(const T& val) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&val);
     buf.insert(buf.end(), p, p + sizeof(T));
   }
 
-  void bytes(const void * data, std::size_t len)
-  {
-    if (len == 0u) {return;}
-    const auto * p = static_cast<const std::uint8_t *>(data);
+  void bytes(const void* data, std::size_t len) {
+    if (len == 0u) {
+      return;
+    }
+    const auto* p = static_cast<const std::uint8_t*>(data);
     buf.insert(buf.end(), p, p + len);
   }
 
-  void str16(const std::string & s, std::uint16_t max_len = kMaxMetaStrLen)
-  {
-    const std::uint16_t n = static_cast<std::uint16_t>(
-      std::min<std::size_t>(s.size(), max_len));
+  void str16(const std::string& s, std::uint16_t max_len = kMaxMetaStrLen) {
+    const std::uint16_t n = static_cast<std::uint16_t>(std::min<std::size_t>(s.size(), max_len));
     pod(n);
     bytes(s.data(), n);
   }
 };
 
-class BinaryReader
-{
-public:
-  const std::uint8_t * data{nullptr};
+class BinaryReader {
+ public:
+  const std::uint8_t* data{nullptr};
   std::size_t size{0};
   std::size_t pos{0};
 
-  template<typename T>
-  bool pod(T & val)
-  {
-    if (pos + sizeof(T) > size) {return false;}
+  template <typename T>
+  bool pod(T& val) {
+    if (pos + sizeof(T) > size) {
+      return false;
+    }
     std::memcpy(&val, data + pos, sizeof(T));
     pos += sizeof(T);
     return true;
   }
 
-  bool bytes(void * out, std::size_t len)
-  {
-    if (pos + len > size) {return false;}
-    if (len > 0u) {std::memcpy(out, data + pos, len);}
+  bool bytes(void* out, std::size_t len) {
+    if (pos + len > size) {
+      return false;
+    }
+    if (len > 0u) {
+      std::memcpy(out, data + pos, len);
+    }
     pos += len;
     return true;
   }
 
-  bool str16(std::string & out, std::uint16_t max_len = kMaxMetaStrLen)
-  {
+  bool str16(std::string& out, std::uint16_t max_len = kMaxMetaStrLen) {
     std::uint16_t n = 0;
-    if (!pod(n) || n > max_len || pos + n > size) {return false;}
-    out.assign(reinterpret_cast<const char *>(data + pos), n);
+    if (!pod(n) || n > max_len || pos + n > size) {
+      return false;
+    }
+    out.assign(reinterpret_cast<const char*>(data + pos), n);
     pos += n;
     return true;
   }
 };
 
-double json_safe(double v)
-{
+double json_safe(double v) {
   return std::isfinite(v) ? v : 0.0;
 }
 
-std::uint16_t pack_diag_extra(const FrameDiagnostics & d)
-{
+std::uint16_t pack_diag_extra(const FrameDiagnostics& d) {
   std::uint16_t bits = 0u;
-  if (d.odom_jump) {bits |= kDiagExtraOdomJump;}
-  if (d.odom_jump_fallback) {bits |= kDiagExtraOdomJumpFallback;}
-  if (d.kidnap_triggered) {bits |= kDiagExtraKidnap;}
-  if (d.ekf_solve_failed) {bits |= kDiagExtraEkfSolveFail;}
-  if (d.ekf_update_clamped) {bits |= kDiagExtraEkfClamp;}
-  if (d.gyro_bias_saturated) {bits |= kDiagExtraGyroBiasSat;}
-  if (d.global_timeout_lost) {bits |= kDiagExtraGlobalTimeoutLost;}
+  if (d.odom_jump) {
+    bits |= kDiagExtraOdomJump;
+  }
+  if (d.odom_jump_fallback) {
+    bits |= kDiagExtraOdomJumpFallback;
+  }
+  if (d.kidnap_triggered) {
+    bits |= kDiagExtraKidnap;
+  }
+  if (d.ekf_solve_failed) {
+    bits |= kDiagExtraEkfSolveFail;
+  }
+  if (d.ekf_update_clamped) {
+    bits |= kDiagExtraEkfClamp;
+  }
+  if (d.gyro_bias_saturated) {
+    bits |= kDiagExtraGyroBiasSat;
+  }
+  if (d.global_timeout_lost) {
+    bits |= kDiagExtraGlobalTimeoutLost;
+  }
   return bits;
 }
 
-void unpack_diag_extra(std::uint16_t bits, FrameDiagnostics & d)
-{
+void unpack_diag_extra(std::uint16_t bits, FrameDiagnostics& d) {
   d.odom_jump = (bits & kDiagExtraOdomJump) != 0u;
   d.odom_jump_fallback = (bits & kDiagExtraOdomJumpFallback) != 0u;
   d.kidnap_triggered = (bits & kDiagExtraKidnap) != 0u;
@@ -157,14 +165,11 @@ void unpack_diag_extra(std::uint16_t bits, FrameDiagnostics & d)
   d.global_timeout_lost = (bits & kDiagExtraGlobalTimeoutLost) != 0u;
 }
 
-
-float safe_f32(double v)
-{
+float safe_f32(double v) {
   return std::isfinite(v) ? static_cast<float>(v) : 0.0f;
 }
 
-void write_proc_entry(BinaryWriter & w, const gov::ExternalProcEntry & e)
-{
+void write_proc_entry(BinaryWriter& w, const gov::ExternalProcEntry& e) {
   const std::int32_t pid = static_cast<std::int32_t>(e.pid);
   const std::int32_t tid = static_cast<std::int32_t>(e.tid);
   const float cpu = safe_f32(e.cpu_pct);
@@ -179,16 +184,14 @@ void write_proc_entry(BinaryWriter & w, const gov::ExternalProcEntry & e)
   w.str16(e.cmdline, 128u);
 }
 
-bool read_proc_entry(BinaryReader & r, gov::ExternalProcEntry & e)
-{
+bool read_proc_entry(BinaryReader& r, gov::ExternalProcEntry& e) {
   std::int32_t pid = 0;
   std::int32_t tid = 0;
   float cpu = 0.0f;
   float rss = 0.0f;
   std::uint8_t st = '?';
   if (!r.pod(pid) || !r.pod(tid) || !r.pod(cpu) || !r.pod(rss) || !r.pod(st) ||
-    !r.str16(e.comm, 64u) || !r.str16(e.cmdline, 128u))
-  {
+      !r.str16(e.comm, 64u) || !r.str16(e.cmdline, 128u)) {
     return false;
   }
   e.pid = static_cast<int>(pid);
@@ -199,11 +202,10 @@ bool read_proc_entry(BinaryReader & r, gov::ExternalProcEntry & e)
   return true;
 }
 
-void write_sys_snapshot(BinaryWriter & w, const gov::SystemProcessSnapshot & snap)
-{
+void write_sys_snapshot(BinaryWriter& w, const gov::SystemProcessSnapshot& snap) {
   w.pod(json_safe(snap.stamp_s));
   w.str16(snap.trigger_reason, 64u);
-  const auto & h = snap.health;
+  const auto& h = snap.health;
   w.pod(safe_f32(h.system_cpu_pct));
   w.pod(safe_f32(h.iowait_pct));
   w.pod(safe_f32(h.max_temp_c));
@@ -220,34 +222,37 @@ void write_sys_snapshot(BinaryWriter & w, const gov::SystemProcessSnapshot & sna
   w.pod(safe_f32(h.clock_jump_ms));
   w.pod(safe_f32(h.scan_dt_max_ms));
   w.pod(h.d_state_count);
-  const std::uint32_t pgmaj = static_cast<std::uint32_t>(
-    std::min<std::uint64_t>(h.pgmajfault_delta, 0xFFFFFFFFu));
+  const std::uint32_t pgmaj =
+      static_cast<std::uint32_t>(std::min<std::uint64_t>(h.pgmajfault_delta, 0xFFFFFFFFu));
   w.pod(pgmaj);
   std::uint8_t vflags = 0u;
-  if (h.temp_valid) {vflags |= 1u << 0;}
-  if (h.cpu_freq_valid) {vflags |= 1u << 1;}
-  if (h.disk_valid) {vflags |= 1u << 2;}
+  if (h.temp_valid) {
+    vflags |= 1u << 0;
+  }
+  if (h.cpu_freq_valid) {
+    vflags |= 1u << 1;
+  }
+  if (h.disk_valid) {
+    vflags |= 1u << 2;
+  }
   w.pod(vflags);
 
-  const std::uint16_t n_cpu = static_cast<std::uint16_t>(
-    std::min<std::size_t>(snap.top_cpu.size(), kMaxTopProcs));
+  const std::uint16_t n_cpu =
+      static_cast<std::uint16_t>(std::min<std::size_t>(snap.top_cpu.size(), kMaxTopProcs));
   w.pod(n_cpu);
   for (std::uint16_t i = 0; i < n_cpu; ++i) {
     write_proc_entry(w, snap.top_cpu[i]);
   }
-  const std::uint16_t n_mem = static_cast<std::uint16_t>(
-    std::min<std::size_t>(snap.top_mem.size(), kMaxTopProcs));
+  const std::uint16_t n_mem =
+      static_cast<std::uint16_t>(std::min<std::size_t>(snap.top_mem.size(), kMaxTopProcs));
   w.pod(n_mem);
   for (std::uint16_t i = 0; i < n_mem; ++i) {
     write_proc_entry(w, snap.top_mem[i]);
   }
 }
 
-bool read_sys_snapshot(BinaryReader & r, gov::SystemProcessSnapshot & snap)
-{
-  if (!r.pod(snap.stamp_s) || !std::isfinite(snap.stamp_s) ||
-    !r.str16(snap.trigger_reason, 64u))
-  {
+bool read_sys_snapshot(BinaryReader& r, gov::SystemProcessSnapshot& snap) {
+  if (!r.pod(snap.stamp_s) || !std::isfinite(snap.stamp_s) || !r.str16(snap.trigger_reason, 64u)) {
     return false;
   }
   float f[15] = {0.0f};
@@ -255,12 +260,14 @@ bool read_sys_snapshot(BinaryReader & r, gov::SystemProcessSnapshot & snap)
   std::uint32_t pgmaj = 0u;
   std::uint8_t vflags = 0u;
   for (int i = 0; i < 15; ++i) {
-    if (!r.pod(f[i])) {return false;}
+    if (!r.pod(f[i])) {
+      return false;
+    }
   }
   if (!r.pod(d_state) || !r.pod(pgmaj) || !r.pod(vflags)) {
     return false;
   }
-  auto & h = snap.health;
+  auto& h = snap.health;
   h.stamp_s = snap.stamp_s;
   h.system_cpu_pct = f[0];
   h.iowait_pct = f[1];
@@ -284,63 +291,89 @@ bool read_sys_snapshot(BinaryReader & r, gov::SystemProcessSnapshot & snap)
   h.disk_valid = (vflags & (1u << 2)) != 0u;
 
   std::uint16_t n_cpu = 0u;
-  if (!r.pod(n_cpu) || n_cpu > kMaxTopProcs) {return false;}
+  if (!r.pod(n_cpu) || n_cpu > kMaxTopProcs) {
+    return false;
+  }
   snap.top_cpu.resize(n_cpu);
   for (std::uint16_t i = 0; i < n_cpu; ++i) {
-    if (!read_proc_entry(r, snap.top_cpu[i])) {return false;}
+    if (!read_proc_entry(r, snap.top_cpu[i])) {
+      return false;
+    }
   }
   std::uint16_t n_mem = 0u;
-  if (!r.pod(n_mem) || n_mem > kMaxTopProcs) {return false;}
+  if (!r.pod(n_mem) || n_mem > kMaxTopProcs) {
+    return false;
+  }
   snap.top_mem.resize(n_mem);
   for (std::uint16_t i = 0; i < n_mem; ++i) {
-    if (!read_proc_entry(r, snap.top_mem[i])) {return false;}
+    if (!read_proc_entry(r, snap.top_mem[i])) {
+      return false;
+    }
   }
   return true;
 }
 
 }  // namespace
 
-const char * blackbox_trigger_name(BlackboxTrigger reason)
-{
+const char* blackbox_trigger_name(BlackboxTrigger reason) {
   switch (reason) {
-    case BlackboxTrigger::kNone: return "NONE";
-    case BlackboxTrigger::kEnterGlobal: return "ENTER_GLOBAL";
-    case BlackboxTrigger::kEnterLost: return "ENTER_LOST";
-    case BlackboxTrigger::kWallPhysReject: return "WALL_PHYS_REJECT";
-    case BlackboxTrigger::kRejectStreak: return "REJECT_STREAK";
-    case BlackboxTrigger::kExternalRequest: return "EXTERNAL_REQUEST";
-    case BlackboxTrigger::kGlobalCheckpoint: return "GLOBAL_CHECKPOINT";
-    case BlackboxTrigger::kEnterDegraded: return "ENTER_DEGRADED";
-    case BlackboxTrigger::kSensorAnomaly: return "SENSOR_ANOMALY";
-    case BlackboxTrigger::kCalibAlarm: return "CALIB_ALARM";
-    case BlackboxTrigger::kGlobalFailure: return "GLOBAL_FAILURE";
-    case BlackboxTrigger::kMapMatchFailure: return "MAP_MATCH_FAILURE";
-    case BlackboxTrigger::kMapWriteGuard: return "MAP_WRITE_GUARD";
-    case BlackboxTrigger::kMapLoopAnomaly: return "MAP_LOOP_ANOMALY";
-    case BlackboxTrigger::kIoOrSystemError: return "IO_OR_SYSTEM_ERROR";
+    case BlackboxTrigger::kNone:
+      return "NONE";
+    case BlackboxTrigger::kEnterGlobal:
+      return "ENTER_GLOBAL";
+    case BlackboxTrigger::kEnterLost:
+      return "ENTER_LOST";
+    case BlackboxTrigger::kWallPhysReject:
+      return "WALL_PHYS_REJECT";
+    case BlackboxTrigger::kRejectStreak:
+      return "REJECT_STREAK";
+    case BlackboxTrigger::kExternalRequest:
+      return "EXTERNAL_REQUEST";
+    case BlackboxTrigger::kGlobalCheckpoint:
+      return "GLOBAL_CHECKPOINT";
+    case BlackboxTrigger::kEnterDegraded:
+      return "ENTER_DEGRADED";
+    case BlackboxTrigger::kSensorAnomaly:
+      return "SENSOR_ANOMALY";
+    case BlackboxTrigger::kCalibAlarm:
+      return "CALIB_ALARM";
+    case BlackboxTrigger::kGlobalFailure:
+      return "GLOBAL_FAILURE";
+    case BlackboxTrigger::kMapMatchFailure:
+      return "MAP_MATCH_FAILURE";
+    case BlackboxTrigger::kMapWriteGuard:
+      return "MAP_WRITE_GUARD";
+    case BlackboxTrigger::kMapLoopAnomaly:
+      return "MAP_LOOP_ANOMALY";
+    case BlackboxTrigger::kIoOrSystemError:
+      return "IO_OR_SYSTEM_ERROR";
   }
   return "UNKNOWN";
 }
 
-const char * blackbox_role_name(BlackboxRole role)
-{
+const char* blackbox_role_name(BlackboxRole role) {
   switch (role) {
-    case BlackboxRole::kUnknown: return "unknown";
-    case BlackboxRole::kLocalizer: return "localizer";
-    case BlackboxRole::kMapper: return "mapper";
+    case BlackboxRole::kUnknown:
+      return "unknown";
+    case BlackboxRole::kLocalizer:
+      return "localizer";
+    case BlackboxRole::kMapper:
+      return "mapper";
   }
   return "unknown";
 }
 
-BlackboxRole parse_blackbox_role(const std::string & role_str)
-{
-  if (role_str == "mapper") {return BlackboxRole::kMapper;}
-  if (role_str == "localizer") {return BlackboxRole::kLocalizer;}
+BlackboxRole parse_blackbox_role(const std::string& role_str) {
+  if (role_str == "mapper") {
+    return BlackboxRole::kMapper;
+  }
+  if (role_str == "localizer") {
+    return BlackboxRole::kLocalizer;
+  }
   return BlackboxRole::kUnknown;
 }
 
-BlackboxTrigger default_trigger_for_fault(FaultCode code)
-{
+BlackboxTrigger default_trigger_for_fault(FaultCode code) {
   switch (code) {
     case FaultCode::kEmptyOrInvalidScan:
     case FaultCode::kTimestampRollback:
@@ -398,8 +431,7 @@ BlackboxTrigger default_trigger_for_fault(FaultCode code)
   }
 }
 
-FaultSeverity default_trigger_severity(BlackboxTrigger reason)
-{
+FaultSeverity default_trigger_severity(BlackboxTrigger reason) {
   switch (reason) {
     case BlackboxTrigger::kEnterLost:
     case BlackboxTrigger::kEnterGlobal:
@@ -417,8 +449,7 @@ FaultSeverity default_trigger_severity(BlackboxTrigger reason)
   }
 }
 
-Scan unpack_scan(const PackedScanRecord & rec)
-{
+Scan unpack_scan(const PackedScanRecord& rec) {
   Scan scan;
   const std::size_t n = std::min<std::size_t>(rec.num_points, PackedScanRecord::kMaxPoints);
   scan.points.reserve(n);
@@ -426,9 +457,8 @@ Scan unpack_scan(const PackedScanRecord & rec)
     scan.intensities.reserve(n);
   }
   for (std::size_t i = 0; i < n; ++i) {
-    scan.points.emplace_back(
-      static_cast<double>(rec.xy[i * 2u]),
-      static_cast<double>(rec.xy[i * 2u + 1u]));
+    scan.points.emplace_back(static_cast<double>(rec.xy[i * 2u]),
+                             static_cast<double>(rec.xy[i * 2u + 1u]));
     if (rec.has_intensities) {
       scan.intensities.push_back(rec.intensities[i]);
     }
@@ -436,32 +466,39 @@ Scan unpack_scan(const PackedScanRecord & rec)
   return scan;
 }
 
-bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundle)
-{
+bool save_blackbox_bundle(const std::string& path, const BlackboxBundle& bundle) {
   BinaryWriter w;
   w.buf.reserve(4096u + bundle.scans.size() * 4096u + bundle.odoms.size() * 64u);
 
   bool any_int = false;
-  for (const auto & sc : bundle.scans) {
+  for (const auto& sc : bundle.scans) {
     if (sc.has_intensities && sc.num_points > 0u) {
       any_int = true;
       break;
     }
   }
   std::uint32_t flags = 0u;
-  if (any_int) {flags |= kFlagHasIntensities;}
-  if (!bundle.imus.empty()) {flags |= kFlagHasImus;}
-  if (!bundle.config_json.empty()) {flags |= kFlagHasConfigJson;}
-  if (!bundle.sys_snapshots.empty()) {flags |= kFlagHasSysSnapshots;}
+  if (any_int) {
+    flags |= kFlagHasIntensities;
+  }
+  if (!bundle.imus.empty()) {
+    flags |= kFlagHasImus;
+  }
+  if (!bundle.config_json.empty()) {
+    flags |= kFlagHasConfigJson;
+  }
+  if (!bundle.sys_snapshots.empty()) {
+    flags |= kFlagHasSysSnapshots;
+  }
 
-  const std::uint32_t n_odoms = static_cast<std::uint32_t>(
-    std::min<std::size_t>(bundle.odoms.size(), kMaxBundleOdoms));
-  const std::uint32_t n_imus = static_cast<std::uint32_t>(
-    std::min<std::size_t>(bundle.imus.size(), kMaxBundleImus));
-  const std::uint32_t n_scans = static_cast<std::uint32_t>(
-    std::min<std::size_t>(bundle.scans.size(), kMaxBundleScans));
-  const std::uint32_t n_faults = static_cast<std::uint32_t>(
-    std::min<std::size_t>(bundle.faults.size(), kMaxBundleFaults));
+  const std::uint32_t n_odoms =
+      static_cast<std::uint32_t>(std::min<std::size_t>(bundle.odoms.size(), kMaxBundleOdoms));
+  const std::uint32_t n_imus =
+      static_cast<std::uint32_t>(std::min<std::size_t>(bundle.imus.size(), kMaxBundleImus));
+  const std::uint32_t n_scans =
+      static_cast<std::uint32_t>(std::min<std::size_t>(bundle.scans.size(), kMaxBundleScans));
+  const std::uint32_t n_faults =
+      static_cast<std::uint32_t>(std::min<std::size_t>(bundle.faults.size(), kMaxBundleFaults));
 
   w.bytes(kMagic, sizeof(kMagic));
   w.pod(kFormatVersion);
@@ -483,7 +520,7 @@ bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundl
   w.str16(bundle.config_json);
 
   for (std::uint32_t i = 0; i < n_odoms; ++i) {
-    const auto & od = bundle.odoms[i];
+    const auto& od = bundle.odoms[i];
     w.pod(od.stamp_s);
     w.pod(od.odom_pose.x);
     w.pod(od.odom_pose.y);
@@ -502,7 +539,7 @@ bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundl
   }
 
   for (std::uint32_t i = 0; i < n_scans; ++i) {
-    const auto & sc = bundle.scans[i];
+    const auto& sc = bundle.scans[i];
     w.pod(sc.stamp_s);
     w.pod(sc.out_pose.x);
     w.pod(sc.out_pose.y);
@@ -526,7 +563,7 @@ bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundl
     const std::uint16_t extra_u16 = pack_diag_extra(sc.diag);
     w.pod(extra_u16);
     const std::uint16_t npts = static_cast<std::uint16_t>(
-      std::min<std::size_t>(sc.num_points, PackedScanRecord::kMaxPoints));
+        std::min<std::size_t>(sc.num_points, PackedScanRecord::kMaxPoints));
     const std::uint8_t hint_u8 = (sc.has_intensities && npts > 0u) ? 1u : 0u;
     w.pod(npts);
     w.pod(hint_u8);
@@ -539,7 +576,7 @@ bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundl
   }
 
   for (std::uint32_t i = 0; i < n_faults; ++i) {
-    const auto & f = bundle.faults[i];
+    const auto& f = bundle.faults[i];
     w.pod(f.stamp_s);
     const std::uint8_t src_u8 = static_cast<std::uint8_t>(f.source);
     const std::uint8_t sev_u8 = static_cast<std::uint8_t>(f.severity);
@@ -554,7 +591,7 @@ bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundl
 
   if ((flags & kFlagHasSysSnapshots) != 0u) {
     const std::uint32_t n_sys = static_cast<std::uint32_t>(
-      std::min<std::size_t>(bundle.sys_snapshots.size(), kMaxBundleSysSnapshots));
+        std::min<std::size_t>(bundle.sys_snapshots.size(), kMaxBundleSysSnapshots));
     w.pod(n_sys);
     for (std::uint32_t i = 0; i < n_sys; ++i) {
       write_sys_snapshot(w, bundle.sys_snapshots[i]);
@@ -568,15 +605,13 @@ bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundl
   if (!ofs.is_open()) {
     return false;
   }
-  ofs.write(
-    reinterpret_cast<const char *>(w.buf.data()),
-    static_cast<std::streamsize>(w.buf.size()));
+  ofs.write(reinterpret_cast<const char*>(w.buf.data()),
+            static_cast<std::streamsize>(w.buf.size()));
   ofs.flush();
   return ofs.good();
 }
 
-bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
-{
+bool load_blackbox_bundle(const std::string& path, BlackboxBundle& out_bundle) {
   out_bundle = BlackboxBundle{};
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
   if (!ifs.is_open()) {
@@ -584,13 +619,12 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
   }
   const std::streamoff fsize = ifs.tellg();
   if (fsize < static_cast<std::streamoff>(sizeof(kMagic) + 4u + 4u) ||
-    fsize > static_cast<std::streamoff>(512u * 1024u * 1024u))
-  {
+      fsize > static_cast<std::streamoff>(512u * 1024u * 1024u)) {
     return false;
   }
   std::vector<std::uint8_t> raw(static_cast<std::size_t>(fsize));
   ifs.seekg(0, std::ios::beg);
-  ifs.read(reinterpret_cast<char *>(raw.data()), fsize);
+  ifs.read(reinterpret_cast<char*>(raw.data()), fsize);
   if (!ifs.good()) {
     return false;
   }
@@ -601,9 +635,8 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
   std::memcpy(&stored_crc, raw.data() + payload_size, sizeof(std::uint32_t));
   const std::uint32_t actual_crc = compute_crc32(raw.data(), payload_size);
   if (stored_crc != actual_crc) {
-    log_message(
-      LogLevel::kWarn, "BlackboxRecorder",
-      "load_blackbox_bundle CRC32 mismatch in: " + path);
+    log_message(LogLevel::kWarn, "BlackboxRecorder",
+                "load_blackbox_bundle CRC32 mismatch in: " + path);
     return false;
   }
 
@@ -618,54 +651,57 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
   std::uint32_t n_scans = 0u;
   std::uint32_t n_faults = 0u;
   if (!r.bytes(magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0 ||
-    !r.pod(version) || version != kFormatVersion ||
-    !r.pod(flags) ||
-    !r.pod(out_bundle.trigger_stamp_s) ||
-    !r.pod(reason_u8) ||
-    !r.pod(role_u8) ||
-    !r.pod(out_bundle.seq_id) ||
-    !r.pod(n_odoms) ||
-    !r.pod(n_imus) ||
-    !r.pod(n_scans) ||
-    !r.pod(n_faults))
-  {
+      !r.pod(version) || version != kFormatVersion || !r.pod(flags) ||
+      !r.pod(out_bundle.trigger_stamp_s) || !r.pod(reason_u8) || !r.pod(role_u8) ||
+      !r.pod(out_bundle.seq_id) || !r.pod(n_odoms) || !r.pod(n_imus) || !r.pod(n_scans) ||
+      !r.pod(n_faults)) {
     return false;
   }
   if (!std::isfinite(out_bundle.trigger_stamp_s) ||
-    reason_u8 > static_cast<std::uint8_t>(BlackboxTrigger::kIoOrSystemError) ||
-    role_u8 > static_cast<std::uint8_t>(BlackboxRole::kMapper) ||
-    n_odoms > kMaxBundleOdoms || n_imus > kMaxBundleImus ||
-    n_scans > kMaxBundleScans || n_faults > kMaxBundleFaults)
-  {
-    log_message(
-      LogLevel::kWarn, "BlackboxRecorder",
-      "load_blackbox_bundle rejected invalid header in: " + path);
+      reason_u8 > static_cast<std::uint8_t>(BlackboxTrigger::kIoOrSystemError) ||
+      role_u8 > static_cast<std::uint8_t>(BlackboxRole::kMapper) || n_odoms > kMaxBundleOdoms ||
+      n_imus > kMaxBundleImus || n_scans > kMaxBundleScans || n_faults > kMaxBundleFaults) {
+    log_message(LogLevel::kWarn, "BlackboxRecorder",
+                "load_blackbox_bundle rejected invalid header in: " + path);
     return false;
   }
   out_bundle.reason = static_cast<BlackboxTrigger>(reason_u8);
   out_bundle.role = static_cast<BlackboxRole>(role_u8);
 
-  if (!r.str16(out_bundle.sw_version) ||
-    !r.str16(out_bundle.map_hash) ||
-    !r.str16(out_bundle.active_zones) ||
-    !r.str16(out_bundle.config_json))
-  {
+  if (!r.str16(out_bundle.sw_version) || !r.str16(out_bundle.map_hash) ||
+      !r.str16(out_bundle.active_zones) || !r.str16(out_bundle.config_json)) {
+    return false;
+  }
+
+  // 预分配前按最小序列化字节数校验剩余载荷长度，防止伪造大计数引发 OOM
+  constexpr std::size_t kMinOdomBytes =
+      5u * sizeof(double) + 3u * sizeof(float) + sizeof(std::uint8_t);
+  constexpr std::size_t kMinImuBytes = 2u * sizeof(double);
+  constexpr std::size_t kMinScanBytes = 13u * sizeof(double) + sizeof(std::int32_t) +
+                                        sizeof(std::uint32_t) + 2u * sizeof(std::uint16_t) +
+                                        3u * sizeof(std::uint8_t);
+  constexpr std::size_t kMinFaultBytes =
+      3u * sizeof(double) + 2u * sizeof(std::uint16_t) + 2u * sizeof(std::uint8_t);
+  const std::size_t rem_bytes = (r.pos <= r.size) ? (r.size - r.pos) : 0u;
+  const std::size_t min_needed = static_cast<std::size_t>(n_odoms) * kMinOdomBytes +
+                                 static_cast<std::size_t>(n_imus) * kMinImuBytes +
+                                 static_cast<std::size_t>(n_scans) * kMinScanBytes +
+                                 static_cast<std::size_t>(n_faults) * kMinFaultBytes;
+  if (min_needed > rem_bytes) {
     return false;
   }
 
   out_bundle.odoms.resize(n_odoms);
   for (std::uint32_t i = 0; i < n_odoms; ++i) {
-    auto & od = out_bundle.odoms[i];
+    auto& od = out_bundle.odoms[i];
     std::uint8_t has_imu_u8 = 0u;
     if (!r.pod(od.stamp_s) || !r.pod(od.odom_pose.x) || !r.pod(od.odom_pose.y) ||
-      !r.pod(od.odom_pose.theta) || !r.pod(od.vx) || !r.pod(od.vy) || !r.pod(od.wz) ||
-      !r.pod(od.imu_yaw) || !r.pod(has_imu_u8))
-    {
+        !r.pod(od.odom_pose.theta) || !r.pod(od.vx) || !r.pod(od.vy) || !r.pod(od.wz) ||
+        !r.pod(od.imu_yaw) || !r.pod(has_imu_u8)) {
       return false;
     }
     if (!std::isfinite(od.stamp_s) || !std::isfinite(od.odom_pose.x) ||
-      !std::isfinite(od.odom_pose.y) || !std::isfinite(od.odom_pose.theta))
-    {
+        !std::isfinite(od.odom_pose.y) || !std::isfinite(od.odom_pose.theta)) {
       return false;
     }
     od.has_imu = (has_imu_u8 != 0u);
@@ -673,17 +709,16 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
 
   out_bundle.imus.resize(n_imus);
   for (std::uint32_t i = 0; i < n_imus; ++i) {
-    auto & im = out_bundle.imus[i];
-    if (!r.pod(im.stamp_s) || !r.pod(im.wz) ||
-      !std::isfinite(im.stamp_s) || !std::isfinite(im.wz))
-    {
+    auto& im = out_bundle.imus[i];
+    if (!r.pod(im.stamp_s) || !r.pod(im.wz) || !std::isfinite(im.stamp_s) ||
+        !std::isfinite(im.wz)) {
       return false;
     }
   }
 
   out_bundle.scans.resize(n_scans);
   for (std::uint32_t i = 0; i < n_scans; ++i) {
-    auto & sc = out_bundle.scans[i];
+    auto& sc = out_bundle.scans[i];
     std::uint8_t st_u8 = 0u;
     std::uint8_t acc_u8 = 0u;
     std::int32_t streak_i32 = 0;
@@ -691,20 +726,18 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
     std::uint16_t npts = 0u;
     std::uint8_t hint_u8 = 0u;
     if (!r.pod(sc.stamp_s) || !r.pod(sc.out_pose.x) || !r.pod(sc.out_pose.y) ||
-      !r.pod(sc.out_pose.theta) || !r.pod(st_u8) || !r.pod(acc_u8) ||
-      !r.pod(sc.score) || !r.pod(sc.inlier_ratio) || !r.pod(streak_i32) ||
-      !r.pod(sc.diag.reject_flags) || !r.pod(sc.diag.raw_score) || !r.pod(sc.diag.raw_inlier) ||
-      !r.pod(sc.diag.wall_visibility) || !r.pod(sc.diag.frontier_visibility) ||
-      !r.pod(sc.diag.short_ratio) || !r.pod(sc.diag.frontier_ratio) ||
-      !r.pod(sc.diag.mahal_dist) || !r.pod(extra_u16) || !r.pod(npts) || !r.pod(hint_u8))
-    {
+        !r.pod(sc.out_pose.theta) || !r.pod(st_u8) || !r.pod(acc_u8) || !r.pod(sc.score) ||
+        !r.pod(sc.inlier_ratio) || !r.pod(streak_i32) || !r.pod(sc.diag.reject_flags) ||
+        !r.pod(sc.diag.raw_score) || !r.pod(sc.diag.raw_inlier) ||
+        !r.pod(sc.diag.wall_visibility) || !r.pod(sc.diag.frontier_visibility) ||
+        !r.pod(sc.diag.short_ratio) || !r.pod(sc.diag.frontier_ratio) ||
+        !r.pod(sc.diag.mahal_dist) || !r.pod(extra_u16) || !r.pod(npts) || !r.pod(hint_u8)) {
       return false;
     }
     if (npts > PackedScanRecord::kMaxPoints ||
-      st_u8 > static_cast<std::uint8_t>(LocState::GLOBAL) ||
-      !std::isfinite(sc.stamp_s) || !std::isfinite(sc.out_pose.x) ||
-      !std::isfinite(sc.out_pose.y) || !std::isfinite(sc.out_pose.theta))
-    {
+        st_u8 > static_cast<std::uint8_t>(LocState::GLOBAL) || !std::isfinite(sc.stamp_s) ||
+        !std::isfinite(sc.out_pose.x) || !std::isfinite(sc.out_pose.y) ||
+        !std::isfinite(sc.out_pose.theta)) {
       return false;
     }
     sc.state = static_cast<LocState>(st_u8);
@@ -727,21 +760,18 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
 
   out_bundle.faults.resize(n_faults);
   for (std::uint32_t i = 0; i < n_faults; ++i) {
-    auto & f = out_bundle.faults[i];
+    auto& f = out_bundle.faults[i];
     std::uint8_t src_u8 = 0u;
     std::uint8_t sev_u8 = 0u;
     std::uint16_t code_u16 = 0u;
     std::string det;
     if (!r.pod(f.stamp_s) || !r.pod(src_u8) || !r.pod(sev_u8) || !r.pod(code_u16) ||
-      !r.pod(f.value1) || !r.pod(f.value2) ||
-      !r.str16(det, static_cast<std::uint16_t>(FaultEvent::kDetailLen - 1u)))
-    {
+        !r.pod(f.value1) || !r.pod(f.value2) ||
+        !r.str16(det, static_cast<std::uint16_t>(FaultEvent::kDetailLen - 1u))) {
       return false;
     }
-    if (!std::isfinite(f.stamp_s) ||
-      src_u8 > static_cast<std::uint8_t>(FaultSource::kMapper) ||
-      sev_u8 > static_cast<std::uint8_t>(FaultSeverity::kCritical))
-    {
+    if (!std::isfinite(f.stamp_s) || src_u8 > static_cast<std::uint8_t>(FaultSource::kMapper) ||
+        sev_u8 > static_cast<std::uint8_t>(FaultSeverity::kCritical)) {
       return false;
     }
     f.source = static_cast<FaultSource>(src_u8);

@@ -26,11 +26,9 @@
 #include "localizer_core_internal.hpp"
 #include "scan_slam/common/version.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
-namespace
-{
+namespace {
 
 using detail::clamp_cov_upper_spd;
 using detail::evaluate_observation;
@@ -38,20 +36,15 @@ using detail::is_finite_pose;
 using detail::is_valid_spd_cov3;
 using detail::ScanObservation;
 
-Pose2 propagate_pose_se2(const Pose2 & p, const Pose2 & delta)
-{
+Pose2 propagate_pose_se2(const Pose2& p, const Pose2& delta) {
   const double c = std::cos(p.theta);
   const double s = std::sin(p.theta);
-  return Pose2(
-    p.x + c * delta.x - s * delta.y,
-    p.y + s * delta.x + c * delta.y,
-    wrap_angle(p.theta + delta.theta));
+  return Pose2(p.x + c * delta.x - s * delta.y, p.y + s * delta.x + c * delta.y,
+               wrap_angle(p.theta + delta.theta));
 }
 
-bool eval_mahal_ldlt(
-  const Cov3 & S_raw, const Eigen::Vector3d & innov,
-  Cov3 & S_out, Eigen::LDLT<Cov3> & ldlt, double & mahal_out)
-{
+bool eval_mahal_ldlt(const Cov3& S_raw, const Eigen::Vector3d& innov, Cov3& S_out,
+                     Eigen::LDLT<Cov3>& ldlt, double& mahal_out) {
   S_out = 0.5 * (S_raw + S_raw.transpose()) + Cov3::Identity() * 1e-9;
   ldlt.compute(S_out);
   if (ldlt.info() != Eigen::Success || !ldlt.isPositive()) {
@@ -71,24 +64,16 @@ bool eval_mahal_ldlt(
 
 }  // namespace
 
-LocalizerCore::LocalizerCore(CoreConfig cfg)
-: cfg_(cfg)
-{
+LocalizerCore::LocalizerCore(CoreConfig cfg) : cfg_(std::move(cfg)) {
   (void)version_banner();
   P4_ = Cov4::Identity();
   P4_(3, 3) = std::max(1e-9, cfg_.gyro_bias_init_var);
 }
 
-
-static void apply_intensity_corridor_refine(
-  const IntensityLayer2D * layer,
-  const Scan & scan,
-  const IntensityFrontendConfig & cfg,
-  const Eigen::Vector2d & tdir,
-  double xy_max,
-  Pose2 & pose_io,
-  Cov3 & R_io)
-{
+static void apply_intensity_corridor_refine(const IntensityLayer2D* layer, const Scan& scan,
+                                            const IntensityFrontendConfig& cfg,
+                                            const Eigen::Vector2d& tdir, double xy_max,
+                                            Pose2& pose_io, Cov3& R_io) {
   if (!layer || layer->empty() || !scan.hasIntensities()) {
     return;
   }
@@ -96,22 +81,18 @@ static void apply_intensity_corridor_refine(
   if (!ir.accepted) {
     return;
   }
-  pose_io = Pose2(
-    pose_io.x + ir.delta_s_m * tdir.x(),
-    pose_io.y + ir.delta_s_m * tdir.y(),
-    pose_io.theta);
+  pose_io = Pose2(pose_io.x + ir.delta_s_m * tdir.x(), pose_io.y + ir.delta_s_m * tdir.y(),
+                  pose_io.theta);
   const double new_var = std::min(xy_max, ir.sigma_s_m * ir.sigma_s_m);
   const Eigen::Vector3d u3(tdir.x(), tdir.y(), 0.0);
   R_io.noalias() -= (xy_max - new_var) * (u3 * u3.transpose());
 }
 
-void LocalizerCore::set_intensity_layer(std::shared_ptr<const IntensityLayer2D> layer)
-{
+void LocalizerCore::set_intensity_layer(std::shared_ptr<const IntensityLayer2D> layer) {
   intensity_layer_ = std::move(layer);
 }
 
-void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
-{
+void LocalizerCore::set_map(std::shared_ptr<const MapField> f) {
   field_ = std::move(f);
   session_submap_.reset();
   prev_session_submap_.reset();
@@ -124,8 +105,7 @@ void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
   anomaly_window_.clear();
 }
 
-void LocalizerCore::set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas)
-{
+void LocalizerCore::set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas) {
   atlas_ = std::move(atlas);
   session_submap_.reset();
   prev_session_submap_.reset();
@@ -135,9 +115,8 @@ void LocalizerCore::set_submap_atlas(std::shared_ptr<const SubmapAtlas> atlas)
   has_session_kf_ = false;
 }
 
-void LocalizerCore::hot_swap_lifelong_map(
-  std::shared_ptr<const SubmapAtlas> atlas, std::shared_ptr<const MapField> field)
-{
+void LocalizerCore::hot_swap_lifelong_map(std::shared_ptr<const SubmapAtlas> atlas,
+                                          std::shared_ptr<const MapField> field) {
   if (atlas) {
     atlas_ = std::move(atlas);
   }
@@ -146,17 +125,15 @@ void LocalizerCore::hot_swap_lifelong_map(
   }
 }
 
-void LocalizerCore::set_matcher(std::shared_ptr<const Matcher> m)
-{
+void LocalizerCore::set_matcher(std::shared_ptr<const Matcher> m) {
   matcher_ = std::move(m);
 }
 
-void LocalizerCore::set_options(const CoreConfig & cfg)
-{
+void LocalizerCore::set_options(const CoreConfig& cfg) {
   cfg_ = cfg;
   if (cfg_.anomaly_window <= 0) {
     degraded_streak_ = 0;
-  severe_kidnap_streak_ = 0;
+    severe_kidnap_streak_ = 0;
     anomaly_window_.clear();
   } else {
     while (static_cast<int>(anomaly_window_.size()) > cfg_.anomaly_window) {
@@ -165,13 +142,11 @@ void LocalizerCore::set_options(const CoreConfig & cfg)
   }
 }
 
-void LocalizerCore::set_initial_pose(const Pose2 & p)
-{
+void LocalizerCore::set_initial_pose(const Pose2& p) {
   set_initial_pose(p, Cov3::Identity() * 1e-4);
 }
 
-void LocalizerCore::set_initial_pose(const Pose2 & p, const Cov3 & cov)
-{
+void LocalizerCore::set_initial_pose(const Pose2& p, const Cov3& cov) {
   if (!is_finite_pose(p)) {
     return;
   }
@@ -179,6 +154,9 @@ void LocalizerCore::set_initial_pose(const Pose2 & p, const Cov3 & cov)
   first_fix_ = true;
   manual_global_ = false;
   reject_streak_ = 0;
+  degraded_streak_ = 0;
+  severe_kidnap_streak_ = 0;
+  global_fail_streak_ = 0;
   stable_tracking_streak_ = 0;
   has_mahal_soft_cand_ = false;
   gyro_bias_ = 0.0;
@@ -207,8 +185,7 @@ void LocalizerCore::set_initial_pose(const Pose2 & p, const Cov3 & cov)
   imu_consumed_ = true;
 }
 
-bool LocalizerCore::request_global(bool manual)
-{
+bool LocalizerCore::request_global(bool manual) {
   if (!field_ || !matcher_) {
     return false;
   }
@@ -218,6 +195,8 @@ bool LocalizerCore::request_global(bool manual)
   state_ = LocState::GLOBAL;
   manual_global_ = manual;
   reject_streak_ = 0;
+  degraded_streak_ = 0;
+  severe_kidnap_streak_ = 0;
   global_fail_streak_ = 0;
   stable_tracking_streak_ = 0;
   has_mahal_soft_cand_ = false;
@@ -225,20 +204,16 @@ bool LocalizerCore::request_global(bool manual)
   return true;
 }
 
-void LocalizerCore::set_global_fn(GlobalFn fn)
-{
+void LocalizerCore::set_global_fn(GlobalFn fn) {
   global_fn_ = std::move(fn);
 }
 
-void LocalizerCore::set_global_multi_fn(GlobalMultiFn fn)
-{
+void LocalizerCore::set_global_multi_fn(GlobalMultiFn fn) {
   global_multi_fn_ = std::move(fn);
 }
 
-void LocalizerCore::enable_builtin_global(
-  bool enable, int beams_subsample, double ang_step, int n_hypotheses,
-  double max_time_ms)
-{
+void LocalizerCore::enable_builtin_global(bool enable, int beams_subsample, double ang_step,
+                                          int n_hypotheses, double max_time_ms) {
   builtin_global_enabled_ = enable;
   builtin_beams_sub_ = std::max(1, beams_subsample);
   builtin_ang_step_ = (std::isfinite(ang_step) && ang_step > 0.0) ? ang_step : 0.0;
@@ -246,8 +221,7 @@ void LocalizerCore::enable_builtin_global(
   builtin_max_time_ms_ = (std::isfinite(max_time_ms) && max_time_ms > 0.0) ? max_time_ms : 0.0;
 }
 
-void LocalizerCore::on_odom(const Pose2 & odom_pose)
-{
+void LocalizerCore::on_odom(const Pose2& odom_pose) {
   if (!is_finite_pose(odom_pose)) {
     return;
   }
@@ -262,18 +236,15 @@ void LocalizerCore::on_odom(const Pose2 & odom_pose)
   has_odom_ = true;
 }
 
-void LocalizerCore::on_odom_unavailable()
-{
+void LocalizerCore::on_odom_unavailable() {
   has_odom_ = false;
 }
 
-void LocalizerCore::on_imu_yaw(double integrated_yaw)
-{
+void LocalizerCore::on_imu_yaw(double integrated_yaw) {
   on_imu_yaw(integrated_yaw, 0.0);
 }
 
-void LocalizerCore::on_imu_yaw(double integrated_yaw, double dt)
-{
+void LocalizerCore::on_imu_yaw(double integrated_yaw, double dt) {
   if (!cfg_.use_imu_yaw || !std::isfinite(integrated_yaw) || !std::isfinite(dt)) {
     return;
   }
@@ -297,8 +268,7 @@ void LocalizerCore::on_imu_yaw(double integrated_yaw, double dt)
   }
 }
 
-void LocalizerCore::on_imu_tilt(double roll_rad, double pitch_rad)
-{
+void LocalizerCore::on_imu_tilt(double roll_rad, double pitch_rad) {
   if (!std::isfinite(roll_rad) || !std::isfinite(pitch_rad)) {
     return;
   }
@@ -307,12 +277,9 @@ void LocalizerCore::on_imu_tilt(double roll_rad, double pitch_rad)
   has_imu_tilt_ = true;
 }
 
-void LocalizerCore::set_external_anchor(
-  const Pose2 & pose, double radius_m, double score_bonus)
-{
+void LocalizerCore::set_external_anchor(const Pose2& pose, double radius_m, double score_bonus) {
   if (!is_finite_pose(pose) || !std::isfinite(radius_m) || radius_m <= 0.0 ||
-    !std::isfinite(score_bonus) || score_bonus <= 0.0)
-  {
+      !std::isfinite(score_bonus) || score_bonus <= 0.0) {
     return;
   }
   external_anchor_pose_ = Pose2(pose.x, pose.y, wrap_angle(pose.theta));
@@ -321,13 +288,11 @@ void LocalizerCore::set_external_anchor(
   has_external_anchor_ = true;
 }
 
-void LocalizerCore::clear_external_anchor()
-{
+void LocalizerCore::clear_external_anchor() {
   has_external_anchor_ = false;
 }
 
-void LocalizerCore::on_imu_gyro(double wz, double dt)
-{
+void LocalizerCore::on_imu_gyro(double wz, double dt) {
   if (!cfg_.use_imu_yaw || !std::isfinite(wz) || !std::isfinite(dt) || dt <= 0.0) {
     return;
   }
@@ -348,14 +313,12 @@ void LocalizerCore::on_imu_gyro(double wz, double dt)
   imu_dt_accum_ += dt;
 }
 
-Pose2 LocalizerCore::map_to_odom() const
-{
+Pose2 LocalizerCore::map_to_odom() const {
   // 无里程计时 odom_at_last_scan_ 为单位位姿，断流期保持相对最后有效里程计的 TF 连续性
   return last_pose_ * odom_at_last_scan_.inverse();
 }
 
-CoreOutput LocalizerCore::on_scan(const Scan & scan)
-{
+CoreOutput LocalizerCore::on_scan(const Scan& scan) {
   CoreOutput out;
   out.pose = last_pose_;
   out.covariance = last_cov();
@@ -369,35 +332,56 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
 
   // 防护：过滤扫描中的 NaN / ±inf 点（全有限时零拷贝快路径）
   bool all_finite = true;
-  for (const auto & pt : scan.points) {
+  for (const auto& pt : scan.points) {
     if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
       all_finite = false;
       break;
     }
   }
   Scan filtered_scan;
-  const Scan * active_scan = &scan;
+  const Scan* active_scan = &scan;
   if (!all_finite) {
-    filtered_scan.points.reserve(scan.points.size());
-    for (const auto & pt : scan.points) {
+    const std::size_t n = scan.points.size();
+    const bool keep_orig = (scan.origins.size() == n);
+    const bool keep_int = scan.hasIntensities();
+    const bool keep_sid = (scan.sensor_ids.size() == n);
+    filtered_scan.points.reserve(n);
+    if (keep_orig) {
+      filtered_scan.origins.reserve(n);
+    }
+    if (keep_int) {
+      filtered_scan.intensities.reserve(n);
+    }
+    if (keep_sid) {
+      filtered_scan.sensor_ids.reserve(n);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto& pt = scan.points[i];
       if (std::isfinite(pt.x()) && std::isfinite(pt.y())) {
         filtered_scan.points.push_back(pt);
+        if (keep_orig) {
+          filtered_scan.origins.push_back(scan.origins[i]);
+        }
+        if (keep_int) {
+          filtered_scan.intensities.push_back(scan.intensities[i]);
+        }
+        if (keep_sid) {
+          filtered_scan.sensor_ids.push_back(scan.sensor_ids[i]);
+        }
       }
     }
     active_scan = &filtered_scan;
   }
 
   // ---------- UNINIT / LOST / GLOBAL：尝试多假设验证或全局搜索 ----------
-  if (state_ == LocState::UNINIT || state_ == LocState::LOST ||
-    state_ == LocState::GLOBAL)
-  {
+  if (state_ == LocState::UNINIT || state_ == LocState::LOST || state_ == LocState::GLOBAL) {
     handle_recovery_scan(*active_scan, out);
     return out;
   }
 
   // ---------- 预测：SE(2) + 陀螺零偏 4D EKF 预测 ----------
   const PredictionStep ps = predict_pose_and_cov();
-  const Pose2 & delta = ps.delta;
+  const Pose2& delta = ps.delta;
   const bool imu_used = ps.imu_used;
   const double dt_imu = ps.dt_imu;
   const double raw_odom_dyaw = ps.raw_odom_dyaw;
@@ -410,33 +394,30 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   Cov4 P4_pred = ps.P4_pred;
 
   // ---------- 协方差驱动自适应搜窗 + 匹配 ----------
-  auto adapt_wide_coarse_step = [](MatchOptions & opt, const MatchOptions & base) {
-      constexpr double kMaxWideStepLin = 0.06;
-      constexpr double kMaxWideStepAng = 0.04;
-      if (opt.window_lin > 0.25 && base.step_lin > 0.0) {
-        opt.step_lin = std::clamp(
-          opt.window_lin / 10.0, base.step_lin, std::max(base.step_lin, kMaxWideStepLin));
-      }
-      if (opt.window_ang > 0.15 && base.step_ang > 0.0) {
-        opt.step_ang = std::clamp(
-          opt.window_ang / 15.0, base.step_ang, std::max(base.step_ang, kMaxWideStepAng));
-      }
-    };
-  MatchOptions active_opt = build_adaptive_match_options(
-    odom_jump, imu_used, dt_imu, raw_dtrans, raw_drot, P4_pred);
+  auto adapt_wide_coarse_step = [](MatchOptions& opt, const MatchOptions& base) {
+    constexpr double kMaxWideStepLin = 0.06;
+    constexpr double kMaxWideStepAng = 0.04;
+    if (opt.window_lin > 0.25 && base.step_lin > 0.0) {
+      opt.step_lin = std::clamp(opt.window_lin / 10.0, base.step_lin,
+                                std::max(base.step_lin, kMaxWideStepLin));
+    }
+    if (opt.window_ang > 0.15 && base.step_ang > 0.0) {
+      opt.step_ang = std::clamp(opt.window_ang / 15.0, base.step_ang,
+                                std::max(base.step_ang, kMaxWideStepAng));
+    }
+  };
+  MatchOptions active_opt =
+      build_adaptive_match_options(odom_jump, imu_used, dt_imu, raw_dtrans, raw_drot, P4_pred);
   const double base_wlin = cfg_.match_opt.window_lin;
   const double base_wang = cfg_.match_opt.window_ang;
   MatchResult mr;
   bool used_ieskf = false;
   FieldGnMatcher::IeskfResult ieskf_res;
-  const bool tilt_guarded =
-    has_imu_tilt_ &&
-    (cfg_.max_tilt_rad > 0.0) &&
-    (std::hypot(imu_roll_, imu_pitch_) > cfg_.max_tilt_rad);
+  const bool tilt_guarded = has_imu_tilt_ && (cfg_.max_tilt_rad > 0.0) &&
+                            (std::hypot(imu_roll_, imu_pitch_) > cfg_.max_tilt_rad);
   const std::uint64_t prev_lifelong_frames = lifelong_session_frames_;
-  const bool try_ieskf =
-    cfg_.enable_ieskf_tracking && first_fix_ && !odom_jump && !tilt_guarded &&
-    state_ == LocState::TRACKING && raw_drot <= 0.15;
+  const bool try_ieskf = cfg_.enable_ieskf_tracking && first_fix_ && !odom_jump && !tilt_guarded &&
+                         state_ == LocState::TRACKING && raw_drot <= 0.15;
   if (try_ieskf && try_ieskf_fast_path(pred, P4_pred, *active_scan, active_opt, ieskf_res)) {
     mr = ieskf_res.match;
     used_ieskf = true;
@@ -444,41 +425,35 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   if (!used_ieskf) {
     mr = matcher_->match(*field_, pred, *active_scan, active_opt);
   }
-  auto is_mr_finite = [](const MatchResult & r) {
-      return r.valid &&
-             is_finite_pose(r.pose) &&
-             std::isfinite(r.score) &&
-             std::isfinite(r.inlier_ratio) &&
-             r.covariance.allFinite();
-    };
+  auto is_mr_finite = [](const MatchResult& r) {
+    return r.valid && is_finite_pose(r.pose) && std::isfinite(r.score) &&
+           std::isfinite(r.inlier_ratio) && r.covariance.allFinite();
+  };
   bool odom_jump_fallback = false;
   ScanObservation obs;
   bool obs_evaluated = false;
   if (odom_jump && first_fix_) {
-    const bool narrow_in_box = is_mr_finite(mr) &&
-      mr.score >= cfg_.min_score &&
-      mr.inlier_ratio >= cfg_.min_inlier_ratio &&
-      std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y) <= active_opt.window_lin + 1e-6 &&
-      std::abs(wrap_angle(mr.pose.theta - pred.theta)) <= active_opt.window_ang + 1e-6;
+    const bool narrow_in_box =
+        is_mr_finite(mr) && mr.score >= cfg_.min_score &&
+        mr.inlier_ratio >= cfg_.min_inlier_ratio &&
+        std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y) <= active_opt.window_lin + 1e-6 &&
+        std::abs(wrap_angle(mr.pose.theta - pred.theta)) <= active_opt.window_ang + 1e-6;
     bool narrow_ok = false;
     if (narrow_in_box) {
-      obs = evaluate_observation(
-        *field_, mr.pose, *active_scan, mr.score, mr.inlier_ratio,
-        cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
+      obs = evaluate_observation(*field_, mr.pose, *active_scan, mr.score, mr.inlier_ratio,
+                                 cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
       obs_evaluated = true;
       const double probe_min_score = std::max(cfg_.min_score, 0.70);
       const double probe_min_inlier = std::max(cfg_.min_inlier_ratio, 0.70);
       narrow_ok = (obs.wall_visibility >= cfg_.min_wall_visibility) &&
-        (obs.static_score >= probe_min_score) &&
-        (obs.static_inlier >= probe_min_inlier);
+                  (obs.static_score >= probe_min_score) && (obs.static_inlier >= probe_min_inlier);
     }
     if (!narrow_ok) {
       obs_evaluated = false;
       MatchOptions wide_opt = cfg_.match_opt;
-      wide_opt.window_lin = std::clamp(
-        std::max(2.0 * base_wlin, raw_dtrans + 0.10), base_wlin, 0.60);
-      wide_opt.window_ang = std::clamp(
-        std::max(2.0 * base_wang, raw_drot + 0.10), base_wang, 0.60);
+      wide_opt.window_lin =
+          std::clamp(std::max(2.0 * base_wlin, raw_dtrans + 0.10), base_wlin, 0.60);
+      wide_opt.window_ang = std::clamp(std::max(2.0 * base_wang, raw_drot + 0.10), base_wang, 0.60);
       adapt_wide_coarse_step(wide_opt, cfg_.match_opt);
       active_opt = wide_opt;
 
@@ -486,17 +461,15 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       if (is_mr_finite(mr_wide) && (!is_mr_finite(mr) || mr_wide.score >= mr.score)) {
         mr = mr_wide;
       }
-      const bool pred_ok = is_mr_finite(mr) &&
-        mr.score >= cfg_.min_score &&
-        mr.inlier_ratio >= cfg_.min_inlier_ratio &&
-        std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y) <= wide_opt.window_lin;
+      const bool pred_ok =
+          is_mr_finite(mr) && mr.score >= cfg_.min_score &&
+          mr.inlier_ratio >= cfg_.min_inlier_ratio &&
+          std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y) <= wide_opt.window_lin;
       if (!pred_ok) {
         const MatchResult fb = matcher_->match(*field_, last_pose_, *active_scan, wide_opt);
-        if (is_mr_finite(fb) &&
-          (!is_mr_finite(mr) || fb.score > mr.score + 0.05 ||
-          std::hypot(fb.pose.x - last_pose_.x, fb.pose.y - last_pose_.y) <
-          std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y)))
-        {
+        if (is_mr_finite(fb) && (!is_mr_finite(mr) || fb.score > mr.score + 0.05 ||
+                                 std::hypot(fb.pose.x - last_pose_.x, fb.pose.y - last_pose_.y) <
+                                     std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y))) {
           mr = fb;
           pred = last_pose_;
           odom_jump_fallback = true;
@@ -532,9 +505,8 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   const bool mr_finite = is_mr_finite(mr);
   // 正交观测评估：几何贴合、前景动态遮挡、硬穿墙矛盾、前沿覆盖度完全解耦
   if (mr_finite && !obs_evaluated) {
-    obs = evaluate_observation(
-      *field_, mr.pose, *active_scan, mr.score, mr.inlier_ratio,
-      cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
+    obs = evaluate_observation(*field_, mr.pose, *active_scan, mr.score, mr.inlier_ratio,
+                               cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
   }
 
   // ---------- 五道正交门控（valid / wall_phys / inlier / score / cov / mahal） ----------
@@ -558,8 +530,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     Eigen::SelfAdjointEigenSolver<Cov3> es(R);
     if (es.info() == Eigen::Success && es.eigenvalues().size() == 3) {
       const double min_eig = es.eigenvalues().minCoeff();
-      gate_cov = std::isfinite(min_eig) && (min_eig > 0.0) &&
-        (min_eig < cfg_.max_cov_eig);
+      gate_cov = std::isfinite(min_eig) && (min_eig > 0.0) && (min_eig < cfg_.max_cov_eig);
       if (gate_cov) {
         // 用 2x2 平移子块条件数（量纲统一为 m²）判断几何退化，避免 m² 与 rad² 混算
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> es_xy(R.topLeftCorner<2, 2>());
@@ -569,16 +540,17 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
           if (std::isfinite(xy_min) && std::isfinite(xy_max) && xy_min > 1e-12) {
             cov_cond = xy_max / xy_min;
             out.diag.cov_max_trans_sigma_m = std::sqrt(std::max(0.0, xy_max));
-            if (cfg_.longitudinal_degrade_sigma_m > 0.0 &&
-              cov_cond > 4.0 &&
-              out.diag.cov_max_trans_sigma_m >= cfg_.longitudinal_degrade_sigma_m)
-            {
+            if (cfg_.longitudinal_degrade_sigma_m > 0.0 && cov_cond > 4.0 &&
+                out.diag.cov_max_trans_sigma_m >= cfg_.longitudinal_degrade_sigma_m) {
               out.diag.longitudinal_degraded = true;
             }
             if (cfg_.use_intensity_frontend && cov_cond > 12.5) {
-              apply_intensity_corridor_refine(
-                intensity_layer_.get(), *active_scan, cfg_.intensity_frontend,
-                es_xy.eigenvectors().col(1), xy_max, mr.pose, R);
+              apply_intensity_corridor_refine(intensity_layer_.get(), *active_scan,
+                                              cfg_.intensity_frontend, es_xy.eigenvectors().col(1),
+                                              xy_max, mr.pose, R);
+              if (used_ieskf) {
+                ieskf_res.match.pose = mr.pose;
+              }
             }
           }
         }
@@ -596,10 +568,8 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   bool gate_mahal = false;
   double mahal_val = 0.0;
   if (mr_finite) {
-    innov = Eigen::Vector3d(
-      mr.pose.x - pred.x,
-      mr.pose.y - pred.y,
-      wrap_angle(mr.pose.theta - pred.theta));
+    innov = Eigen::Vector3d(mr.pose.x - pred.x, mr.pose.y - pred.y,
+                            wrap_angle(mr.pose.theta - pred.theta));
     if (eval_mahal_ldlt(P4_pred.topLeftCorner<3, 3>() + R, innov, S, ldlt, mahal_val)) {
       gate_mahal = mahal_val < cfg_.mahal_gate;
     }
@@ -608,21 +578,19 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   // 高几何置信度且非退化下的 kMahal 软门控：
   // 仅当其余四门全通过、几何贴合极佳且匹配非退化（排除对称走廊沿墙滑移），
   // 且连续两帧确认落入同一里程计外推局部吸引盆后，才软膨胀 P4_pred 放行，根治静止/高漂移误拒锁死
-  const bool high_geom_conf = mr_finite && gate_wall && gate_inlier && gate_score &&
-    gate_cov &&
-    (track_score >= cfg_.mahal_soft_min_score) &&
-    (track_inlier >= cfg_.mahal_soft_min_inlier) &&
-    (obs.wall_visibility >= 0.99) &&
-    (cov_cond <= cfg_.mahal_soft_max_cond);
+  const bool high_geom_conf =
+      mr_finite && gate_wall && gate_inlier && gate_score && gate_cov &&
+      (track_score >= cfg_.mahal_soft_min_score) && (track_inlier >= cfg_.mahal_soft_min_inlier) &&
+      (obs.wall_visibility >= 0.99) && (cov_cond <= cfg_.mahal_soft_max_cond);
   const double max_local_xy = std::min(0.75, std::max(0.50, 2.0 * active_opt.window_lin));
   const double max_local_th = std::min(0.60, std::max(0.35, 2.0 * active_opt.window_ang));
   constexpr double kSameBasinMaxXy = 0.15;
   constexpr double kSameBasinMaxTh = 0.12;
-  const bool same_soft_basin = mr_finite && has_mahal_soft_cand_ &&
-    std::hypot(
-    mr.pose.x - mahal_soft_cand_pose_.x,
-    mr.pose.y - mahal_soft_cand_pose_.y) <= kSameBasinMaxXy &&
-    std::abs(wrap_angle(mr.pose.theta - mahal_soft_cand_pose_.theta)) <= kSameBasinMaxTh;
+  const bool same_soft_basin =
+      mr_finite && has_mahal_soft_cand_ &&
+      std::hypot(mr.pose.x - mahal_soft_cand_pose_.x, mr.pose.y - mahal_soft_cand_pose_.y) <=
+          kSameBasinMaxXy &&
+      std::abs(wrap_angle(mr.pose.theta - mahal_soft_cand_pose_.theta)) <= kSameBasinMaxTh;
 
   if (high_geom_conf && !gate_mahal && reject_streak_ >= 1 && same_soft_basin) {
     const double innov_xy = std::hypot(innov(0), innov(1));
@@ -640,11 +608,21 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   if (!mr_finite) {
     reject_flags |= GateFlag::kInvalid;
   } else {
-    if (!gate_wall) {reject_flags |= GateFlag::kWallPhys;}
-    if (!gate_inlier) {reject_flags |= GateFlag::kInlier;}
-    if (!gate_score) {reject_flags |= GateFlag::kScore;}
-    if (!gate_cov) {reject_flags |= GateFlag::kCov;}
-    if (!gate_mahal) {reject_flags |= GateFlag::kMahal;}
+    if (!gate_wall) {
+      reject_flags |= GateFlag::kWallPhys;
+    }
+    if (!gate_inlier) {
+      reject_flags |= GateFlag::kInlier;
+    }
+    if (!gate_score) {
+      reject_flags |= GateFlag::kScore;
+    }
+    if (!gate_cov) {
+      reject_flags |= GateFlag::kCov;
+    }
+    if (!gate_mahal) {
+      reject_flags |= GateFlag::kMahal;
+    }
   }
 
   out.diag.reject_flags = reject_flags;
@@ -658,35 +636,38 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   out.diag.odom_jump = odom_jump;
   out.diag.odom_jump_fallback = odom_jump_fallback;
 
-  const bool accept = mr_finite && gate_wall && gate_inlier && gate_score &&
-    gate_mahal && gate_cov;
+  const bool accept = mr_finite && gate_wall && gate_inlier && gate_score && gate_mahal && gate_cov;
 
   if (first_fix_ && imu_used && mr_finite && gate_wall && gate_inlier && gate_score) {
-    check_imu_scale_anomaly(
-      th, mr.pose.theta, raw_imu_dyaw, dt_imu, raw_odom_dyaw,
-      mr.inlier_ratio, P4_pred, out.diag);
+    check_imu_scale_anomaly(th, mr.pose.theta, raw_imu_dyaw, dt_imu, raw_odom_dyaw, mr.inlier_ratio,
+                            P4_pred, out.diag);
   }
 
   // 滑动窗口异常监测（绑架主动触发）：仅将匹配失效、极低分或得分与内点率均不达标
   // 视作绑架异常；高分高内点率但仅因马氏门控拒绝属于正常局部抖动/转弯，绝非绑架。
-  const bool is_anomaly = !accept &&
-    (!mr_finite || !gate_wall || track_score < cfg_.anomaly_low_score ||
-    (!gate_inlier && !gate_score));
+  const bool is_anomaly =
+      !accept && (!mr_finite || !gate_wall || track_score < cfg_.anomaly_low_score ||
+                  (!gate_inlier && !gate_score));
   record_anomaly(is_anomaly);
 
   if (accept && used_ieskf) {
     const bool used_sess_only = (lifelong_session_frames_ > prev_lifelong_frames);
     CoreOutput res = apply_ieskf_posterior(pred, ieskf_res, out);
+    if (out.diag.imu_scale_anomaly) {
+      gyro_bias_ = 0.0;
+      P4_.row(3).setZero();
+      P4_.col(3).setZero();
+      P4_(3, 3) = std::max(1e-9, cfg_.gyro_bias_init_var);
+    }
     severe_kidnap_streak_ = 0;
     if (res.state == LocState::TRACKING) {
       degraded_streak_ = 0;
-  severe_kidnap_streak_ = 0;
+      severe_kidnap_streak_ = 0;
     } else if (res.state == LocState::DEGRADED) {
       ++degraded_streak_;
     }
-    update_session_submap(
-      last_pose_, *active_scan, !used_sess_only,
-      out.diag.raw_score, out.diag.raw_inlier, out.diag.wall_visibility, odom_jump);
+    update_session_submap(last_pose_, *active_scan, !used_sess_only, out.diag.raw_score,
+                          out.diag.raw_inlier, out.diag.wall_visibility, odom_jump);
     return res;
   }
 
@@ -697,27 +678,24 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     out.diag.ekf_solve_failed = true;
   }
 
-  return finalize_rejected_frame(
-    pred, P4_pred, *active_scan, delta, high_geom_conf, gate_mahal,
-    innov, max_local_xy, max_local_th, mr.pose, out);
+  return finalize_rejected_frame(pred, P4_pred, *active_scan, delta, high_geom_conf, gate_mahal,
+                                 innov, max_local_xy, max_local_th, mr.pose, out);
 }
 
-CoreOutput LocalizerCore::finalize_rejected_frame(
-  const Pose2 & pred, const Cov4 & P4_pred, const Scan & active_scan,
-  const Pose2 & delta, bool high_geom_conf, bool gate_mahal,
-  const Eigen::Vector3d & innov, double max_local_xy, double max_local_th,
-  const Pose2 & mr_pose, CoreOutput & out)
-{
+CoreOutput LocalizerCore::finalize_rejected_frame(const Pose2& pred, const Cov4& P4_pred,
+                                                  const Scan& active_scan, const Pose2& delta,
+                                                  bool high_geom_conf, bool gate_mahal,
+                                                  const Eigen::Vector3d& innov, double max_local_xy,
+                                                  double max_local_th, const Pose2& mr_pose,
+                                                  CoreOutput& out) {
   // ---------- 拒绝分支：纯预测外推 + 状态降级 + 多假设/绑架检测 ----------
   last_pose_ = pred;
   P4_ = P4_pred;
   clamp_cov_upper_spd(P4_, cfg_);
   // 仅记录高几何置信度且非退化的局部吸引盆候选，供下一帧同盆地确认后软放行；
   // 绝不对低置信度/遮挡/退化 kMahal 拒帧执行无界秩 1 协方差膨胀，避免 P4_ 被错峰毒化导致单帧误跳
-  if (high_geom_conf && !gate_mahal &&
-    std::hypot(innov(0), innov(1)) <= max_local_xy &&
-    std::abs(innov(2)) <= max_local_th)
-  {
+  if (high_geom_conf && !gate_mahal && std::hypot(innov(0), innov(1)) <= max_local_xy &&
+      std::abs(innov(2)) <= max_local_th) {
     has_mahal_soft_cand_ = true;
     mahal_soft_cand_pose_ = mr_pose;
   } else {
@@ -739,10 +717,10 @@ CoreOutput LocalizerCore::finalize_rejected_frame(
   }
 
   // DEGRADED 阶段若存在候选假设，尝试多帧验证晋升
-  if ((state_ == LocState::DEGRADED || state_ == LocState::LOST) &&
-    !hypotheses_.empty())
-  {
+  if ((state_ == LocState::DEGRADED || state_ == LocState::LOST) && !hypotheses_.empty()) {
     if (try_promote_hypotheses(active_scan, delta, out)) {
+      degraded_streak_ = 0;
+      severe_kidnap_streak_ = 0;
       has_mahal_soft_cand_ = false;
       first_fix_ = true;
       return out;
@@ -759,21 +737,21 @@ CoreOutput LocalizerCore::finalize_rejected_frame(
   } else {
     severe_kidnap_streak_ = 0;
   }
-  const bool severe_kidnap = (cfg_.severe_kidnap_frames > 0 &&
-    severe_kidnap_streak_ >= cfg_.severe_kidnap_frames);
-  const bool degraded_stuck = (state_ == LocState::DEGRADED &&
-    cfg_.degraded_to_global_frames > 0 &&
-    degraded_streak_ >= cfg_.degraded_to_global_frames);
+  const bool severe_kidnap =
+      (cfg_.severe_kidnap_frames > 0 && severe_kidnap_streak_ >= cfg_.severe_kidnap_frames);
+  const bool degraded_stuck = (state_ == LocState::DEGRADED && cfg_.degraded_to_global_frames > 0 &&
+                               degraded_streak_ >= cfg_.degraded_to_global_frames);
 
   // 主动绑架检测：连续穿墙硬矛盾、持续 DEGRADED 无法自愈或滑动窗口异常超限 → 触发 GLOBAL
   if (severe_kidnap || degraded_stuck ||
-    (cfg_.anomaly_window > 0 && cfg_.anomaly_bad_threshold > 0 &&
-    anomaly_count() >= cfg_.anomaly_bad_threshold))
-  {
+      (cfg_.anomaly_window > 0 && cfg_.anomaly_bad_threshold > 0 &&
+       anomaly_count() >= cfg_.anomaly_bad_threshold)) {
     state_ = LocState::GLOBAL;
     out.diag.kidnap_triggered = true;
     manual_global_ = false;
     reject_streak_ = 0;
+    degraded_streak_ = 0;
+    severe_kidnap_streak_ = 0;
     global_fail_streak_ = 0;
     has_mahal_soft_cand_ = false;
     anomaly_window_.clear();

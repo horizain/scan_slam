@@ -481,6 +481,9 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_mapper_regression
     test/test_mapper_regression.cpp
     scan_slam_core scan_slam_sim_lib)
+  sloc_add_gtest(test_gate_regressions
+    test/test_gate_regressions.cpp
+    scan_slam_core scan_slam_sim_lib)
 
   if(SLOC_BUILD_ROS)
     sloc_add_gtest(test_localizer_node test/test_localizer_node.cpp
