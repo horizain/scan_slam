@@ -40,6 +40,7 @@
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/common/ssmap_checksum.hpp"
 #include "scan_slam/common/ssmap_rle.hpp"
+#include "scan_slam/governor/cgroup_controller.hpp"
 #include "scan_slam/governor/governor.hpp"
 #include "scan_slam/localizer/localizer_core.hpp"
 #include "scan_slam/localizer/localizer_pipeline.hpp"
@@ -655,6 +656,117 @@ TEST(GateRegressionTest, ResourceGovernorConcurrentTickAndExternalCapture) {
   stop.store(true);
   ipc_thread.join();
   EXPECT_GE(gov.last_status().external_captures, 1u);
+}
+
+// ============================================================================
+// 12. 窗口 BnB 超时透传与含 NaN 扫描的 BEV 降采样门禁
+// ============================================================================
+TEST(GateRegressionTest, WindowedCorrelativeBnbReportsTimeoutOnTinyBudget) {
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  sloc::MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+
+  std::mt19937 rng(42);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.01;
+  const sloc::Pose2 gt(22.0, 16.0, 1.1);
+  const auto scan = sloc::sim::make_scan(grid, gt, scfg, rng);
+
+  sloc::MatchOptions wopt;
+  wopt.window_lin = 1.6;
+  wopt.window_ang = sloc::kPi;
+  wopt.step_ang = 0.03;
+  bool timed_out = false;
+  (void)sloc::windowed_correlative_bnb(field, sloc::Pose2(gt.x, gt.y, 0.0), scan, wopt, 0.0, 0.0001,
+                                       &timed_out);
+  EXPECT_TRUE(timed_out);
+}
+
+TEST(GateRegressionTest, BevFastRecallFiltersNaNBeforeSubsampling) {
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  sloc::MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+  sloc::MapBevIndex bev_idx;
+  bev_idx.build(field, 2.0);
+
+  std::mt19937 rng(42);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.01;
+  const sloc::Pose2 gt(22.0, 16.0, 1.1);
+  const auto clean = sloc::sim::make_scan(grid, gt, scfg, rng);
+
+  // 在步长 3 的位置全部插入 NaN，如果先抽样后过滤会导致全部有效点丢失
+  sloc::Scan dirty;
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+  for (std::size_t i = 0; i < clean.points.size(); ++i) {
+    dirty.points.emplace_back(nan_v, nan_v);
+    dirty.points.push_back(clean.points[i]);
+    dirty.points.emplace_back(nan_v, nan_v);
+  }
+
+  const double ang_step = sloc::compute_adaptive_ang_step(field, dirty);
+  const auto res =
+      sloc::global_relocalize_bev_first(field, bev_idx, dirty, 3, ang_step, 6, 0.0, 8, 0.78);
+  ASSERT_TRUE(res.valid);
+  EXPECT_EQ(res.source, "map_bev");
+  EXPECT_LT(std::hypot(res.pose.x - gt.x, res.pose.y - gt.y), 0.30);
+}
+
+// ============================================================================
+// 13. Cgroup v2 threaded 时序与 PID 探测清理门禁
+// ============================================================================
+TEST(GateRegressionTest, CgroupControllerEnablesSubtreeAfterThreadedAndCleansPidProbe) {
+  namespace fs = std::filesystem;
+  const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path root =
+      fs::temp_directory_path() / ("sloc_cg_v2_gate_" + std::to_string(unique_tag));
+  struct TempDirGuard {
+    fs::path dir;
+    ~TempDirGuard() {
+      std::error_code rm_ec;
+      fs::remove_all(dir, rm_ec);
+    }
+  } guard{root};
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  ASSERT_TRUE(fs::create_directories(root / "bg", ec));
+
+  // 模拟真实 cgroup2 kernfs 中的控制文件
+  {
+    std::ofstream(root / "cgroup.subtree_control") << "";
+    std::ofstream(root / "bg" / "cgroup.type") << "domain\n";
+  }
+
+  sloc::gov::CgroupController cg(root.string(), false);
+  ASSERT_TRUE(cg.cgroup_available());
+
+  // 确认 PID 探测目录已清理，不残留 .sloc_cg_probe*
+  for (const auto& entry : fs::directory_iterator(root, ec)) {
+    const std::string name = entry.path().filename().string();
+    EXPECT_EQ(name.rfind(".sloc_cg_probe", 0), std::string::npos);
+  }
+
+  // 清空 subtree_control 模拟构造期因 root_ 含进程导致 EBUSY 失败的场景
+  { std::ofstream(root / "cgroup.subtree_control", std::ios::trunc) << ""; }
+
+  sloc::gov::PoolLimits lim;
+  lim.cpus = {0, 1};
+  lim.cpu_weight = 50;
+  lim.cpu_max_pct = 30;
+  EXPECT_TRUE(cg.configure_pool(sloc::gov::WorkloadRole::kBackground, lim));
+
+  // 验证 configure_pool 切完 threaded 后重新写入了 subtree_control
+  std::ifstream ifs_type(root / "bg" / "cgroup.type");
+  std::string type_val;
+  std::getline(ifs_type, type_val);
+  EXPECT_EQ(type_val, "threaded");
+
+  std::ifstream ifs_ctrl(root / "cgroup.subtree_control");
+  std::string ctrl_val;
+  std::getline(ifs_ctrl, ctrl_val);
+  EXPECT_EQ(ctrl_val, "+cpuset");
 }
 
 }  // namespace

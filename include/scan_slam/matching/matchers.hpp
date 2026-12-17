@@ -163,7 +163,7 @@ double compute_adaptive_ang_step(const MapField& field, const Scan& scan);
 // 局部窗口分支定界相关性搜索（复用 MapField 滑窗最大值金字塔 + uint8 LUT + 下界剪枝）
 MatchResult windowed_correlative_bnb(const MapField& field, const Pose2& prior, const Scan& scan,
                                      const MatchOptions& opt, double min_score_floor = 0.0,
-                                     double max_time_ms = 0.0);
+                                     double max_time_ms = 0.0, bool* timed_out_out = nullptr);
 
 // 四态物理波束评估结果（基于精确 SDF 球面跳跃追踪）：
 //   1) STATIC_HIT    : 射线经自由空间命中真实墙面

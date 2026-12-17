@@ -20,43 +20,45 @@
 
 #include "scan_slam/governor/cpu_topology.hpp"
 
-namespace sloc::gov
-{
+namespace sloc::gov {
 
-struct PoolLimits
-{
+struct PoolLimits {
   std::vector<int> cpus;
-  int cpu_weight{100};         // cgroup v2 cpu.weight [1..10000]
-  int cpu_max_pct{0};          // 0 = max (不限流); >0 如 30 表示单核 30%
+  int cpu_weight{100};            // cgroup v2 cpu.weight [1..10000]
+  int cpu_max_pct{0};             // 0 = max (不限流); >0 如 30 表示单核 30%
   std::size_t memory_high_mb{0};  // 0 = 不限制
 };
 
-struct ApplyReport
-{
+struct ApplyReport {
   bool cgroup_used{false};
   bool affinity_applied{false};
   std::string detail;
 };
 
 class CgroupController {
-public:
-  explicit CgroupController(
-    std::string cgroup_root = "/sys/fs/cgroup/robot_governor",
-    bool dry_run = false);
+ public:
+  explicit CgroupController(std::string cgroup_root = "/sys/fs/cgroup/robot_governor",
+                            bool dry_run = false);
 
   // 为指定角色池创建/更新 cgroup v2 配额（无权限时优雅降级不抛异常）
-  bool configure_pool(WorkloadRole role, const PoolLimits & limits);
+  bool configure_pool(WorkloadRole role, const PoolLimits& limits);
 
   // 将指定线程归入角色池（优先 cgroup v2，无权限时回退 sched_setaffinity + setpriority）
-  ApplyReport apply_thread(
-    int tid, WorkloadRole role, const std::vector<int> & fallback_cpus, int nice_val);
+  ApplyReport apply_thread(int tid, WorkloadRole role, const std::vector<int>& fallback_cpus,
+                           int nice_val);
 
-  bool cgroup_available() const {return cgroup_writable_;}
-  const std::string & root() const {return root_;}
+  bool cgroup_available() const {
+    return cgroup_writable_;
+  }
+  const std::string& root() const {
+    return root_;
+  }
 
-private:
+ private:
   std::string pool_dir(WorkloadRole role) const;
-  bool write_text(const std::string & path, const std::string & val) const;
+  bool write_text(const std::string& path, const std::string& val) const;
+  void enable_subtree_controllers() const;
+  bool ensure_thread_domain(int tid) const;
 
   std::string root_;
   bool dry_run_{false};

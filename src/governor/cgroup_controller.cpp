@@ -17,14 +17,107 @@
 #if defined(__linux__)
 #include <sched.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace sloc::gov {
+
+namespace {
+
+int resolve_tgid_for_tid(int tid) {
+#if defined(__linux__)
+  if (tid <= 0) {
+    return -1;
+  }
+  std::ifstream ifs("/proc/" + std::to_string(tid) + "/status");
+  if (ifs.is_open()) {
+    std::string line;
+    while (std::getline(ifs, line)) {
+      if (line.rfind("Tgid:", 0) == 0) {
+        std::size_t pos = 5;
+        while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) {
+          ++pos;
+        }
+        try {
+          const int tgid = std::stoi(line.substr(pos));
+          if (tgid > 0) {
+            return tgid;
+          }
+        } catch (...) {
+          return -1;
+        }
+        break;
+      }
+    }
+  }
+  const int self_pid = static_cast<int>(::getpid());
+  return (tid == self_pid) ? self_pid : -1;
+#else
+  (void)tid;
+  return -1;
+#endif
+}
+
+bool process_already_in_root_subtree(int tgid, const std::string& root) {
+#if defined(__linux__)
+  constexpr std::string_view kCgroupFsPrefix = "/sys/fs/cgroup";
+  std::string_view root_sv(root);
+  if (tgid <= 0 || !root_sv.starts_with(kCgroupFsPrefix)) {
+    return false;
+  }
+  std::string_view root_rel = root_sv.substr(kCgroupFsPrefix.size());
+  while (root_rel.size() > 1 && root_rel.back() == '/') {
+    root_rel.remove_suffix(1);
+  }
+  if (root_rel.empty()) {
+    root_rel = "/";
+  } else if (root_rel.front() != '/') {
+    return false;
+  }
+  std::ifstream ifs("/proc/" + std::to_string(tgid) + "/cgroup");
+  if (!ifs.is_open()) {
+    return false;
+  }
+  std::string line;
+  while (std::getline(ifs, line)) {
+    std::string_view line_sv(line);
+    if (line_sv.starts_with("0::")) {
+      std::string_view proc_rel = line_sv.substr(3);
+      while (proc_rel.size() > 1 && proc_rel.back() == '/') {
+        proc_rel.remove_suffix(1);
+      }
+      if (proc_rel == root_rel) {
+        return true;
+      }
+      if (root_rel == "/") {
+        return !proc_rel.empty() && proc_rel.front() == '/';
+      }
+      return proc_rel.size() > root_rel.size() && proc_rel.starts_with(root_rel) &&
+             proc_rel[root_rel.size()] == '/';
+    }
+  }
+  return false;
+#else
+  (void)tgid;
+  (void)root;
+  return false;
+#endif
+}
+
+std::atomic<std::uint64_t> g_probe_seq{0};
+
+}  // namespace
 
 CgroupController::CgroupController(std::string cgroup_root, bool dry_run)
     : root_(std::move(cgroup_root)), dry_run_(dry_run) {
@@ -36,8 +129,17 @@ CgroupController::CgroupController(std::string cgroup_root, bool dry_run)
   std::error_code ec;
   fs::create_directories(root_, ec);
   if (!ec && fs::exists(root_, ec)) {
-    // cgroup2 kernfs 不允许创建任意普通文件，改用子目录创建/删除探测目录写权限
-    const fs::path probe_dir = fs::path(root_) / ".sloc_cg_probe";
+    // cgroup2 kernfs 不允许创建任意普通文件，改用带 PID+原子序号后缀的子目录探测写权限，
+    // 避免多进程及同进程多线程组件并发构造竞争
+    const std::uint64_t seq = g_probe_seq.fetch_add(1, std::memory_order_relaxed);
+#if defined(__linux__)
+    const std::string probe_name = ".sloc_cg_probe_" +
+                                   std::to_string(static_cast<std::int64_t>(::getpid())) + "_" +
+                                   std::to_string(seq);
+#else
+    const std::string probe_name = ".sloc_cg_probe_" + std::to_string(seq);
+#endif
+    const fs::path probe_dir = fs::path(root_) / probe_name;
     std::error_code probe_ec;
     if (fs::create_directory(probe_dir, probe_ec) && !probe_ec) {
       fs::remove(probe_dir, probe_ec);
@@ -47,14 +149,38 @@ CgroupController::CgroupController(std::string cgroup_root, bool dry_run)
       cgroup_writable_ = true;
     }
     if (cgroup_writable_) {
-      // 逐项委托线程级 cgroup2 控制器（memory 属于 domain-only 控制器，不与 threaded 混用）
-      const fs::path subtree_ctrl = fs::path(root_) / "cgroup.subtree_control";
-      if (fs::exists(subtree_ctrl, probe_ec) && !probe_ec) {
-        (void)write_text(subtree_ctrl.string(), "+cpu");
-        (void)write_text(subtree_ctrl.string(), "+cpuset");
-      }
+      enable_subtree_controllers();
     }
   }
+}
+
+void CgroupController::enable_subtree_controllers() const {
+  namespace fs = std::filesystem;
+  std::error_code ctrl_ec;
+  const fs::path subtree_ctrl = fs::path(root_) / "cgroup.subtree_control";
+  if (fs::exists(subtree_ctrl, ctrl_ec) && !ctrl_ec) {
+    // 逐项委托线程级 cgroup2 控制器（memory 属于 domain-only 控制器，不与 threaded 混用）
+    (void)write_text(subtree_ctrl.string(), "+cpu");
+    (void)write_text(subtree_ctrl.string(), "+cpuset");
+  }
+}
+
+bool CgroupController::ensure_thread_domain(int tid) const {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path root_procs = fs::path(root_) / "cgroup.procs";
+  if (!fs::exists(root_procs, ec) || ec) {
+    return false;
+  }
+  const int tgid = resolve_tgid_for_tid(tid);
+  if (tgid <= 0) {
+    return false;
+  }
+  // 进程已在 root_ 或其子组内时不再重写 root_/cgroup.procs，避免将已分池的兄弟线程驱逐回 root_
+  if (process_already_in_root_subtree(tgid, root_)) {
+    return false;
+  }
+  return write_text(root_procs.string(), std::to_string(tgid));
 }
 
 std::string CgroupController::pool_dir(WorkloadRole role) const {
@@ -86,11 +212,27 @@ bool CgroupController::configure_pool(WorkloadRole role, const PoolLimits& limit
     return false;
   }
 
-  // cgroup2 线程级迁移要求目标子组为 threaded 类型（普通文件系统测试目录下不存在该文件则跳过）
+  // cgroup2 线程级迁移要求目标子组为 threaded 类型：先切 threaded 让 root_ 进入 domain threaded，
+  // 再委托 root_/cgroup.subtree_control（避免 root_ 已有进程时构造期写 subtree_control 报 EBUSY）
   std::error_code type_ec;
   const std::string cgroup_type_path = dir + "/cgroup.type";
-  if (fs::exists(cgroup_type_path, type_ec) && !type_ec) {
-    (void)write_text(cgroup_type_path, "threaded");
+  const bool has_cgroup_type = fs::exists(cgroup_type_path, type_ec) && !type_ec;
+  if (has_cgroup_type) {
+    if (!write_text(cgroup_type_path, "threaded")) {
+      // 若父级 root_ 残留 domain-only 控制器（memory/io/pids）导致切 threaded 报 EOPNOTSUPP，
+      // 尝试关闭后再重试一次
+      std::error_code sub_ec;
+      const fs::path subtree_ctrl = fs::path(root_) / "cgroup.subtree_control";
+      if (fs::exists(subtree_ctrl, sub_ec) && !sub_ec) {
+        (void)write_text(subtree_ctrl.string(), "-memory");
+        (void)write_text(subtree_ctrl.string(), "-io");
+        (void)write_text(subtree_ctrl.string(), "-pids");
+      }
+      if (!write_text(cgroup_type_path, "threaded")) {
+        return false;
+      }
+    }
+    enable_subtree_controllers();
   }
 
   bool ok = true;
@@ -116,7 +258,8 @@ bool CgroupController::configure_pool(WorkloadRole role, const PoolLimits& limit
     // 测试目录时写入
     std::error_code mem_ec;
     const std::string mem_path = dir + "/memory.high";
-    if (!fs::exists(cgroup_type_path, mem_ec) || fs::exists(mem_path, mem_ec)) {
+    const bool has_mem_high = fs::exists(mem_path, mem_ec) && !mem_ec;
+    if ((!has_cgroup_type && !type_ec) || has_mem_high) {
       ok = write_text(mem_path, std::to_string(bytes)) && ok;
     }
   }
@@ -132,7 +275,11 @@ ApplyReport CgroupController::apply_thread(int tid, WorkloadRole role,
   }
   if (cgroup_writable_) {
     const std::string dir = pool_dir(role);
-    if (write_text(dir + "/cgroup.threads", std::to_string(tid))) {
+    const std::string threads_path = dir + "/cgroup.threads";
+    if (write_text(threads_path, std::to_string(tid))) {
+      rep.cgroup_used = true;
+    } else if (ensure_thread_domain(tid) && write_text(threads_path, std::to_string(tid))) {
+      // cgroup2 要求跨 domain 迁移线程前先将所属进程（tgid）迁入 root_ threaded domain
       rep.cgroup_used = true;
     }
   }

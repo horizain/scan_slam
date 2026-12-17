@@ -870,9 +870,17 @@ double compute_adaptive_ang_step(const MapField& field, const Scan& scan) {
 
 MatchResult windowed_correlative_bnb(const MapField& field, const Pose2& prior, const Scan& scan,
                                      const MatchOptions& opt, double min_score_floor,
-                                     double max_time_ms) {
+                                     double max_time_ms, bool* timed_out_out) {
+  if (timed_out_out != nullptr) {
+    *timed_out_out = false;
+  }
   const auto t_start = std::chrono::steady_clock::now();
   const bool use_time_budget = std::isfinite(max_time_ms) && max_time_ms > 0.0;
+  auto is_timed_out = [&]() {
+    return use_time_budget &&
+           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
+                   .count() >= max_time_ms;
+  };
   MatchResult res;
   if (!field.valid() || !pose_is_finite(prior) || scan.points.empty() ||
       !std::isfinite(opt.step_lin) || opt.step_lin <= 0.0 || !std::isfinite(opt.step_ang) ||
@@ -934,6 +942,12 @@ MatchResult windowed_correlative_bnb(const MapField& field, const Pose2& prior, 
   };
   std::vector<LocalAngData> ang(static_cast<std::size_t>(n_ang));
   for (int a = 0; a < n_ang; ++a) {
+    if (use_time_budget && ((a & 15) == 15) && is_timed_out()) {
+      if (timed_out_out != nullptr) {
+        *timed_out_out = true;
+      }
+      return res;
+    }
     const double th = wrap_angle(prior.theta + static_cast<double>(a - n_ang_half) * opt.step_ang);
     const double cc = std::cos(th);
     const double ss = std::sin(th);
@@ -1097,14 +1111,11 @@ MatchResult windowed_correlative_bnb(const MapField& field, const Pose2& prior, 
 
   std::vector<BnBNode> stack;
   stack.reserve(256u);
+  bool timed_out = false;
   for (int a = 0; a < n_ang; ++a) {
-    if (use_time_budget && ((a & 7) == 0)) {
-      const double el_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
-              .count();
-      if (el_ms >= max_time_ms) {
-        break;
-      }
+    if (use_time_budget && ((a & 7) == 0) && is_timed_out()) {
+      timed_out = true;
+      break;
     }
     const auto& A = ang[static_cast<std::size_t>(a)];
     for (int by = by0; by <= ymax; by += root_G) {
@@ -1118,18 +1129,16 @@ MatchResult windowed_correlative_bnb(const MapField& field, const Pose2& prior, 
       }
     }
   }
-  std::sort(stack.begin(), stack.end());
+  if (!timed_out) {
+    std::sort(stack.begin(), stack.end());
+  }
 
   std::array<BnBNode, 4> children{};
   std::int64_t expanded = 0;
-  while (!stack.empty()) {
-    if (use_time_budget && ((expanded & 255) == 0)) {
-      const double el_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
-              .count();
-      if (el_ms >= max_time_ms) {
-        break;
-      }
+  while (!timed_out && !stack.empty()) {
+    if (use_time_budget && ((expanded & 255) == 0) && is_timed_out()) {
+      timed_out = true;
+      break;
     }
     ++expanded;
     const BnBNode nd = stack.back();
@@ -1189,6 +1198,9 @@ MatchResult windowed_correlative_bnb(const MapField& field, const Pose2& prior, 
     }
   }
 
+  if (timed_out_out != nullptr) {
+    *timed_out_out = timed_out;
+  }
   if (!found) {
     return res;
   }
@@ -1423,7 +1435,10 @@ GlobalResult global_relocalize_bev_first(const MapField& field, const MapBevInde
                                          int n_hypotheses, double max_time_ms, int bev_top_k,
                                          double bev_min_accept_score) {
   const auto t0 = std::chrono::steady_clock::now();
-  if (!bev_index.empty() && field.valid() && !scan.points.empty() && bev_top_k > 0) {
+  const bool has_time_budget = std::isfinite(max_time_ms) && max_time_ms > 0.0;
+  const bool bev_budget_viable = !(has_time_budget && 0.30 * max_time_ms < 20.0);
+  if (bev_budget_viable && !bev_index.empty() && field.valid() && !scan.points.empty() &&
+      bev_top_k > 0) {
     const auto anchors = bev_index.queryTopK(scan, bev_top_k, 2.5);
     if (!anchors.empty()) {
       MatchOptions wopt;
@@ -1442,37 +1457,53 @@ GlobalResult global_relocalize_bev_first(const MapField& field, const MapBevInde
         double inlier{0.0};
         double wall_vis{0.0};
       };
+      // 先过滤非有限点再按步长抽样，避免含 NaN/Inf 的扫描或稀疏走廊扫描被过度降采样
+      std::vector<Vec2> finite_pts;
+      finite_pts.reserve(scan.points.size());
+      for (const auto& pt : scan.points) {
+        if (pt_is_finite(pt)) {
+          finite_pts.push_back(pt);
+        }
+      }
       Scan coarse_scan;
       const std::size_t step = static_cast<std::size_t>(std::max(1, beams_subsample));
-      if (step > 1u && scan.points.size() >= step * 16u) {
-        coarse_scan.points.reserve((scan.points.size() + step - 1u) / step);
-        for (std::size_t i = 0; i < scan.points.size(); i += step) {
-          coarse_scan.points.push_back(scan.points[i]);
+      if (step > 1u && finite_pts.size() >= step * 32u) {
+        coarse_scan.points.reserve((finite_pts.size() + step - 1u) / step);
+        for (std::size_t i = 0; i < finite_pts.size(); i += step) {
+          coarse_scan.points.push_back(finite_pts[i]);
         }
       }
       const Scan& bnb_scan = coarse_scan.points.empty() ? scan : coarse_scan;
 
       std::vector<BevCand> cands;
       cands.reserve(anchors.size());
-      // 保留 0.15 的 GN 精修与次优峰裕度，同时保持足够高的剪枝下界防止错锚点耗尽预算
+      // 保留 0.22 的离散粗搜到 GN 精修与次优峰裕度，防止竞争峰被过早剪枝破坏唯一峰校验
       const double score_floor =
-          (bev_min_accept_score > 0.0) ? std::clamp(bev_min_accept_score - 0.15, 0.0, 0.85) : 0.0;
+          (bev_min_accept_score > 0.0) ? std::clamp(bev_min_accept_score - 0.22, 0.0, 0.60) : 0.0;
       bool bev_truncated = false;
       for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
         const Vec2& anc = anchors[ai];
         const double elapsed_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                 .count();
-        if (max_time_ms > 0.0 && elapsed_ms >= 0.30 * max_time_ms) {
+        double per_anchor_ms = 0.0;
+        if (has_time_budget) {
+          const double bev_rem_ms = 0.30 * max_time_ms - elapsed_ms;
+          if (bev_rem_ms < 2.0) {
+            bev_truncated = true;
+            break;
+          }
+          const double rem_anchors = static_cast<double>(anchors.size() - ai);
+          per_anchor_ms = std::min(bev_rem_ms, std::max(5.0, bev_rem_ms / rem_anchors));
+        }
+        bool anchor_timed_out = false;
+        const MatchResult cand =
+            windowed_correlative_bnb(field, Pose2(anc.x(), anc.y(), 0.0), bnb_scan, wopt,
+                                     score_floor, per_anchor_ms, &anchor_timed_out);
+        if (anchor_timed_out) {
           bev_truncated = true;
           break;
         }
-        const double rem_anchors = static_cast<double>(anchors.size() - ai);
-        const double per_anchor_ms =
-            (max_time_ms > 0.0) ? std::max(5.0, (0.30 * max_time_ms - elapsed_ms) / rem_anchors)
-                                : 0.0;
-        const MatchResult cand = windowed_correlative_bnb(
-            field, Pose2(anc.x(), anc.y(), 0.0), bnb_scan, wopt, score_floor, per_anchor_ms);
         if (!cand.valid) {
           continue;
         }
@@ -1484,7 +1515,7 @@ GlobalResult global_relocalize_bev_first(const MapField& field, const MapBevInde
             evaluate_beam_physics(field, best_p, scan, gn_opt.inlier_gate, true).wall_visibility;
         cands.push_back({best_p, best_s, best_inl, wvis});
       }
-      if (!cands.empty()) {
+      if (!bev_truncated && !cands.empty()) {
         std::sort(cands.begin(), cands.end(),
                   [](const BevCand& a, const BevCand& b) { return a.score > b.score; });
         const BevCand& top = cands.front();
@@ -1513,7 +1544,7 @@ GlobalResult global_relocalize_bev_first(const MapField& field, const MapBevInde
         const bool unique_peak = (runner_up_score < 0.0) || ((top.score - runner_up_score) >= 0.04);
         const bool physics_ok = (top.wall_vis >= 0.72) && (top.inlier >= 0.62);
 
-        if (!bev_truncated && top.score >= bev_min_accept_score && physics_ok && unique_peak) {
+        if (top.score >= bev_min_accept_score && physics_ok && unique_peak) {
           GlobalResult bev_res;
           bev_res.pose = top.pose;
           bev_res.score = top.score;
@@ -1532,7 +1563,7 @@ GlobalResult global_relocalize_bev_first(const MapField& field, const MapBevInde
   // BEV 快速召回未达到高置信度门槛时，用剩余墙钟预算无缝回退全图 B&B
   const double spent_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  const double rem_ms = (max_time_ms > 0.0) ? std::max(25.0, max_time_ms - spent_ms) : 0.0;
+  const double rem_ms = has_time_budget ? std::max(25.0, max_time_ms - spent_ms) : 0.0;
   return global_correlative(field, scan, beams_subsample, ang_step, n_hypotheses, rem_ms);
 }
 
