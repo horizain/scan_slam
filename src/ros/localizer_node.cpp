@@ -27,39 +27,36 @@
 #include <bondcpp/bond.hpp>
 #endif
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
 #ifdef SLOC_HAS_NAV2_MSGS
 #include <nav2_msgs/srv/load_map.hpp>
 #endif
-#include <lifecycle_msgs/msg/state.hpp>
 #include <tf2/exceptions.hpp>
 #include <tf2/time.hpp>
+#include <tf2_ros/create_timer_ros.hpp>
 
 #include "Eigen/Geometry"
 #include "scan_slam/common/logging.hpp"
+#include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/systemd_notify.hpp"
+#include "scan_slam/common/version.hpp"
 #include "scan_slam/ros/ros_diag_helper.hpp"
 #include "service_qos.hpp"
-#include "scan_slam/common/map_io.hpp"
-#include "scan_slam/common/version.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
-namespace
-{
+namespace {
 
 constexpr double kMaxOriginYawRad = 1e-3;
 constexpr double kDegPerRad = 180.0 / kPi;
 
-bool isFinitePositive(double v)
-{
+bool isFinitePositive(double v) {
   return std::isfinite(v) && v > 0.0;
 }
 
 }  // namespace
 
-struct LocalizerNode::OptionalDeps
-{
+struct LocalizerNode::OptionalDeps {
 #ifdef SLOC_HAS_NAV2_MSGS
   rclcpp::Service<nav2_msgs::srv::LoadMap>::SharedPtr load_map_srv;
 #endif
@@ -68,62 +65,48 @@ struct LocalizerNode::OptionalDeps
 #endif
 };
 
-LocalizerNode::LocalizerNode(const rclcpp::NodeOptions & opts)
-: rclcpp_lifecycle::LifecycleNode("scan_localizer", opts),
-  opt_deps_(std::make_unique<OptionalDeps>())
-{
+LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& opts)
+    : rclcpp_lifecycle::LifecycleNode("scan_localizer", opts),
+      opt_deps_(std::make_unique<OptionalDeps>()) {
   declareParameters();
-  sensor_cb_group_ = create_callback_group(
-    rclcpp::CallbackGroupType::MutuallyExclusive);
-  work_cb_group_ = create_callback_group(
-    rclcpp::CallbackGroupType::MutuallyExclusive);
-  watchdog_cb_group_ = create_callback_group(
-    rclcpp::CallbackGroupType::MutuallyExclusive);
+  sensor_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  work_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  watchdog_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
   if (get_parameter("autostart").as_bool()) {
     autostart_timer_ = create_wall_timer(
-      std::chrono::milliseconds(0),
-      [this]() {
-        if (autostart_timer_) {
-          autostart_timer_->cancel();
-        }
-        if (get_current_state().id() !=
-        lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED)
-        {
-          return;
-        }
-        this->configure();
-        if (get_current_state().id() ==
-        lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
-        {
-          this->activate();
-        } else {
-          RCLCPP_ERROR(
-            get_logger(),
-            "autostart configure() did not reach INACTIVE; skipping activate()");
-        }
-      },
-      work_cb_group_);
+        std::chrono::milliseconds(0),
+        [this]() {
+          if (autostart_timer_) {
+            autostart_timer_->cancel();
+          }
+          if (get_current_state().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED) {
+            return;
+          }
+          this->configure();
+          if (get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
+            this->activate();
+          } else {
+            RCLCPP_ERROR(get_logger(),
+                         "autostart configure() did not reach INACTIVE; skipping activate()");
+          }
+        },
+        work_cb_group_);
   }
 }
 
 LocalizerNode::~LocalizerNode() = default;
 
-double LocalizerNode::quatToYaw(const geometry_msgs::msg::Quaternion & q)
-{
-  return std::atan2(
-    2.0 * (q.w * q.z + q.x * q.y),
-    1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+double LocalizerNode::quatToYaw(const geometry_msgs::msg::Quaternion& q) {
+  return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
 }
 
-bool LocalizerNode::isValidMatcherName(const std::string & name)
-{
-  return name == "composed" || name == "correlative" ||
-         name == "field_gn" || name == "icp_p2p" || name == "ndt";
+bool LocalizerNode::isValidMatcherName(const std::string& name) {
+  return name == "composed" || name == "correlative" || name == "field_gn" || name == "icp_p2p" ||
+         name == "ndt";
 }
 
-PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
-{
+PipelineConfig LocalizerNode::buildPipelineConfigLocked() const {
   PipelineConfig pcfg;
   pcfg.core = core_cfg_;
   pcfg.filter.self_crop_radius = scan_self_crop_radius_;
@@ -132,8 +115,7 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.likelihood_sigma = likelihood_sigma_;
   pcfg.ndt_voxel = ndt_voxel_;
   pcfg.map_max_pool_levels = map_max_pool_levels_;
-  pcfg.map_max_memory_mb =
-    static_cast<std::size_t>(std::max(0, map_max_memory_mb_));
+  pcfg.map_max_memory_mb = static_cast<std::size_t>(std::max(0, map_max_memory_mb_));
   pcfg.map_release_before_load = map_release_before_load_;
   pcfg.use_global_search = use_global_search_;
   pcfg.global_async = global_async_;
@@ -170,26 +152,21 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.online_calib.max_odom_linear_scale_err = online_calib_max_odom_scale_err_;
   pcfg.online_calib.max_odom_angular_scale_err = online_calib_max_odom_scale_err_;
   pcfg.online_calib.max_extrinsic_xy_m = online_calib_max_ext_xy_m_;
-  pcfg.online_calib.max_extrinsic_yaw_rad =
-    online_calib_max_ext_yaw_deg_ * kPi / 180.0;
+  pcfg.online_calib.max_extrinsic_yaw_rad = online_calib_max_ext_yaw_deg_ * kPi / 180.0;
   return pcfg;
 }
 
-std::shared_ptr<LocalizerPipeline> LocalizerNode::getPipeline() const
-{
+std::shared_ptr<LocalizerPipeline> LocalizerNode::getPipeline() const {
   std::lock_guard<std::mutex> slk(sensor_mtx_);
   return pipeline_;
 }
 
-Pose2 LocalizerNode::odomToPose(const nav_msgs::msg::Odometry & m) const
-{
-  const auto & p = m.pose.pose.position;
+Pose2 LocalizerNode::odomToPose(const nav_msgs::msg::Odometry& m) const {
+  const auto& p = m.pose.pose.position;
   return {p.x, p.y, quatToYaw(m.pose.pose.orientation)};
 }
 
-
-void LocalizerNode::resetResources()
-{
+void LocalizerNode::resetResources() {
   active_.store(false);
   sloc::set_log_callback(nullptr);
 
@@ -259,34 +236,29 @@ void LocalizerNode::resetResources()
   }
 }
 
-LocalizerNode::CallbackReturn LocalizerNode::on_configure(
-  const rclcpp_lifecycle::State &)
-{
+LocalizerNode::CallbackReturn LocalizerNode::on_configure(const rclcpp_lifecycle::State&) {
   if (!readAndValidateParameters()) {
     return CallbackReturn::FAILURE;
   }
 
-  RCLCPP_INFO(
-    get_logger(), "configuring scan_localizer %s (matcher=%s) [%s]",
-    sloc::version_string(), matcher_name_.c_str(), sloc::version_banner());
+  RCLCPP_INFO(get_logger(), "configuring scan_localizer %s (matcher=%s) [%s]",
+              sloc::version_string(), matcher_name_.c_str(), sloc::version_banner());
   {
     const auto logger = get_logger();
-    sloc::set_log_callback(
-      [logger](sloc::LogLevel level, const char * tag, const std::string & msg) {
-        if (level == sloc::LogLevel::kError) {
-          RCLCPP_ERROR(logger, "[%s] %s", tag, msg.c_str());
-        } else if (level == sloc::LogLevel::kWarn) {
-          RCLCPP_WARN(logger, "[%s] %s", tag, msg.c_str());
-        } else if (level == sloc::LogLevel::kInfo) {
-          RCLCPP_INFO(logger, "[%s] %s", tag, msg.c_str());
-        }
-      });
+    sloc::set_log_callback([logger](sloc::LogLevel level, const char* tag, const std::string& msg) {
+      if (level == sloc::LogLevel::kError) {
+        RCLCPP_ERROR(logger, "[%s] %s", tag, msg.c_str());
+      } else if (level == sloc::LogLevel::kWarn) {
+        RCLCPP_WARN(logger, "[%s] %s", tag, msg.c_str());
+      } else if (level == sloc::LogLevel::kInfo) {
+        RCLCPP_INFO(logger, "[%s] %s", tag, msg.c_str());
+      }
+    });
   }
 
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    auto next_pipe = std::make_shared<LocalizerPipeline>(
-      buildPipelineConfigLocked());
+    auto next_pipe = std::make_shared<LocalizerPipeline>(buildPipelineConfigLocked());
     {
       std::lock_guard<std::mutex> slk(sensor_mtx_);
       pipeline_ = std::move(next_pipe);
@@ -300,15 +272,15 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
   }
 
-  pose_pub_ = create_publisher<
-    geometry_msgs::msg::PoseWithCovarianceStamped>(pose_topic_, 10);
-  status_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
-    status_topic_, 10);
-  hypotheses_pub_ = create_publisher<geometry_msgs::msg::PoseArray>(
-    hypotheses_topic_, 10);
+  pose_pub_ = create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(pose_topic_, 10);
+  status_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(status_topic_, 10);
+  hypotheses_pub_ = create_publisher<geometry_msgs::msg::PoseArray>(hypotheses_topic_, 10);
 
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(this);
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+  auto timer_iface = std::make_shared<tf2_ros::CreateTimerROS>(get_node_base_interface(),
+                                                               get_node_timers_interface());
+  tf_buffer_->setCreateTimerInterface(timer_iface);
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
   rclcpp::SubscriptionOptions sensor_sub_opts;
@@ -320,17 +292,14 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
   rclcpp::QoS map_qos(rclcpp::KeepLast(1));
   map_qos.transient_local();
   map_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
-    map_topic_, map_qos,
-    [this](const nav_msgs::msg::OccupancyGrid::SharedPtr m) {onMap(m);},
-    work_sub_opts);
+      map_topic_, map_qos, [this](const nav_msgs::msg::OccupancyGrid::SharedPtr m) { onMap(m); },
+      work_sub_opts);
 
   // scan：单雷达用 scan_topic_；多雷达（scan_topics_.size() >= 2）首话题为主触发源
-  const std::string primary_scan_topic =
-    scan_topics_.empty() ? scan_topic_ : scan_topics_[0];
+  const std::string primary_scan_topic = scan_topics_.empty() ? scan_topic_ : scan_topics_[0];
   scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
-    primary_scan_topic, rclcpp::SensorDataQoS(),
-    [this](const sensor_msgs::msg::LaserScan::SharedPtr m) {onScan(m);},
-    work_sub_opts);
+      primary_scan_topic, rclcpp::SensorDataQoS(),
+      [this](const sensor_msgs::msg::LaserScan::SharedPtr m) { onScan(m); }, work_sub_opts);
   secondary_scan_subs_.clear();
   if (scan_topics_.size() >= 2u) {
     const std::size_t n_sec = scan_topics_.size() - 1u;
@@ -340,147 +309,135 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     }
     secondary_scan_subs_.reserve(n_sec);
     for (std::size_t idx = 0; idx < n_sec; ++idx) {
-      secondary_scan_subs_.push_back(
-        create_subscription<sensor_msgs::msg::LaserScan>(
+      secondary_scan_subs_.push_back(create_subscription<sensor_msgs::msg::LaserScan>(
           scan_topics_[idx + 1u], rclcpp::SensorDataQoS(),
-          [this, idx](const sensor_msgs::msg::LaserScan::SharedPtr m) {
-            onSecondaryScan(idx, m);
-          },
+          [this, idx](const sensor_msgs::msg::LaserScan::SharedPtr m) { onSecondaryScan(idx, m); },
           sensor_sub_opts));
     }
   }
 
   // odom / imu：独立高频传感器回调组
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-    odom_topic_, 50,
-    [this](const nav_msgs::msg::Odometry::SharedPtr m) {onOdom(m);},
-    sensor_sub_opts);
+      odom_topic_, 50, [this](const nav_msgs::msg::Odometry::SharedPtr m) { onOdom(m); },
+      sensor_sub_opts);
   imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
-    imu_topic_, rclcpp::SensorDataQoS().keep_last(50),
-    [this](const sensor_msgs::msg::Imu::SharedPtr m) {onImu(m);},
-    sensor_sub_opts);
+      imu_topic_, rclcpp::SensorDataQoS().keep_last(50),
+      [this](const sensor_msgs::msg::Imu::SharedPtr m) { onImu(m); }, sensor_sub_opts);
 
   // 地图热切换、外部全局假设与初始位姿
   map_path_sub_ = create_subscription<std_msgs::msg::String>(
-    map_path_topic_, 10,
-    [this](const std_msgs::msg::String::SharedPtr m) {onMapPath(m);},
-    work_sub_opts);
+      map_path_topic_, 10, [this](const std_msgs::msg::String::SharedPtr m) { onMapPath(m); },
+      work_sub_opts);
   hyp_sub_ = create_subscription<geometry_msgs::msg::PoseArray>(
-    global_hypotheses_topic_, 10,
-    [this](const geometry_msgs::msg::PoseArray::SharedPtr m) {
-      onHypotheses(m);
-    },
-    work_sub_opts);
-  initpose_sub_ =
-    create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
-    initialpose_topic_, 10,
-    [this](
-      const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr m) {
-      onInitialPose(m);
-    },
-    work_sub_opts);
+      global_hypotheses_topic_, 10,
+      [this](const geometry_msgs::msg::PoseArray::SharedPtr m) { onHypotheses(m); }, work_sub_opts);
+  initpose_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+      initialpose_topic_, 10,
+      [this](const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr m) {
+        onInitialPose(m);
+      },
+      work_sub_opts);
 
   // 服务
   global_srv_ = create_service<std_srvs::srv::Trigger>(
-    global_relocalize_service_,
-    [this](
-      const std_srvs::srv::Trigger::Request::SharedPtr req,
-      std_srvs::srv::Trigger::Response::SharedPtr res) {
-      onGlobalRelocalize(req, res);
-    },
-    service_qos(), work_cb_group_);
+      global_relocalize_service_,
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr req,
+             std_srvs::srv::Trigger::Response::SharedPtr res) { onGlobalRelocalize(req, res); },
+      service_qos(), work_cb_group_);
   fine_srv_ = create_service<std_srvs::srv::SetBool>(
-    set_fine_mode_service_,
-    [this](
-      const std_srvs::srv::SetBool::Request::SharedPtr req,
-      std_srvs::srv::SetBool::Response::SharedPtr res) {
-      onSetFineMode(req, res);
-    },
-    service_qos(), work_cb_group_);
+      set_fine_mode_service_,
+      [this](const std_srvs::srv::SetBool::Request::SharedPtr req,
+             std_srvs::srv::SetBool::Response::SharedPtr res) { onSetFineMode(req, res); },
+      service_qos(), work_cb_group_);
   nomotion_srv_ = create_service<std_srvs::srv::Empty>(
-    nomotion_update_service_,
-    [this](
-      const std_srvs::srv::Empty::Request::SharedPtr req,
-      std_srvs::srv::Empty::Response::SharedPtr res) {
-      onNoMotionUpdate(req, res);
-    },
-    service_qos(), work_cb_group_);
+      nomotion_update_service_,
+      [this](const std_srvs::srv::Empty::Request::SharedPtr req,
+             std_srvs::srv::Empty::Response::SharedPtr res) { onNoMotionUpdate(req, res); },
+      service_qos(), work_cb_group_);
 
 #ifdef SLOC_HAS_NAV2_MSGS
   opt_deps_->load_map_srv = create_service<nav2_msgs::srv::LoadMap>(
-    load_map_service_,
-    [this](
-      const nav2_msgs::srv::LoadMap::Request::SharedPtr req,
-      nav2_msgs::srv::LoadMap::Response::SharedPtr res) {
-      if (!req || req->map_url.empty()) {
-        res->result = nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
-        return;
-      }
-      const bool is_ssmap = req->map_url.size() >= 6 &&
-        req->map_url.compare(req->map_url.size() - 6, 6, ".ssmap") == 0;
-      const bool ok = is_ssmap ? loadMapFromSsmap(req->map_url) : loadMapFromYaml(req->map_url);
-      res->result = ok ?
-      nav2_msgs::srv::LoadMap::Response::RESULT_SUCCESS :
-      nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
-    },
-    service_qos(), work_cb_group_);
+      load_map_service_,
+      [this](const nav2_msgs::srv::LoadMap::Request::SharedPtr req,
+             nav2_msgs::srv::LoadMap::Response::SharedPtr res) {
+        if (!req || req->map_url.empty()) {
+          res->result = nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
+          return;
+        }
+        const bool is_ssmap = req->map_url.size() >= 6 &&
+                              req->map_url.compare(req->map_url.size() - 6, 6, ".ssmap") == 0;
+        const bool ok = is_ssmap ? loadMapFromSsmap(req->map_url) : loadMapFromYaml(req->map_url);
+        res->result = ok ? nav2_msgs::srv::LoadMap::Response::RESULT_SUCCESS
+                         : nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
+      },
+      service_qos(), work_cb_group_);
 #endif
 
   // TF 保活定时器
   if (tf_publish_rate_ > 0.0) {
     const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::duration<double>(1.0 / tf_publish_rate_));
+        std::chrono::duration<double>(1.0 / tf_publish_rate_));
     tf_keepalive_timer_ = create_wall_timer(
-      period, [this]() {onTfKeepaliveTimer();}, work_cb_group_);
+        period, [this]() { onTfKeepaliveTimer(); }, work_cb_group_);
   }
 
   // 独立 1 Hz 雷达断流看门狗（不依赖 tf_publish_rate，使用节点 ROS 时钟兼容 use_sim_time）
   watchdog_timer_ = create_wall_timer(
-    std::chrono::seconds(1), [this]() {onWatchdogTimer();}, watchdog_cb_group_);
+      std::chrono::seconds(1), [this]() { onWatchdogTimer(); }, watchdog_cb_group_);
 
   // 动态参数校验与热更新回调
   param_cb_handle_ = add_on_set_parameters_callback(
-    [this](const std::vector<rclcpp::Parameter> & params) {
-      return onSetParameters(params);
-    });
+      [this](const std::vector<rclcpp::Parameter>& params) { return onSetParameters(params); });
 
   // 若配置了 map_ssmap 或 map_yaml，直接加载（优先 .ssmap）；失败则返回 FAILURE 并回滚资源
   if (!map_ssmap_.empty()) {
     if (!loadMapFromSsmap(map_ssmap_)) {
-      RCLCPP_ERROR(
-        get_logger(), "map_ssmap load FAILED: %s", map_ssmap_.c_str());
+      RCLCPP_ERROR(get_logger(), "map_ssmap load FAILED: %s", map_ssmap_.c_str());
       resetResources();
       return CallbackReturn::FAILURE;
     }
     RCLCPP_INFO(get_logger(), "atlas loaded from ssmap: %s", map_ssmap_.c_str());
   } else if (!map_yaml_.empty()) {
     if (!loadMapFromYaml(map_yaml_)) {
-      RCLCPP_ERROR(
-        get_logger(), "map_yaml load FAILED: %s", map_yaml_.c_str());
+      RCLCPP_ERROR(get_logger(), "map_yaml load FAILED: %s", map_yaml_.c_str());
       resetResources();
       return CallbackReturn::FAILURE;
     }
     RCLCPP_INFO(get_logger(), "map loaded from yaml: %s", map_yaml_.c_str());
   }
 
-  RCLCPP_INFO(
-    get_logger(),
-    "configured. waiting for map on '%s' and scans on '%s'",
-    map_topic_.c_str(), scan_topic_.c_str());
+  RCLCPP_INFO(get_logger(), "configured. waiting for map on '%s' and scans on '%s'",
+              map_topic_.c_str(), scan_topic_.c_str());
   return CallbackReturn::SUCCESS;
 }
 
-LocalizerNode::CallbackReturn LocalizerNode::on_activate(
-  const rclcpp_lifecycle::State &)
-{
-  if (pose_pub_) {pose_pub_->on_activate();}
-  if (status_pub_) {status_pub_->on_activate();}
-  if (hypotheses_pub_) {hypotheses_pub_->on_activate();}
+LocalizerNode::CallbackReturn LocalizerNode::on_activate(const rclcpp_lifecycle::State&) {
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    has_scan_received_ = false;
+    scan_timed_out_ = false;
+    last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+  }
+  {
+    std::lock_guard<std::mutex> slk(sensor_mtx_);
+    for (auto& sc : secondary_scans_) {
+      sc.valid = false;
+      sc.scan = Scan{};
+    }
+  }
+  if (pose_pub_) {
+    pose_pub_->on_activate();
+  }
+  if (status_pub_) {
+    status_pub_->on_activate();
+  }
+  if (hypotheses_pub_) {
+    hypotheses_pub_->on_activate();
+  }
   active_.store(true);
 #ifdef SLOC_HAS_BOND
   if (enable_bond_ && opt_deps_) {
-    opt_deps_->bond = std::make_unique<bond::Bond>(
-      "bond", get_name(), shared_from_this());
+    opt_deps_->bond = std::make_unique<bond::Bond>("bond", get_name(), shared_from_this());
     opt_deps_->bond->setHeartbeatPeriod(0.10);
     opt_deps_->bond->setHeartbeatTimeout(4.0);
     opt_deps_->bond->start();
@@ -491,9 +448,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_activate(
   return CallbackReturn::SUCCESS;
 }
 
-LocalizerNode::CallbackReturn LocalizerNode::on_deactivate(
-  const rclcpp_lifecycle::State &)
-{
+LocalizerNode::CallbackReturn LocalizerNode::on_deactivate(const rclcpp_lifecycle::State&) {
   active_.store(false);
 #ifdef SLOC_HAS_BOND
   if (opt_deps_ && opt_deps_->bond) {
@@ -501,39 +456,52 @@ LocalizerNode::CallbackReturn LocalizerNode::on_deactivate(
     opt_deps_->bond.reset();
   }
 #endif
-  if (pose_pub_) {pose_pub_->on_deactivate();}
-  if (status_pub_) {status_pub_->on_deactivate();}
-  if (hypotheses_pub_) {hypotheses_pub_->on_deactivate();}
+  if (pose_pub_) {
+    pose_pub_->on_deactivate();
+  }
+  if (status_pub_) {
+    status_pub_->on_deactivate();
+  }
+  if (hypotheses_pub_) {
+    hypotheses_pub_->on_deactivate();
+  }
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    has_scan_received_ = false;
+    scan_timed_out_ = false;
+    last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+  }
+  {
+    std::lock_guard<std::mutex> slk(sensor_mtx_);
+    for (auto& sc : secondary_scans_) {
+      sc.valid = false;
+      sc.scan = Scan{};
+    }
+  }
   RCLCPP_INFO(get_logger(), "deactivated");
   return CallbackReturn::SUCCESS;
 }
 
-LocalizerNode::CallbackReturn LocalizerNode::on_cleanup(
-  const rclcpp_lifecycle::State &)
-{
+LocalizerNode::CallbackReturn LocalizerNode::on_cleanup(const rclcpp_lifecycle::State&) {
   resetResources();
   RCLCPP_INFO(get_logger(), "cleaned up");
   return CallbackReturn::SUCCESS;
 }
 
-LocalizerNode::CallbackReturn LocalizerNode::on_shutdown(
-  const rclcpp_lifecycle::State &)
-{
+LocalizerNode::CallbackReturn LocalizerNode::on_shutdown(const rclcpp_lifecycle::State&) {
   (void)sd_notify_stopping();
   resetResources();
   RCLCPP_INFO(get_logger(), "shut down");
   return CallbackReturn::SUCCESS;
 }
 
-bool LocalizerNode::applyMap(
-  std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
-  const std::string & map_yaml_hint)
-{
+bool LocalizerNode::applyMap(std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
+                             const std::string& map_yaml_hint) {
   auto pipe = getPipeline();
-  if (!pipe) {return false;}
-  if (!grid || grid->width <= 0 || grid->height <= 0 ||
-    !isFinitePositive(grid->resolution))
-  {
+  if (!pipe) {
+    return false;
+  }
+  if (!grid || grid->width <= 0 || grid->height <= 0 || !isFinitePositive(grid->resolution)) {
     RCLCPP_ERROR(get_logger(), "applyMap: invalid grid dimensions/resolution");
     return false;
   }
@@ -548,22 +516,20 @@ bool LocalizerNode::applyMap(
     RCLCPP_ERROR(get_logger(), "applyMap: LocalizerPipeline::load_map failed");
     return false;
   }
-  const char * switch_tag = "";
+  const char* switch_tag = "";
   if (!first) {
-    switch_tag = keep_pose ?
-      " [switched, keep_pose]" : " [switched, global_relocalize]";
+    switch_tag = keep_pose ? " [switched, keep_pose]" : " [switched, global_relocalize]";
   }
-  RCLCPP_INFO(
-    get_logger(),
-    "map applied: %dx%d @ %.3fm origin(%.2f,%.2f)%s",
-    map_w, map_h, map_res, map_ox, map_oy, switch_tag);
+  RCLCPP_INFO(get_logger(), "map applied: %dx%d @ %.3fm origin(%.2f,%.2f)%s", map_w, map_h, map_res,
+              map_ox, map_oy, switch_tag);
   return true;
 }
 
-bool LocalizerNode::loadMapFromYaml(const std::string & yaml_path)
-{
+bool LocalizerNode::loadMapFromYaml(const std::string& yaml_path) {
   auto pipe = getPipeline();
-  if (!pipe) {return false;}
+  if (!pipe) {
+    return false;
+  }
   bool keep_pose = true;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -571,18 +537,18 @@ bool LocalizerNode::loadMapFromYaml(const std::string & yaml_path)
   }
   if (!pipe->load_map_yaml(yaml_path, keep_pose)) {
     const auto diag = pipe->diagnostics_snapshot();
-    RCLCPP_ERROR(
-      get_logger(), "load_map_yaml(%s): %s",
-      yaml_path.c_str(), diag.last_map_load_error.c_str());
+    RCLCPP_ERROR(get_logger(), "load_map_yaml(%s): %s", yaml_path.c_str(),
+                 diag.last_map_load_error.c_str());
     return false;
   }
   return true;
 }
 
-bool LocalizerNode::loadMapFromSsmap(const std::string & ssmap_path)
-{
+bool LocalizerNode::loadMapFromSsmap(const std::string& ssmap_path) {
   auto pipe = getPipeline();
-  if (!pipe) {return false;}
+  if (!pipe) {
+    return false;
+  }
   bool keep_pose = true;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -590,40 +556,32 @@ bool LocalizerNode::loadMapFromSsmap(const std::string & ssmap_path)
   }
   if (!pipe->load_ssmap(ssmap_path, keep_pose)) {
     const auto diag = pipe->diagnostics_snapshot();
-    RCLCPP_ERROR(
-      get_logger(), "load_ssmap(%s): %s",
-      ssmap_path.c_str(), diag.last_map_load_error.c_str());
+    RCLCPP_ERROR(get_logger(), "load_ssmap(%s): %s", ssmap_path.c_str(),
+                 diag.last_map_load_error.c_str());
     return false;
   }
   return true;
 }
 
-void LocalizerNode::onMap(const nav_msgs::msg::OccupancyGrid::SharedPtr m)
-{
-  if (!m) {return;}
-  if (m->info.width == 0 || m->info.height == 0 ||
-    !isFinitePositive(m->info.resolution))
-  {
-    RCLCPP_ERROR(
-      get_logger(), "invalid /map metadata: %ux%u res=%.4f",
-      m->info.width, m->info.height, m->info.resolution);
+void LocalizerNode::onMap(const nav_msgs::msg::OccupancyGrid::SharedPtr m) {
+  if (!m) {
+    return;
+  }
+  if (m->info.width == 0 || m->info.height == 0 || !isFinitePositive(m->info.resolution)) {
+    RCLCPP_ERROR(get_logger(), "invalid /map metadata: %ux%u res=%.4f", m->info.width,
+                 m->info.height, m->info.resolution);
     return;
   }
   const std::size_t expected =
-    static_cast<std::size_t>(m->info.width) *
-    static_cast<std::size_t>(m->info.height);
+      static_cast<std::size_t>(m->info.width) * static_cast<std::size_t>(m->info.height);
   if (m->data.size() != expected) {
-    RCLCPP_ERROR(
-      get_logger(), "invalid /map data size: %zu != %zu",
-      m->data.size(), expected);
+    RCLCPP_ERROR(get_logger(), "invalid /map data size: %zu != %zu", m->data.size(), expected);
     return;
   }
   const double origin_yaw = quatToYaw(m->info.origin.orientation);
   if (std::abs(origin_yaw) > kMaxOriginYawRad) {
-    RCLCPP_WARN(
-      get_logger(),
-      "rejecting /map with non-zero origin orientation yaw=%.4f rad",
-      origin_yaw);
+    RCLCPP_WARN(get_logger(), "rejecting /map with non-zero origin orientation yaw=%.4f rad",
+                origin_yaw);
     return;
   }
 
@@ -644,28 +602,35 @@ void LocalizerNode::onMap(const nav_msgs::msg::OccupancyGrid::SharedPtr m)
   applyMap(std::move(grid), keep_pose);
 }
 
-void LocalizerNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr m)
-{
-  if (!m) {return;}
+void LocalizerNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr m) {
+  if (!m) {
+    return;
+  }
   auto pipe = getPipeline();
-  if (!pipe) {return;}
+  if (!pipe) {
+    return;
+  }
   const Pose2 pose = odomToPose(*m);
   rclcpp::Time stamp(m->header.stamp);
   if (stamp.nanoseconds() == 0) {
     stamp = now();
   }
-  pipe->push_odom(
-    stamp.seconds(), pose,
-    m->twist.twist.linear.x, m->twist.twist.linear.y, m->twist.twist.angular.z);
+  pipe->push_odom(stamp.seconds(), pose, m->twist.twist.linear.x, m->twist.twist.linear.y,
+                  m->twist.twist.angular.z);
 }
 
-void LocalizerNode::onImu(const sensor_msgs::msg::Imu::SharedPtr m)
-{
-  if (!m) {return;}
+void LocalizerNode::onImu(const sensor_msgs::msg::Imu::SharedPtr m) {
+  if (!m) {
+    return;
+  }
   const double wz = m->angular_velocity.z;
-  if (!std::isfinite(wz)) {return;}
+  if (!std::isfinite(wz)) {
+    return;
+  }
   auto pipe = getPipeline();
-  if (!pipe) {return;}
+  if (!pipe) {
+    return;
+  }
   rclcpp::Time stamp(m->header.stamp);
   if (stamp.nanoseconds() == 0) {
     stamp = now();
@@ -674,32 +639,31 @@ void LocalizerNode::onImu(const sensor_msgs::msg::Imu::SharedPtr m)
   double bad_dt = 0.0;
   double roll_sample = 0.0;
   double pitch_sample = 0.0;
-  if (quat_to_roll_pitch(
-      m->orientation.w, m->orientation.x, m->orientation.y, m->orientation.z,
-      roll_sample, pitch_sample))
-  {
-    std::lock_guard<std::mutex> lk(sensor_mtx_);
-    imu_roll_ = roll_sample;
-    imu_pitch_ = pitch_sample;
-    has_imu_tilt_ = true;
-  }
-  if (std::isfinite(roll_sample) && std::isfinite(pitch_sample)) {
+  if (m->orientation_covariance[0] >= 0.0 &&
+      quat_to_roll_pitch(m->orientation.w, m->orientation.x, m->orientation.y, m->orientation.z,
+                         roll_sample, pitch_sample) &&
+      std::isfinite(roll_sample) && std::isfinite(pitch_sample)) {
+    {
+      std::lock_guard<std::mutex> lk(sensor_mtx_);
+      imu_roll_ = roll_sample;
+      imu_pitch_ = pitch_sample;
+      has_imu_tilt_ = true;
+    }
     pipe->push_imu_tilt(roll_sample, pitch_sample);
   }
   if (!pipe->push_imu_gyro(stamp.seconds(), wz, max_dt, &bad_dt)) {
-    RCLCPP_WARN_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "dropping IMU sample with invalid dt=%.4f s (max=%.3f s)",
-      bad_dt, max_dt);
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                         "dropping IMU sample with invalid dt=%.4f s (max=%.3f s)", bad_dt, max_dt);
   }
 }
 
-void LocalizerNode::onMapPath(const std_msgs::msg::String::SharedPtr m)
-{
-  if (!m || m->data.empty()) {return;}
+void LocalizerNode::onMapPath(const std_msgs::msg::String::SharedPtr m) {
+  if (!m || m->data.empty()) {
+    return;
+  }
   RCLCPP_INFO(get_logger(), "map switch requested: %s", m->data.c_str());
-  const bool is_ssmap = m->data.size() >= 6 &&
-    m->data.compare(m->data.size() - 6, 6, ".ssmap") == 0;
+  const bool is_ssmap =
+      m->data.size() >= 6 && m->data.compare(m->data.size() - 6, 6, ".ssmap") == 0;
   if (is_ssmap) {
     loadMapFromSsmap(m->data);
   } else {
@@ -707,27 +671,27 @@ void LocalizerNode::onMapPath(const std_msgs::msg::String::SharedPtr m)
   }
 }
 
-void LocalizerNode::onHypotheses(
-  const geometry_msgs::msg::PoseArray::SharedPtr m)
-{
-  if (!m) {return;}
+void LocalizerNode::onHypotheses(const geometry_msgs::msg::PoseArray::SharedPtr m) {
+  if (!m) {
+    return;
+  }
   auto pipe = getPipeline();
-  if (!pipe) {return;}
+  if (!pipe) {
+    return;
+  }
   std::string map_frame;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     map_frame = map_frame_;
   }
   if (!m->header.frame_id.empty() && m->header.frame_id != map_frame) {
-    RCLCPP_WARN(
-      get_logger(),
-      "ignoring global_hypotheses in frame '%s' (expected '%s')",
-      m->header.frame_id.c_str(), map_frame.c_str());
+    RCLCPP_WARN(get_logger(), "ignoring global_hypotheses in frame '%s' (expected '%s')",
+                m->header.frame_id.c_str(), map_frame.c_str());
     return;
   }
   std::vector<Pose2> ext_poses;
   ext_poses.reserve(m->poses.size());
-  for (const auto & p : m->poses) {
+  for (const auto& p : m->poses) {
     const double yaw = quatToYaw(p.orientation);
     if (std::isfinite(p.position.x) && std::isfinite(p.position.y) && std::isfinite(yaw)) {
       ext_poses.emplace_back(p.position.x, p.position.y, yaw);
@@ -737,14 +701,10 @@ void LocalizerNode::onHypotheses(
     return;
   }
   pipe->add_hypotheses(ext_poses);
-  RCLCPP_INFO(
-    get_logger(), "external hypotheses received: %zu",
-    ext_poses.size());
+  RCLCPP_INFO(get_logger(), "external hypotheses received: %zu", ext_poses.size());
 }
 
-bool LocalizerNode::lookupOdomAt(
-  const rclcpp::Time & stamp, Pose2 & out, bool & stale)
-{
+bool LocalizerNode::lookupOdomAt(const rclcpp::Time& stamp, Pose2& out, bool& stale) {
   stale = false;
   std::string odom_frame;
   std::string base_frame;
@@ -765,20 +725,20 @@ bool LocalizerNode::lookupOdomAt(
       if (stamp.nanoseconds() != 0) {
         query = tf2::TimePoint(std::chrono::nanoseconds(stamp.nanoseconds()));
       }
-      const auto tf = tf_buffer_->lookupTransform(
-        odom_frame, base_frame, query, tf2::durationFromSec(timeout));
-      out = Pose2(
-        tf.transform.translation.x,
-        tf.transform.translation.y,
-        quatToYaw(tf.transform.rotation));
+      const auto tf =
+          tf_buffer_->lookupTransform(odom_frame, base_frame, query, tf2::durationFromSec(timeout));
+      out = Pose2(tf.transform.translation.x, tf.transform.translation.y,
+                  quatToYaw(tf.transform.rotation));
       return true;
-    } catch (const tf2::TransformException &) {
+    } catch (const tf2::TransformException&) {
       // 回退至 LocalizerPipeline 里程计环形缓冲插值
     }
   }
 
   auto pipe = getPipeline();
-  if (!pipe) {return false;}
+  if (!pipe) {
+    return false;
+  }
   const double query_s = stamp.nanoseconds() > 0 ? stamp.seconds() : 0.0;
   double stale_age_s = 0.0;
   if (!pipe->lookup_odom(query_s, out, timeout_s, stale, stale_age_s)) {
@@ -786,18 +746,16 @@ bool LocalizerNode::lookupOdomAt(
   }
   if (stale) {
     RCLCPP_WARN_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "odom is stale/out-of-range by %.3f s (timeout=%.2f s); falling back to odomless",
-      stale_age_s, timeout_s);
+        get_logger(), *get_clock(), 2000,
+        "odom is stale/out-of-range by %.3f s (timeout=%.2f s); falling back to odomless",
+        stale_age_s, timeout_s);
     return false;
   }
   return true;
 }
 
-bool LocalizerNode::parseLaserScan(
-  const sensor_msgs::msg::LaserScan & msg,
-  bool populate_origins, Scan & out_scan, rclcpp::Time & out_stamp)
-{
+bool LocalizerNode::parseLaserScan(const sensor_msgs::msg::LaserScan& msg, bool populate_origins,
+                                   Scan& out_scan, rclcpp::Time& out_stamp, bool require_tf) {
   std::string base_frame;
   int subsample = 1;
   double range_max_override = 0.0;
@@ -840,9 +798,7 @@ bool LocalizerNode::parseLaserScan(
   bool use_3d_tf = false;
   Eigen::Matrix3d R_bl = Eigen::Matrix3d::Identity();
   Eigen::Vector3d t_bl = Eigen::Vector3d::Zero();
-  if (tf_buffer_ && !msg.header.frame_id.empty() &&
-    msg.header.frame_id != base_frame)
-  {
+  if (tf_buffer_ && !msg.header.frame_id.empty() && msg.header.frame_id != base_frame) {
     try {
       tf2::TimePoint query = tf2::TimePointZero;
       if (out_stamp.nanoseconds() != 0) {
@@ -850,28 +806,28 @@ bool LocalizerNode::parseLaserScan(
       }
       geometry_msgs::msg::TransformStamped tf;
       try {
-        tf = tf_buffer_->lookupTransform(
-          base_frame, msg.header.frame_id, query,
-          tf2::durationFromSec(tf_timeout));
-      } catch (const tf2::ExtrapolationException &) {
-        tf = tf_buffer_->lookupTransform(
-          base_frame, msg.header.frame_id, tf2::TimePointZero,
-          tf2::durationFromSec(tf_timeout));
+        tf = tf_buffer_->lookupTransform(base_frame, msg.header.frame_id, query,
+                                         tf2::durationFromSec(tf_timeout));
+      } catch (const tf2::ExtrapolationException&) {
+        tf = tf_buffer_->lookupTransform(base_frame, msg.header.frame_id, tf2::TimePointZero,
+                                         tf2::durationFromSec(tf_timeout));
       }
-      const auto & q = tf.transform.rotation;
+      const auto& q = tf.transform.rotation;
       Eigen::Quaterniond eq(q.w, q.x, q.y, q.z);
       if (eq.norm() > 1e-6) {
         eq.normalize();
         R_bl = eq.toRotationMatrix();
-        t_bl = Eigen::Vector3d(
-          tf.transform.translation.x,
-          tf.transform.translation.y,
-          tf.transform.translation.z);
+        t_bl = Eigen::Vector3d(tf.transform.translation.x, tf.transform.translation.y,
+                               tf.transform.translation.z);
         use_3d_tf = true;
       }
-    } catch (const tf2::TransformException &) {
+    } catch (const tf2::TransformException&) {
       use_3d_tf = false;
     }
+  }
+  const bool need_tf_lookup = !msg.header.frame_id.empty() && msg.header.frame_id != base_frame;
+  if (require_tf && need_tf_lookup && !use_3d_tf) {
+    return false;
   }
 
   const Vec2 origin_b = use_3d_tf ? Vec2(t_bl.x(), t_bl.y()) : Vec2(lx, ly);
@@ -898,11 +854,10 @@ bool LocalizerNode::parseLaserScan(
   }
 
   double beam_dt = 0.0;
-  const bool valid_inc = std::isfinite(msg.time_increment) &&
-    msg.time_increment > 0.0f &&
-    static_cast<double>(n) * static_cast<double>(msg.time_increment) <= 0.5;
-  const bool valid_scan_t = std::isfinite(msg.scan_time) &&
-    msg.scan_time > 0.0f && msg.scan_time <= 0.5 && n > 1;
+  const bool valid_inc = std::isfinite(msg.time_increment) && msg.time_increment > 0.0f &&
+                         static_cast<double>(n) * static_cast<double>(msg.time_increment) <= 0.5;
+  const bool valid_scan_t =
+      std::isfinite(msg.scan_time) && msg.scan_time > 0.0f && msg.scan_time <= 0.5 && n > 1;
   if (valid_inc) {
     beam_dt = static_cast<double>(msg.time_increment);
   } else if (valid_scan_t) {
@@ -924,10 +879,14 @@ bool LocalizerNode::parseLaserScan(
   const double ls = std::sin(lth);
   for (int i = 0; i < n; i += step) {
     const double r = static_cast<double>(msg.ranges[static_cast<std::size_t>(i)]);
-    if (!std::isfinite(r) || r <= 0.0 || r < rmin || r >= rmax) {continue;}
+    if (!std::isfinite(r) || r <= 0.0 || r < rmin || r >= rmax) {
+      continue;
+    }
     const double a = static_cast<double>(msg.angle_min) +
-      static_cast<double>(msg.angle_increment) * static_cast<double>(i);
-    if (!std::isfinite(a)) {continue;}
+                     static_cast<double>(msg.angle_increment) * static_cast<double>(i);
+    if (!std::isfinite(a)) {
+      continue;
+    }
     const double px = r * std::cos(a);
     const double py = r * std::sin(a);
     double bx = 0.0;
@@ -941,9 +900,8 @@ bool LocalizerNode::parseLaserScan(
     }
     if (apply_tilt) {
       Vec2 horiz;
-      if (!project_3d_point_tilt_compensated(
-          p_base, cur_roll, cur_pitch, tilt_min_z, tilt_max_z, horiz))
-      {
+      if (!project_3d_point_tilt_compensated(p_base, cur_roll, cur_pitch, tilt_min_z, tilt_max_z,
+                                             horiz)) {
         continue;
       }
       bx = horiz.x();
@@ -975,25 +933,25 @@ bool LocalizerNode::parseLaserScan(
   return !out_scan.points.empty();
 }
 
-void LocalizerNode::onSecondaryScan(
-  std::size_t idx, const sensor_msgs::msg::LaserScan::SharedPtr m)
-{
-  if (!active_.load() || !m) {return;}
+void LocalizerNode::onSecondaryScan(std::size_t idx,
+                                    const sensor_msgs::msg::LaserScan::SharedPtr m) {
+  if (!active_.load() || !m) {
+    return;
+  }
   Scan parsed;
   rclcpp::Time stamp(0, 0, get_clock()->get_clock_type());
-  if (!parseLaserScan(*m, true, parsed, stamp)) {
+  if (!parseLaserScan(*m, true, parsed, stamp, /*require_tf=*/true)) {
     auto pipe = getPipeline();
     if (pipe) {
       const double ts = stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
-      pipe->report_external_fault(make_fault(
-        ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
-        FaultCode::kRosTfExtrinsicFailed, static_cast<double>(idx), 0.0,
-        "secondary lidar TF extrinsic lookup or scan parse failed"));
+      pipe->report_external_fault(
+          make_fault(ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
+                     FaultCode::kRosTfExtrinsicFailed, static_cast<double>(idx), 0.0,
+                     "secondary lidar TF extrinsic lookup or scan parse failed"));
     }
     return;
   }
-  const double stamp_s =
-    stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
+  const double stamp_s = stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
   std::lock_guard<std::mutex> slk(sensor_mtx_);
   if (idx < secondary_scans_.size()) {
     parsed.sensor_ids.assign(parsed.points.size(), static_cast<std::uint8_t>(idx + 1u));
@@ -1003,11 +961,14 @@ void LocalizerNode::onSecondaryScan(
   }
 }
 
-void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
-{
-  if (!active_.load() || !m) {return;}
+void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m) {
+  if (!active_.load() || !m) {
+    return;
+  }
   auto pipe = getPipeline();
-  if (!pipe || !pipe->has_map()) {return;}
+  if (!pipe || !pipe->has_map()) {
+    return;
+  }
 
   int min_pts = 10;
   bool multi_lidar = false;
@@ -1023,21 +984,22 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
   rclcpp::Time scan_stamp(0, 0, get_clock()->get_clock_type());
   if (!parseLaserScan(*m, multi_lidar, scan, scan_stamp)) {
     const double ts = scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
-    pipe->report_external_fault(make_fault(
-      ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
-      FaultCode::kEmptyOrInvalidScan, static_cast<double>(m->ranges.size()), 0.0,
-      "primary lidar parseLaserScan failed or empty"));
+    pipe->report_external_fault(make_fault(ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
+                                           FaultCode::kEmptyOrInvalidScan,
+                                           static_cast<double>(m->ranges.size()), 0.0,
+                                           "primary lidar parseLaserScan failed or empty"));
   }
 
   if (multi_lidar) {
     scan.sensor_ids.assign(scan.points.size(), 0u);
-    const double primary_s =
-      scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
+    const double primary_s = scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
     std::vector<SecondaryScanCache> sec_copy;
     {
       std::lock_guard<std::mutex> slk(sensor_mtx_);
-      for (const auto & sec : secondary_scans_) {
-        if (!sec.valid || sec.scan.points.empty()) {continue;}
+      for (const auto& sec : secondary_scans_) {
+        if (!sec.valid || sec.scan.points.empty()) {
+          continue;
+        }
         if (std::abs(primary_s - sec.stamp_s) <= sync_win_s) {
           sec_copy.push_back(sec);
         }
@@ -1046,38 +1008,38 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     Pose2 odom_primary{};
     bool stale_p = false;
     double age_p = 0.0;
-    const bool has_p_odom = pipe->lookup_odom(
-      primary_s, odom_primary, sync_win_s, stale_p, age_p) && !stale_p;
+    const bool has_p_odom =
+        pipe->lookup_odom(primary_s, odom_primary, sync_win_s, stale_p, age_p) && !stale_p;
     double vx = 0.0;
     double vy = 0.0;
     double wz = 0.0;
     pipe->estimate_twist(primary_s, max_imu_dt_.load(), vx, vy, wz);
 
-    for (const auto & sec : sec_copy) {
+    for (const auto& sec : sec_copy) {
       const double dt = sec.stamp_s - primary_s;
       Pose2 delta_p_to_s{};
       if (std::abs(dt) > 1e-4) {
         Pose2 odom_sec{};
         bool stale_s = false;
         double age_s = 0.0;
-        const bool has_s_odom = has_p_odom && pipe->lookup_odom(
-          sec.stamp_s, odom_sec, sync_win_s, stale_s, age_s) && !stale_s;
+        const bool has_s_odom =
+            has_p_odom && pipe->lookup_odom(sec.stamp_s, odom_sec, sync_win_s, stale_s, age_s) &&
+            !stale_s;
         if (has_s_odom) {
           delta_p_to_s = odom_primary.inverse() * odom_sec;
         } else {
           delta_p_to_s = Pose2(vx * dt, vy * dt, wrap_angle(wz * dt));
         }
       }
-      const Scan aligned = (std::abs(dt) > 1e-4) ?
-        transform_scan_with_origins(delta_p_to_s, sec.scan) : sec.scan;
+      const Scan aligned =
+          (std::abs(dt) > 1e-4) ? transform_scan_with_origins(delta_p_to_s, sec.scan) : sec.scan;
       append_aligned_scan(scan, aligned);
     }
   }
   if (static_cast<int>(scan.points.size()) < min_pts) {
-    RCLCPP_WARN_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "dropping scan with %zu valid points (< min_scan_points=%d)",
-      scan.points.size(), min_pts);
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                         "dropping scan with %zu valid points (< min_scan_points=%d)",
+                         scan.points.size(), min_pts);
     return;
   }
 
@@ -1086,8 +1048,7 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
   const bool have_odom = lookupOdomAt(scan_stamp, odom_at_scan, odom_stale);
 
   const rclcpp::Time rx_now = now();
-  const rclcpp::Time eff_scan_stamp =
-    scan_stamp.nanoseconds() == 0 ? rx_now : scan_stamp;
+  const rclcpp::Time eff_scan_stamp = scan_stamp.nanoseconds() == 0 ? rx_now : scan_stamp;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     has_scan_received_ = true;
@@ -1097,8 +1058,8 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
 
   const std::uint64_t map_epoch_before = pipe->map_epoch();
   double scan_ms = 0.0;
-  const CoreOutput out = pipe->process_scan_with_odom(
-    eff_scan_stamp.seconds(), scan, have_odom, odom_at_scan, true, &scan_ms);
+  const CoreOutput out = pipe->process_scan_with_odom(eff_scan_stamp.seconds(), scan, have_odom,
+                                                      odom_at_scan, true, &scan_ms);
   const std::uint64_t map_epoch_after = pipe->map_epoch();
   if (map_epoch_after != map_epoch_before) {
     return;
@@ -1111,46 +1072,43 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
 }
 
 void LocalizerNode::onInitialPose(
-  const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr m)
-{
-  if (!m) {return;}
+    const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr m) {
+  if (!m) {
+    return;
+  }
   auto pipe = getPipeline();
-  if (!pipe) {return;}
+  if (!pipe) {
+    return;
+  }
   std::string map_frame;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     map_frame = map_frame_;
   }
   if (!m->header.frame_id.empty() && m->header.frame_id != map_frame) {
-    RCLCPP_WARN(
-      get_logger(),
-      "ignoring initialpose in frame '%s' (expected '%s')",
-      m->header.frame_id.c_str(), map_frame.c_str());
+    RCLCPP_WARN(get_logger(), "ignoring initialpose in frame '%s' (expected '%s')",
+                m->header.frame_id.c_str(), map_frame.c_str());
     return;
   }
 
-  const auto & p = m->pose.pose.position;
+  const auto& p = m->pose.pose.position;
   const Pose2 pose(p.x, p.y, quatToYaw(m->pose.pose.orientation));
 
   constexpr int kIdx[3] = {0, 1, 5};
   Cov3 cov = Cov3::Zero();
   for (int i = 0; i < 3; ++i) {
     for (int j = 0; j < 3; ++j) {
-      cov(i, j) =
-        m->pose.covariance[static_cast<std::size_t>(6 * kIdx[i] + kIdx[j])];
+      cov(i, j) = m->pose.covariance[static_cast<std::size_t>(6 * kIdx[i] + kIdx[j])];
     }
   }
 
   pipe->set_initial_pose(pose, cov);
-  RCLCPP_INFO(
-    get_logger(), "initial pose set: (%.2f, %.2f, %.1f deg)",
-    pose.x, pose.y, pose.theta * kDegPerRad);
+  RCLCPP_INFO(get_logger(), "initial pose set: (%.2f, %.2f, %.1f deg)", pose.x, pose.y,
+              pose.theta * kDegPerRad);
 }
 
-void LocalizerNode::onGlobalRelocalize(
-  const std_srvs::srv::Trigger::Request::SharedPtr,
-  std_srvs::srv::Trigger::Response::SharedPtr res)
-{
+void LocalizerNode::onGlobalRelocalize(const std_srvs::srv::Trigger::Request::SharedPtr,
+                                       std_srvs::srv::Trigger::Response::SharedPtr res) {
   auto pipe = getPipeline();
   if (!pipe) {
     res->success = false;
@@ -1166,10 +1124,8 @@ void LocalizerNode::onGlobalRelocalize(
   }
 }
 
-void LocalizerNode::onSetFineMode(
-  const std_srvs::srv::SetBool::Request::SharedPtr req,
-  std_srvs::srv::SetBool::Response::SharedPtr res)
-{
+void LocalizerNode::onSetFineMode(const std_srvs::srv::SetBool::Request::SharedPtr req,
+                                  std_srvs::srv::SetBool::Response::SharedPtr res) {
   auto pipe = getPipeline();
   if (!pipe) {
     res->success = false;
@@ -1178,29 +1134,31 @@ void LocalizerNode::onSetFineMode(
   }
   pipe->set_fine_mode(req->data);
   res->success = true;
-  res->message = req->data ?
-    "fine mode (docking) enabled" : "fine mode disabled";
+  res->message = req->data ? "fine mode (docking) enabled" : "fine mode disabled";
   RCLCPP_INFO(get_logger(), "%s", res->message.c_str());
 }
 
-void LocalizerNode::onNoMotionUpdate(
-  const std_srvs::srv::Empty::Request::SharedPtr,
-  std_srvs::srv::Empty::Response::SharedPtr)
-{
-  if (!active_.load()) {return;}
+void LocalizerNode::onNoMotionUpdate(const std_srvs::srv::Empty::Request::SharedPtr,
+                                     std_srvs::srv::Empty::Response::SharedPtr) {
+  if (!active_.load()) {
+    return;
+  }
   auto pipe = getPipeline();
-  if (!pipe || !pipe->has_map()) {return;}
+  if (!pipe || !pipe->has_map()) {
+    return;
+  }
 
   const rclcpp::Time update_stamp = now();
   double scan_timeout_s = 0.0;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    if (!has_scan_received_) {return;}
+    if (!has_scan_received_) {
+      return;
+    }
     scan_timeout_s = scan_timeout_;
     if (scan_timed_out_) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000,
-        "ignoring nomotion_update: laser scan stream has timed out");
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                           "ignoring nomotion_update: laser scan stream has timed out");
       return;
     }
     if (scan_timeout_s > 0.0 && last_scan_rx_stamp_.nanoseconds() > 0) {
@@ -1208,9 +1166,9 @@ void LocalizerNode::onNoMotionUpdate(
       if (!std::isfinite(scan_age_s) || scan_age_s > scan_timeout_s) {
         scan_timed_out_ = true;
         RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 2000,
-          "ignoring nomotion_update: cached scan age %.2fs exceeds scan_timeout %.2fs",
-          scan_age_s, scan_timeout_s);
+            get_logger(), *get_clock(), 2000,
+            "ignoring nomotion_update: cached scan age %.2fs exceeds scan_timeout %.2fs",
+            scan_age_s, scan_timeout_s);
         return;
       }
     }
@@ -1219,9 +1177,7 @@ void LocalizerNode::onNoMotionUpdate(
   const std::uint64_t map_epoch_before = pipe->map_epoch();
   CoreOutput out;
   double scan_ms = 0.0;
-  if (!pipe->nomotion_update(
-      update_stamp.seconds(), out, &scan_ms, scan_timeout_s))
-  {
+  if (!pipe->nomotion_update(update_stamp.seconds(), out, &scan_ms, scan_timeout_s)) {
     return;
   }
   if (pipe->map_epoch() != map_epoch_before) {
@@ -1234,9 +1190,10 @@ void LocalizerNode::onNoMotionUpdate(
   publishOutputs(snap, update_stamp);
 }
 
-void LocalizerNode::onTfKeepaliveTimer()
-{
-  if (!active_.load()) {return;}
+void LocalizerNode::onTfKeepaliveTimer() {
+  if (!active_.load()) {
+    return;
+  }
   auto pipe = getPipeline();
   if (!pipe || !pipe->has_map() || pipe->state() == LocState::UNINIT) {
     return;
@@ -1256,7 +1213,9 @@ void LocalizerNode::onTfKeepaliveTimer()
   }
   const Pose2 mo = pipe->map_to_odom();
 
-  if (!tf_broadcaster_) {return;}
+  if (!tf_broadcaster_) {
+    return;
+  }
   geometry_msgs::msg::TransformStamped tf;
   tf.header.stamp = now() + rclcpp::Duration::from_seconds(tol);
   tf.header.frame_id = map_frame;
@@ -1268,8 +1227,7 @@ void LocalizerNode::onTfKeepaliveTimer()
   tf_broadcaster_->sendTransform(tf);
 }
 
-void LocalizerNode::onWatchdogTimer()
-{
+void LocalizerNode::onWatchdogTimer() {
   // 校验核心锁未死锁后向 systemd 喂狗（WatchdogSec）
   {
     auto pipe = getPipeline();
@@ -1278,7 +1236,9 @@ void LocalizerNode::onWatchdogTimer()
   }
   (void)sd_notify_watchdog();
 
-  if (!active_.load()) {return;}
+  if (!active_.load()) {
+    return;
+  }
 
   const rclcpp::Time t_now = now();
   double scan_age_s = 0.0;
@@ -1306,10 +1266,9 @@ void LocalizerNode::onWatchdogTimer()
     return;
   }
 
-  RCLCPP_WARN_THROTTLE(
-    get_logger(), *get_clock(), 2000,
-    "scan stream timeout: %.2f s since last scan (> %.2f s)",
-    scan_age_s, timeout_s);
+  RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                       "scan stream timeout: %.2f s since last scan (> %.2f s)", scan_age_s,
+                       timeout_s);
 
   using diagnostic_msgs::msg::DiagnosticStatus;
   diagnostic_msgs::msg::DiagnosticArray da;
@@ -1330,10 +1289,9 @@ void LocalizerNode::onWatchdogTimer()
   status_pub_->publish(da);
 }
 
-LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshot(
-  const LocalizerPipeline & pipe,
-  const CoreOutput & out, bool odom_stale, double scan_ms) const
-{
+LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshot(const LocalizerPipeline& pipe,
+                                                           const CoreOutput& out, bool odom_stale,
+                                                           double scan_ms) const {
   const PipelineDiagnostics diag = pipe.diagnostics_snapshot(&out);
   OutputSnapshot snap;
   snap.out = out;
@@ -1371,16 +1329,15 @@ LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshot(
   return snap;
 }
 
-void LocalizerNode::publishOutputs(
-  const OutputSnapshot & snap, const rclcpp::Time & stamp)
-{
-  if (!active_.load()) {return;}
+void LocalizerNode::publishOutputs(const OutputSnapshot& snap, const rclcpp::Time& stamp) {
+  if (!active_.load()) {
+    return;
+  }
 
   // 1) TF: map -> odom
   if (snap.publish_tf && tf_broadcaster_) {
     geometry_msgs::msg::TransformStamped tf;
-    tf.header.stamp = stamp + rclcpp::Duration::from_seconds(
-      snap.transform_tolerance);
+    tf.header.stamp = stamp + rclcpp::Duration::from_seconds(snap.transform_tolerance);
     tf.header.frame_id = snap.map_frame;
     tf.child_frame_id = snap.odom_frame;
     tf.transform.translation.x = snap.map_to_odom.x;
@@ -1404,7 +1361,7 @@ void LocalizerNode::publishOutputs(
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j) {
         pm.pose.covariance[static_cast<std::size_t>(6 * kIdx[i] + kIdx[j])] =
-          snap.out.covariance(i, j);
+            snap.out.covariance(i, j);
       }
     }
     pose_pub_->publish(pm);
@@ -1416,7 +1373,7 @@ void LocalizerNode::publishOutputs(
     pa.header.stamp = stamp;
     pa.header.frame_id = snap.map_frame;
     pa.poses.reserve(snap.hypotheses.size());
-    for (const auto & h : snap.hypotheses) {
+    for (const auto& h : snap.hypotheses) {
       geometry_msgs::msg::Pose pose_msg;
       pose_msg.position.x = h.x;
       pose_msg.position.y = h.y;
@@ -1437,8 +1394,7 @@ void LocalizerNode::publishOutputs(
     st.hardware_id = snap.base_frame;
     switch (snap.out.state) {
       case LocState::TRACKING:
-        st.level = snap.odom_stale ? DiagnosticStatus::WARN :
-          DiagnosticStatus::OK;
+        st.level = snap.odom_stale ? DiagnosticStatus::WARN : DiagnosticStatus::OK;
         st.message = snap.odom_stale ? "TRACKING (odom stale)" : "TRACKING";
         break;
       case LocState::DEGRADED:
@@ -1576,17 +1532,14 @@ void LocalizerNode::publishOutputs(
       if (snap.calib.alarm != CalibAlarm::kNone) {
         if (st.level == DiagnosticStatus::OK) {
           st.level = DiagnosticStatus::WARN;
-          st.message = std::string("TRACKING (") +
-            calib_alarm_name(snap.calib.alarm) + ")";
+          st.message = std::string("TRACKING (") + calib_alarm_name(snap.calib.alarm) + ")";
         }
-        RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 5000,
-          "online calibration alarm [%s]: odom_scale=(%.4f, %.4f) "
-          "ext_drift=(%.3fm, %.3fm, %.2f deg)",
-          calib_alarm_name(snap.calib.alarm),
-          snap.calib.odom_linear_scale, snap.calib.odom_angular_scale,
-          snap.calib.extrinsic_dx_m, snap.calib.extrinsic_dy_m,
-          snap.calib.extrinsic_dyaw_rad * kDegPerRad);
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                             "online calibration alarm [%s]: odom_scale=(%.4f, %.4f) "
+                             "ext_drift=(%.3fm, %.3fm, %.2f deg)",
+                             calib_alarm_name(snap.calib.alarm), snap.calib.odom_linear_scale,
+                             snap.calib.odom_angular_scale, snap.calib.extrinsic_dx_m,
+                             snap.calib.extrinsic_dy_m, snap.calib.extrinsic_dyaw_rad * kDegPerRad);
       }
     }
     da.status.push_back(st);

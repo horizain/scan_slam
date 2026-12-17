@@ -26,25 +26,32 @@
 
 #include "scan_slam/common/thread_utils.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
-namespace
-{
+namespace {
 
-std::uint32_t compute_match_fault_flags(
-  const MatchResult & mr, double known_overlap, bool match_ok,
-  bool rapid_turn_guard_trip, bool allow_map_write, const MapperConfig & cfg)
-{
+std::uint32_t compute_match_fault_flags(const MatchResult& mr, double known_overlap, bool match_ok,
+                                        bool rapid_turn_guard_trip, bool allow_map_write,
+                                        const MapperConfig& cfg) {
   std::uint32_t f = MapFaultFlag::kNone;
   if (!match_ok) {
     f |= MapFaultFlag::kMatchFailed;
-    if (!mr.valid || mr.score < cfg.min_match_score) {f |= MapFaultFlag::kLowScore;}
-    if (!mr.valid || mr.inlier_ratio < cfg.min_match_inlier_ratio) {f |= MapFaultFlag::kLowInlier;}
-    if (known_overlap < cfg.min_write_overlap_ratio) {f |= MapFaultFlag::kLowOverlap;}
+    if (!mr.valid || mr.score < cfg.min_match_score) {
+      f |= MapFaultFlag::kLowScore;
+    }
+    if (!mr.valid || mr.inlier_ratio < cfg.min_match_inlier_ratio) {
+      f |= MapFaultFlag::kLowInlier;
+    }
+    if (known_overlap < cfg.min_write_overlap_ratio) {
+      f |= MapFaultFlag::kLowOverlap;
+    }
   }
-  if (rapid_turn_guard_trip) {f |= MapFaultFlag::kRapidTurnWriteGuard;}
-  if (!allow_map_write) {f |= MapFaultFlag::kWriteBlocked;}
+  if (rapid_turn_guard_trip) {
+    f |= MapFaultFlag::kRapidTurnWriteGuard;
+  }
+  if (!allow_map_write) {
+    f |= MapFaultFlag::kWriteBlocked;
+  }
   return f;
 }
 }  // namespace
@@ -52,8 +59,7 @@ std::uint32_t compute_match_fault_flags(
 // 旋转不变 2D 激光几何描述子（25 维，L2 归一化）：
 //   [0..15]: 16 环径向距离直方图（0~16 m，每环 1 m，完全旋转不变）
 //   [16..24]: 36 扇区均值测距的 DFT 幅值谱 |D_0|..|D_8|（由圆移位定理严格旋转不变）
-MapperCore::ScanDescriptor MapperCore::computeScanDescriptor(const Scan & scan)
-{
+MapperCore::ScanDescriptor MapperCore::computeScanDescriptor(const Scan& scan) {
   MapperCore::ScanDescriptor desc{};
   desc.fill(0.0f);
   if (scan.points.empty()) {
@@ -70,7 +76,7 @@ MapperCore::ScanDescriptor MapperCore::computeScanDescriptor(const Scan & scan)
   sector_cnt.fill(0);
 
   const double inv_n = 1.0 / static_cast<double>(scan.points.size());
-  for (const auto & pt : scan.points) {
+  for (const auto& pt : scan.points) {
     const double r = std::hypot(pt.x(), pt.y());
     if (r < 0.05) {
       continue;
@@ -83,18 +89,19 @@ MapperCore::ScanDescriptor MapperCore::computeScanDescriptor(const Scan & scan)
     if (ang < 0.0) {
       ang += 2.0 * kPi;
     }
-    const int sb = std::clamp(
-      static_cast<int>(ang * (static_cast<double>(kSectors) / (2.0 * kPi))),
-      0, kSectors - 1);
+    const int sb = std::clamp(static_cast<int>(ang * (static_cast<double>(kSectors) / (2.0 * kPi))),
+                              0, kSectors - 1);
     sector_sum[static_cast<std::size_t>(sb)] += static_cast<float>(rc / kMaxR);
     sector_cnt[static_cast<std::size_t>(sb)] += 1;
   }
 
   std::array<double, kSectors> sector_r{};
   for (int m = 0; m < kSectors; ++m) {
-    sector_r[static_cast<std::size_t>(m)] = (sector_cnt[static_cast<std::size_t>(m)] > 0) ?
-      (static_cast<double>(sector_sum[static_cast<std::size_t>(m)]) /
-      static_cast<double>(sector_cnt[static_cast<std::size_t>(m)])) : 0.0;
+    sector_r[static_cast<std::size_t>(m)] =
+        (sector_cnt[static_cast<std::size_t>(m)] > 0)
+            ? (static_cast<double>(sector_sum[static_cast<std::size_t>(m)]) /
+               static_cast<double>(sector_cnt[static_cast<std::size_t>(m)]))
+            : 0.0;
   }
 
   for (int i = 0; i < kRings; ++i) {
@@ -110,7 +117,7 @@ MapperCore::ScanDescriptor MapperCore::computeScanDescriptor(const Scan & scan)
       im -= sector_r[static_cast<std::size_t>(m)] * std::sin(phi);
     }
     desc[static_cast<std::size_t>(kRings + k)] =
-      static_cast<float>(std::hypot(re, im) / static_cast<double>(kSectors));
+        static_cast<float>(std::hypot(re, im) / static_cast<double>(kSectors));
   }
 
   double norm2 = 0.0;
@@ -119,18 +126,15 @@ MapperCore::ScanDescriptor MapperCore::computeScanDescriptor(const Scan & scan)
   }
   if (norm2 > 1e-12) {
     const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm2));
-    for (float & v : desc) {
+    for (float& v : desc) {
       v *= inv_norm;
     }
   }
   return desc;
 }
 
-
-struct MapperCore::SecondarySubmapWriter
-{
-  struct Task
-  {
+struct MapperCore::SecondarySubmapWriter {
+  struct Task {
     std::shared_ptr<SubmapGrid> grid;
     Pose2 pose_in_sm{};
     Scan scan;
@@ -144,13 +148,11 @@ struct MapperCore::SecondarySubmapWriter
   bool running{false};
   std::thread worker;
 
-  SecondarySubmapWriter()
-  {
+  SecondarySubmapWriter() {
     worker = std::thread(&SecondarySubmapWriter::loop, this);
   }
 
-  ~SecondarySubmapWriter()
-  {
+  ~SecondarySubmapWriter() {
     {
       std::lock_guard<std::mutex> lk(mtx);
       stop = true;
@@ -161,8 +163,7 @@ struct MapperCore::SecondarySubmapWriter
     }
   }
 
-  void enqueue(std::shared_ptr<SubmapGrid> grid, const Pose2 & pose_in_sm, const Scan & scan)
-  {
+  void enqueue(std::shared_ptr<SubmapGrid> grid, const Pose2& pose_in_sm, const Scan& scan) {
     {
       std::lock_guard<std::mutex> lk(mtx);
       queue.push_back(Task{std::move(grid), pose_in_sm, scan});
@@ -170,20 +171,18 @@ struct MapperCore::SecondarySubmapWriter
     cv.notify_one();
   }
 
-  void flush()
-  {
+  void flush() {
     std::unique_lock<std::mutex> lk(mtx);
-    idle_cv.wait(lk, [&]() {return queue.empty() && !running;});
+    idle_cv.wait(lk, [&]() { return queue.empty() && !running; });
   }
 
-  void loop()
-  {
+  void loop() {
     (void)set_current_thread_name("smap_submap");
     while (true) {
       Task task;
       {
         std::unique_lock<std::mutex> lk(mtx);
-        cv.wait(lk, [&]() {return stop || !queue.empty();});
+        cv.wait(lk, [&]() { return stop || !queue.empty(); });
         if (stop && queue.empty()) {
           break;
         }
@@ -205,9 +204,8 @@ struct MapperCore::SecondarySubmapWriter
   }
 };
 
-void MapperCore::enqueueSecondarySubmapInsert(
-  const std::shared_ptr<SubmapGrid> & grid, const Pose2 & pose_in_sm, const Scan & scan)
-{
+void MapperCore::enqueueSecondarySubmapInsert(const std::shared_ptr<SubmapGrid>& grid,
+                                              const Pose2& pose_in_sm, const Scan& scan) {
   if (!grid) {
     return;
   }
@@ -217,15 +215,13 @@ void MapperCore::enqueueSecondarySubmapInsert(
   secondary_writer_->enqueue(grid, pose_in_sm, scan);
 }
 
-void MapperCore::flushSecondarySubmapWriter() const
-{
+void MapperCore::flushSecondarySubmapWriter() const {
   if (secondary_writer_) {
     secondary_writer_->flush();
   }
 }
 
-void MapperCore::invalidateLoopGraphSync()
-{
+void MapperCore::invalidateLoopGraphSync() {
   ++graph_epoch_;
   has_synced_graph_ = false;
   synced_graph_epoch_ = 0u;
@@ -233,18 +229,16 @@ void MapperCore::invalidateLoopGraphSync()
   synced_edge_count_ = 0u;
 }
 
-MapperCore::MapperCore(MapperCore &&) noexcept = default;
-MapperCore & MapperCore::operator=(MapperCore &&) noexcept = default;
+MapperCore::MapperCore(MapperCore&&) noexcept = default;
+MapperCore& MapperCore::operator=(MapperCore&&) noexcept = default;
 
-MapperCore::~MapperCore()
-{
+MapperCore::~MapperCore() {
   flushSecondarySubmapWriter();
   secondary_writer_.reset();
 }
 
-MapperCore::MapperCore(const MapperConfig & cfg)
-: cfg_(cfg), local_smoother_(cfg.local_smoother), online_calib_(cfg.online_calib)
-{
+MapperCore::MapperCore(const MapperConfig& cfg)
+    : cfg_(cfg), local_smoother_(cfg.local_smoother), online_calib_(cfg.online_calib) {
   cfg_.submap_num_scans = std::max(6, cfg_.submap_num_scans);
   if (cfg_.enable_coarse_loop_field) {
     cfg_.loop_map_resolution_m = std::max(cfg_.loop_map_resolution_m, 0.10);
@@ -257,9 +251,8 @@ MapperCore::MapperCore(const MapperConfig & cfg)
   cfg_.imu_bias_alpha = std::clamp(cfg_.imu_bias_alpha, 0.001, 0.5);
   cfg_.max_gyro_bias = std::max(0.05, cfg_.max_gyro_bias);
   loop_fine_matcher_ = std::make_shared<FieldGnMatcher>();
-  loop_matcher_ = std::make_shared<ComposedMatcher>(
-    std::make_shared<CorrelativeMatcher>(),
-    loop_fine_matcher_);
+  loop_matcher_ =
+      std::make_shared<ComposedMatcher>(std::make_shared<CorrelativeMatcher>(), loop_fine_matcher_);
   spatial_cell_size_m_ = std::max(4.0, cfg_.loop_search_radius_m);
   P4_ = Eigen::Matrix4d::Zero();
   P4_(0, 0) = 1e-4;
@@ -268,8 +261,7 @@ MapperCore::MapperCore(const MapperConfig & cfg)
   P4_(3, 3) = std::max(1e-6, cfg_.gyro_bias_init_var);
 }
 
-void MapperCore::resetPoseCovarianceKeepBias()
-{
+void MapperCore::resetPoseCovarianceKeepBias() {
   const double bg_var = std::max(1e-9, P4_(3, 3));
   P4_ = Eigen::Matrix4d::Zero();
   P4_(0, 0) = 1e-4;
@@ -278,8 +270,7 @@ void MapperCore::resetPoseCovarianceKeepBias()
   P4_(3, 3) = bg_var;
 }
 
-void MapperCore::reset()
-{
+void MapperCore::reset() {
   current_pose_ = Pose2{};
   last_kf_pose_ = Pose2{};
   last_odom_pose_ = Pose2{};
@@ -342,18 +333,14 @@ void MapperCore::reset()
   ++map_version_;
 }
 
-void MapperCore::checkImuScaleAnomaly(
-  double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
-  const Pose2 & eff_odom_delta, bool has_odom, double inlier_ratio,
-  std::uint32_t & fault_flags)
-{
+void MapperCore::checkImuScaleAnomaly(double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
+                                      const Pose2& eff_odom_delta, bool has_odom,
+                                      double inlier_ratio, std::uint32_t& fault_flags) {
   if (!cfg_.use_imu || !cfg_.enable_imu_scale_guard || imu_scale_guard_.tripped()) {
     return;
   }
-  if (imu_scale_guard_.evaluate(
-      scan_dyaw, step_imu_dyaw, step_imu_dt, gyro_bias_,
-      has_odom, eff_odom_delta.theta, inlier_ratio))
-  {
+  if (imu_scale_guard_.evaluate(scan_dyaw, step_imu_dyaw, step_imu_dt, gyro_bias_, has_odom,
+                                eff_odom_delta.theta, inlier_ratio)) {
     gyro_bias_ = 0.0;
     P4_(3, 3) = cfg_.gyro_bias_init_var;
     kf_imu_dyaw_ = 0.0;
@@ -365,14 +352,12 @@ void MapperCore::checkImuScaleAnomaly(
   }
 }
 
-void MapperCore::maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas_theta)
-{
+void MapperCore::maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas_theta) {
   const double kf_imu_odom_diff = std::abs(wrap_angle(kf_imu_dyaw_ - odom_meas_theta));
   const bool imu_edge_consistent =
-    kf_imu_odom_diff <= std::max(0.08, 0.35 * std::abs(odom_meas_theta));
-  if (cfg_.use_imu && !imu_scale_guard_.tripped() && imu_edge_consistent &&
-    kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02)
-  {
+      kf_imu_odom_diff <= std::max(0.08, 0.35 * std::abs(odom_meas_theta));
+  if (cfg_.use_imu && !imu_scale_guard_.tripped() && imu_edge_consistent && kf_imu_dt_ > 1e-4 &&
+      kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02) {
     PoseEdge2D imu_edge;
     imu_edge.from_id = prev_kf_id;
     imu_edge.to_id = kf_id;
@@ -381,8 +366,8 @@ void MapperCore::maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas
     imu_edge.kind = PoseEdgeKind::kImuYaw;
     imu_edge.imu_dt_s = kf_imu_dt_;
     imu_edge.information = Eigen::Matrix3d::Zero();
-    const double imu_var = std::max(
-      1e-4, cfg_.imu_rot_var_per_rad * std::abs(kf_imu_dyaw_) + 5.0e-4 * kf_imu_dt_);
+    const double imu_var =
+        std::max(1e-4, cfg_.imu_rot_var_per_rad * std::abs(kf_imu_dyaw_) + 5.0e-4 * kf_imu_dt_);
     imu_edge.information(2, 2) = std::clamp(1.0 / imu_var, 20.0, 120.0);
     graph_.addEdge(imu_edge);
   }
@@ -390,8 +375,7 @@ void MapperCore::maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas
   kf_imu_dt_ = 0.0;
 }
 
-void MapperCore::onImuGyro(double wz, double dt_s)
-{
+void MapperCore::onImuGyro(double wz, double dt_s) {
   if (!std::isfinite(wz) || !std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 1.0) {
     return;
   }
@@ -400,8 +384,7 @@ void MapperCore::onImuGyro(double wz, double dt_s)
   has_imu_delta_ = true;
 }
 
-void MapperCore::onImuTilt(double roll_rad, double pitch_rad)
-{
+void MapperCore::onImuTilt(double roll_rad, double pitch_rad) {
   if (!std::isfinite(roll_rad) || !std::isfinite(pitch_rad)) {
     return;
   }
@@ -410,26 +393,57 @@ void MapperCore::onImuTilt(double roll_rad, double pitch_rad)
   has_imu_tilt_ = true;
 }
 
-Scan MapperCore::preprocessScan(const Scan & raw_scan) const
-{
-  Scan filtered = cfg_.scan_filter.active() ?
-    filter_scan(raw_scan, cfg_.scan_filter) :
-    raw_scan;
+Scan MapperCore::preprocessScan(const Scan& raw_scan) const {
+  Scan sanitized;
+  const bool has_raw_org = (raw_scan.origins.size() == raw_scan.points.size());
+  const bool has_raw_int = raw_scan.hasIntensities();
+  const bool has_raw_sid = (raw_scan.sensor_ids.size() == raw_scan.points.size());
+  sanitized.points.reserve(raw_scan.points.size());
+  if (has_raw_org) {
+    sanitized.origins.reserve(raw_scan.points.size());
+  }
+  if (has_raw_int) {
+    sanitized.intensities.reserve(raw_scan.points.size());
+  }
+  if (has_raw_sid) {
+    sanitized.sensor_ids.reserve(raw_scan.points.size());
+  }
+  for (std::size_t i = 0; i < raw_scan.points.size(); ++i) {
+    const auto& pt = raw_scan.points[i];
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+      continue;
+    }
+    if (has_raw_org &&
+        (!std::isfinite(raw_scan.origins[i].x()) || !std::isfinite(raw_scan.origins[i].y()))) {
+      continue;
+    }
+    sanitized.points.push_back(pt);
+    if (has_raw_org) {
+      sanitized.origins.push_back(raw_scan.origins[i]);
+    }
+    if (has_raw_int) {
+      sanitized.intensities.push_back(
+          std::isfinite(raw_scan.intensities[i]) ? raw_scan.intensities[i] : 0.0f);
+    }
+    if (has_raw_sid) {
+      sanitized.sensor_ids.push_back(raw_scan.sensor_ids[i]);
+    }
+  }
+  Scan filtered =
+      cfg_.scan_filter.active() ? filter_scan(sanitized, cfg_.scan_filter) : std::move(sanitized);
   if (cfg_.enable_tilt_projection && has_imu_tilt_) {
     filtered = project_scan_horizontal(filtered, imu_roll_, imu_pitch_);
   }
 
   // 自适应 2D 空间网格均匀降采样：针对 40Hz 高密雷达（如 1080 束）消除近密远疏权重偏斜并提速
   if (cfg_.scan_voxel_size_m > 1e-3 &&
-    static_cast<int>(filtered.points.size()) > std::max(64, cfg_.scan_voxel_min_points))
-  {
+      static_cast<int>(filtered.points.size()) > std::max(64, cfg_.scan_voxel_min_points)) {
     const double inv_v = 1.0 / cfg_.scan_voxel_size_m;
     const bool has_org = (filtered.origins.size() == filtered.points.size());
     const bool has_int = filtered.hasIntensities();
     const bool has_sid = (filtered.sensor_ids.size() == filtered.points.size());
     // 复用 thread_local 开放寻址扁平哈希表 + 代际戳，彻底消除每帧 unordered_map 数百次堆分配
-    struct VoxelScratch
-    {
+    struct VoxelScratch {
       std::vector<std::int64_t> keys;
       std::vector<std::uint32_t> stamps;
       std::uint32_t gen{0};
@@ -463,7 +477,7 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
       vox.sensor_ids.reserve(filtered.points.size() / 2u);
     }
     for (std::size_t i = 0; i < filtered.points.size(); ++i) {
-      const Vec2 & pt = filtered.points[i];
+      const Vec2& pt = filtered.points[i];
       if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
         continue;
       }
@@ -514,8 +528,7 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
     sub.origins.reserve(sub.points.capacity());
   }
   for (std::size_t i = 0; i < filtered.points.size();
-    i += static_cast<std::size_t>(cfg_.scan_subsample))
-  {
+       i += static_cast<std::size_t>(cfg_.scan_subsample)) {
     sub.points.push_back(filtered.points[i]);
     if (has_origins) {
       sub.origins.push_back(filtered.origins[i]);
@@ -530,8 +543,7 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
   return sub;
 }
 
-bool MapperCore::shouldInsertKeyframe(const Pose2 & pose) const
-{
+bool MapperCore::shouldInsertKeyframe(const Pose2& pose) const {
   if (!initialized_) {
     return true;
   }
@@ -540,13 +552,10 @@ bool MapperCore::shouldInsertKeyframe(const Pose2 & pose) const
   return dist >= cfg_.keyframe_dist_m || dang >= cfg_.keyframe_ang_rad;
 }
 
-bool MapperCore::hasStraightYawBiasAlarm(
-  double * deg_per_100m_out, double * sigma_out) const
-{
+bool MapperCore::hasStraightYawBiasAlarm(double* deg_per_100m_out, double* sigma_out) const {
   const JointCalibState st = graph_.jointCalibState();
   if (!st.valid || !std::isfinite(st.wheel_straight_yaw_rad_per_m) ||
-    !std::isfinite(st.wheel_straight_yaw_std) || st.wheel_straight_yaw_std <= 1e-9)
-  {
+      !std::isfinite(st.wheel_straight_yaw_std) || st.wheel_straight_yaw_std <= 1e-9) {
     return false;
   }
   constexpr double kRadPerMToDegPer100M = 100.0 * (180.0 / kPi);
@@ -563,11 +572,9 @@ bool MapperCore::hasStraightYawBiasAlarm(
          z_score >= cfg_.straight_yaw_bias_alarm_min_sigma;
 }
 
-Eigen::Matrix3d MapperCore::buildScanMatchEdgeInformation(
-  const Pose2 & prev_kf_pose,
-  const Cov3 & match_cov,
-  const MapperConfig & cfg)
-{
+Eigen::Matrix3d MapperCore::buildScanMatchEdgeInformation(const Pose2& prev_kf_pose,
+                                                          const Cov3& match_cov,
+                                                          const MapperConfig& cfg) {
   Eigen::Matrix3d base_info = Eigen::Matrix3d::Zero();
   base_info(0, 0) = cfg.odom_info_xy;
   base_info(1, 1) = cfg.odom_info_xy;
@@ -582,9 +589,8 @@ Eigen::Matrix3d MapperCore::buildScanMatchEdgeInformation(
   R_w2p(0, 1) = ps;
   R_w2p(1, 0) = -ps;
   R_w2p(1, 1) = pc;
-  const Eigen::Matrix3d cov_local = 0.5 * (
-    R_w2p * match_cov * R_w2p.transpose() +
-    (R_w2p * match_cov * R_w2p.transpose()).transpose());
+  const Eigen::Matrix3d cov_local = 0.5 * (R_w2p * match_cov * R_w2p.transpose() +
+                                           (R_w2p * match_cov * R_w2p.transpose()).transpose());
   const Eigen::Matrix2d C2 = cov_local.topLeftCorner<2, 2>();
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig2(C2);
   if (eig2.info() == Eigen::Success) {
@@ -598,14 +604,13 @@ Eigen::Matrix3d MapperCore::buildScanMatchEdgeInformation(
       const double w_tang = ceil_xy - alpha * (ceil_xy - floor_xy);
       Eigen::Vector2d w_xy(ceil_xy, w_tang);
       base_info.topLeftCorner<2, 2>() =
-        eig2.eigenvectors() * w_xy.asDiagonal() * eig2.eigenvectors().transpose();
+          eig2.eigenvectors() * w_xy.asDiagonal() * eig2.eigenvectors().transpose();
     }
   }
   return base_info + covarianceToInfo(cov_local, 0.25);
 }
 
-Eigen::Matrix3d MapperCore::covarianceToInfo(const Cov3 & cov, double scale)
-{
+Eigen::Matrix3d MapperCore::covarianceToInfo(const Cov3& cov, double scale) {
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(0.5 * (cov + cov.transpose()));
   if (eig.info() != Eigen::Success) {
     return Eigen::Matrix3d::Identity() * 50.0 * scale;
@@ -618,24 +623,18 @@ Eigen::Matrix3d MapperCore::covarianceToInfo(const Cov3 & cov, double scale)
   return eig.eigenvectors() * inv_vals.asDiagonal() * eig.eigenvectors().transpose();
 }
 
-bool MapperCore::refineContinuousTimeScan(
-  double stamp_s,
-  const Scan & raw_scan,
-  const std::vector<double> & rel_times_s,
-  const Pose2 & odom_delta,
-  bool has_odom,
-  double vx, double vy, double wz,
-  const std::vector<ImuGyroSample> & imu_samples,
-  Scan & out_deskewed_scan)
-{
-  if (!cfg_.use_continuous_time_frontend || !initialized_ ||
-    active_submaps_.empty() || !active_submaps_.front().grid ||
-    active_submaps_.front().grid->numInserts() < 2 ||
-    rel_times_s.size() != raw_scan.points.size())
-  {
+bool MapperCore::refineContinuousTimeScan(double stamp_s, const Scan& raw_scan,
+                                          const std::vector<double>& rel_times_s,
+                                          const Pose2& odom_delta, bool has_odom, double vx,
+                                          double vy, double wz,
+                                          const std::vector<ImuGyroSample>& imu_samples,
+                                          Scan& out_deskewed_scan) {
+  if (!cfg_.use_continuous_time_frontend || !initialized_ || active_submaps_.empty() ||
+      !active_submaps_.front().grid || active_submaps_.front().grid->numInserts() < 2 ||
+      rel_times_s.size() != raw_scan.points.size()) {
     return false;
   }
-  const auto & primary_sm = active_submaps_.front();
+  const auto& primary_sm = active_submaps_.front();
   const Pose2 anchor_now = graph_.nodePose(primary_sm.anchor_kf_id);
   const Pose2 world_to_sm = primary_sm.anchor_pose_at_creation * anchor_now.inverse();
   const Pose2 prior_world = has_odom ? (current_pose_ * odom_delta) : current_pose_;
@@ -667,16 +666,15 @@ bool MapperCore::refineContinuousTimeScan(
     }
     if (ct_window_.size() >= 2u) {
       std::vector<ContinuousTimeWindowScan> win_vec(ct_window_.begin(), ct_window_.end());
-      std::vector<ContinuousTimeOdomSample> odom_vec(
-        ct_odom_window_.begin(), ct_odom_window_.end());
-      ct = spline.optimizeWindow(
-        *primary_sm.grid, win_vec, gyro_bias_, imu_samples, odom_vec, ct_time_offset_s_);
+      std::vector<ContinuousTimeOdomSample> odom_vec(ct_odom_window_.begin(),
+                                                     ct_odom_window_.end());
+      ct = spline.optimizeWindow(*primary_sm.grid, win_vec, gyro_bias_, imu_samples, odom_vec,
+                                 ct_time_offset_s_);
     }
   }
   if (!ct.valid) {
-    ct = spline.optimizeScan(
-      *primary_sm.grid, stamp_s, raw_scan, rel_times_s,
-      prior_in_sm, vx, vy, wz, gyro_bias_, imu_samples, ct_time_offset_s_);
+    ct = spline.optimizeScan(*primary_sm.grid, stamp_s, raw_scan, rel_times_s, prior_in_sm, vx, vy,
+                             wz, gyro_bias_, imu_samples, ct_time_offset_s_);
   }
   if (!ct.valid) {
     return false;
@@ -688,9 +686,7 @@ bool MapperCore::refineContinuousTimeScan(
   return true;
 }
 
-MapperUpdate MapperCore::processScan(
-  double stamp_s, const Scan & raw_scan, const Pose2 & odom_pose)
-{
+MapperUpdate MapperCore::processScan(double stamp_s, const Scan& raw_scan, const Pose2& odom_pose) {
   Pose2 odom_delta{};
   bool has_odom = false;
   if (has_last_odom_) {
@@ -702,9 +698,8 @@ MapperUpdate MapperCore::processScan(
   return processScanWithDelta(stamp_s, raw_scan, odom_delta, has_odom);
 }
 
-MapperUpdate MapperCore::handleFirstOrResumedScan(
-  double stamp_s, const Scan & scan, bool is_resume)
-{
+MapperUpdate MapperCore::handleFirstOrResumedScan(double stamp_s, const Scan& scan,
+                                                  bool is_resume) {
   MapperUpdate out;
   imu_dyaw_ = 0.0;
   imu_dt_accum_ = 0.0;
@@ -765,9 +760,8 @@ MapperUpdate MapperCore::handleFirstOrResumedScan(
   return out;
 }
 
-MapperCore::FrontendPriorStep MapperCore::buildFrontendPrior(
-  const Pose2 & odom_delta, bool has_odom, std::uint32_t & fault_flags)
-{
+MapperCore::FrontendPriorStep MapperCore::buildFrontendPrior(const Pose2& odom_delta, bool has_odom,
+                                                             std::uint32_t& fault_flags) {
   FrontendPriorStep p;
   p.has_raw_imu_step = cfg_.use_imu && has_imu_delta_ && imu_dt_accum_ > 1e-4;
   p.use_imu_step = p.has_raw_imu_step && !imu_scale_guard_.tripped();
@@ -786,15 +780,13 @@ MapperCore::FrontendPriorStep MapperCore::buildFrontendPrior(
   if (has_odom && cfg_.apply_online_odom_scale_calib && online_calib_.config().enabled) {
     const OnlineCalibStatus cst = online_calib_.status();
     const auto min_n = static_cast<std::uint64_t>(std::max(1, cfg_.online_calib.min_samples));
-    if (cst.linear_samples >= min_n &&
-      cst.odom_linear_scale >= 0.80 && cst.odom_linear_scale <= 1.25)
-    {
+    if (cst.linear_samples >= min_n && cst.odom_linear_scale >= 0.80 &&
+        cst.odom_linear_scale <= 1.25) {
       p.eff_odom_delta.x *= cst.odom_linear_scale;
       p.eff_odom_delta.y *= cst.odom_linear_scale;
     }
-    if (cst.angular_samples >= min_n &&
-      cst.odom_angular_scale >= 0.80 && cst.odom_angular_scale <= 1.25)
-    {
+    if (cst.angular_samples >= min_n && cst.odom_angular_scale >= 0.80 &&
+        cst.odom_angular_scale <= 1.25) {
       p.eff_odom_delta.theta = wrap_angle(p.eff_odom_delta.theta * cst.odom_angular_scale);
     }
   }
@@ -817,7 +809,7 @@ MapperCore::FrontendPriorStep MapperCore::buildFrontendPrior(
   p.prev_pose = current_pose_;
   p.prior_world = p.prev_pose * pred_delta;
 
-  const auto & primary_sm = active_submaps_.front();
+  const auto& primary_sm = active_submaps_.front();
   const Pose2 anchor_now = graph_.nodePose(primary_sm.anchor_kf_id);
   p.world_to_sm = primary_sm.anchor_pose_at_creation * anchor_now.inverse();
   p.sm_to_world = p.world_to_sm.inverse();
@@ -826,9 +818,9 @@ MapperCore::FrontendPriorStep MapperCore::buildFrontendPrior(
   p.ds = std::hypot(pred_delta.x, pred_delta.y);
   p.dth = std::abs(pred_delta.theta);
   p.mopt.window_lin = cfg_.match_window_lin;
-  p.mopt.window_ang = (p.dth > 0.15) ?
-    std::max(cfg_.match_window_ang, std::min(0.35, 0.35 * p.dth + 0.12)) :
-    cfg_.match_window_ang;
+  p.mopt.window_ang = (p.dth > 0.15)
+                          ? std::max(cfg_.match_window_ang, std::min(0.35, 0.35 * p.dth + 0.12))
+                          : cfg_.match_window_ang;
   p.mopt.step_lin = cfg_.match_step_lin;
   p.mopt.step_ang = cfg_.match_step_ang;
   p.mopt.huber_delta = cfg_.match_huber_delta;
@@ -838,14 +830,15 @@ MapperCore::FrontendPriorStep MapperCore::buildFrontendPrior(
   }
 
   // 增量位姿 + 陀螺零偏 4D 各向异性 EKF 预测 [x, y, theta, b_g]
-  const double q_trans = has_odom ?
-    (cfg_.prior_trans_var + 0.01 * p.ds * p.ds) : 0.04;
-  const double q_rot = (p.use_imu_step && p.imu_bias_ready) ?
-    std::max(cfg_.imu_rot_var_floor, cfg_.imu_rot_var_per_rad * (p.dth + p.step_imu_dt)) :
-    (has_odom ? (cfg_.prior_rot_var + 0.02 * p.dth * p.dth) : 0.04);
+  const double q_trans = has_odom ? (cfg_.prior_trans_var + 0.01 * p.ds * p.ds) : 0.04;
+  const double q_rot =
+      (p.use_imu_step && p.imu_bias_ready)
+          ? std::max(cfg_.imu_rot_var_floor, cfg_.imu_rot_var_per_rad * (p.dth + p.step_imu_dt))
+          : (has_odom ? (cfg_.prior_rot_var + 0.02 * p.dth * p.dth) : 0.04);
   p.bg_var_pred = std::clamp(
-    P4_(3, 3) + (p.use_imu_step ? std::max(0.0, cfg_.gyro_bias_rw_var_per_s) * p.step_imu_dt : 0.0),
-    1e-7, 4.0);
+      P4_(3, 3) +
+          (p.use_imu_step ? std::max(0.0, cfg_.gyro_bias_rw_var_per_s) * p.step_imu_dt : 0.0),
+      1e-7, 4.0);
 
   p.P4_pred = Eigen::Matrix4d::Zero();
   p.P4_pred(0, 0) = q_trans;
@@ -865,18 +858,15 @@ MapperCore::FrontendPriorStep MapperCore::buildFrontendPrior(
   return p;
 }
 
-MapperCore::FrontendMatchStep MapperCore::runFrontendScanMatch(
-  const Scan & scan, FrontendPriorStep & prior, bool has_odom, std::uint32_t & fault_flags)
-{
+MapperCore::FrontendMatchStep MapperCore::runFrontendScanMatch(const Scan& scan,
+                                                               FrontendPriorStep& prior,
+                                                               bool has_odom,
+                                                               std::uint32_t& fault_flags) {
   FrontendMatchStep res;
-  const auto & primary_sm = active_submaps_.front();
-  const bool try_ieskf =
-    cfg_.enable_frontend_ieskf &&
-    cfg_.use_anisotropic_prior_fusion &&
-    (has_odom || prior.use_imu_step) &&
-    !prior.anomalous_rot_jump &&
-    prior.dth <= 0.15 &&
-    primary_sm.grid->hasActiveTsdf();
+  const auto& primary_sm = active_submaps_.front();
+  const bool try_ieskf = cfg_.enable_frontend_ieskf && cfg_.use_anisotropic_prior_fusion &&
+                         (has_odom || prior.use_imu_step) && !prior.anomalous_rot_jump &&
+                         prior.dth <= 0.15 && primary_sm.grid->hasActiveTsdf();
   if (try_ieskf) {
     const double wc = std::cos(prior.world_to_sm.theta);
     const double ws = std::sin(prior.world_to_sm.theta);
@@ -885,20 +875,19 @@ MapperCore::FrontendMatchStep MapperCore::runFrontendScanMatch(
     R4_w2sm(0, 1) = -ws;
     R4_w2sm(1, 0) = ws;
     R4_w2sm(1, 1) = wc;
-    const Eigen::Matrix4d P4_pred_sm = 0.5 * (
-      R4_w2sm * prior.P4_pred * R4_w2sm.transpose() +
-      (R4_w2sm * prior.P4_pred * R4_w2sm.transpose()).transpose());
-    res.ieskf_res = primary_sm.grid->matchScanIeskf(
-      prior.prior_in_sm, P4_pred_sm, scan, prior.mopt, cfg_.ieskf_tsdf_obs_var);
+    const Eigen::Matrix4d P4_pred_sm =
+        0.5 * (R4_w2sm * prior.P4_pred * R4_w2sm.transpose() +
+               (R4_w2sm * prior.P4_pred * R4_w2sm.transpose()).transpose());
+    res.ieskf_res = primary_sm.grid->matchScanIeskf(prior.prior_in_sm, P4_pred_sm, scan, prior.mopt,
+                                                    cfg_.ieskf_tsdf_obs_var);
     if (res.ieskf_res.match.valid && res.ieskf_res.converged) {
-      const double ieskf_ov = primary_sm.grid->computeKnownOverlapRatio(
-        res.ieskf_res.match.pose, scan);
+      const double ieskf_ov =
+          primary_sm.grid->computeKnownOverlapRatio(res.ieskf_res.match.pose, scan);
       if (res.ieskf_res.match.score >=
-        std::max(cfg_.min_match_score, cfg_.ieskf_fallback_min_score) &&
-        res.ieskf_res.match.inlier_ratio >=
-        std::max(cfg_.min_match_inlier_ratio, cfg_.ieskf_fallback_min_inlier) &&
-        ieskf_ov >= cfg_.min_write_overlap_ratio)
-      {
+              std::max(cfg_.min_match_score, cfg_.ieskf_fallback_min_score) &&
+          res.ieskf_res.match.inlier_ratio >=
+              std::max(cfg_.min_match_inlier_ratio, cfg_.ieskf_fallback_min_inlier) &&
+          ieskf_ov >= cfg_.min_write_overlap_ratio) {
         res.mr = res.ieskf_res.match;
         res.known_overlap = ieskf_ov;
         res.match_ok = true;
@@ -914,12 +903,10 @@ MapperCore::FrontendMatchStep MapperCore::runFrontendScanMatch(
   if (!res.used_ieskf) {
     res.mr = primary_sm.grid->matchScan(prior.prior_in_sm, scan, prior.mopt);
     res.known_overlap = primary_sm.grid->computeKnownOverlapRatio(
-      res.mr.valid ? res.mr.pose : prior.prior_in_sm, scan);
-    res.match_ok =
-      res.mr.valid &&
-      res.mr.score >= cfg_.min_match_score &&
-      res.mr.inlier_ratio >= cfg_.min_match_inlier_ratio &&
-      res.known_overlap >= cfg_.min_write_overlap_ratio;
+        res.mr.valid ? res.mr.pose : prior.prior_in_sm, scan);
+    res.match_ok = res.mr.valid && res.mr.score >= cfg_.min_match_score &&
+                   res.mr.inlier_ratio >= cfg_.min_match_inlier_ratio &&
+                   res.known_overlap >= cfg_.min_write_overlap_ratio;
   }
 
   // 里程计航向异常跳变或常规窗口配准失败时，启用宽窗自恢复
@@ -931,25 +918,24 @@ MapperCore::FrontendMatchStep MapperCore::runFrontendScanMatch(
     rec_opt.step_ang = std::max(cfg_.match_step_ang, 0.05);
     const double min_rec_score = cfg_.min_match_score;
 
-    auto try_seed = [&](const Pose2 & seed_sm) {
-        const MatchResult cand = primary_sm.grid->matchScan(seed_sm, scan, rec_opt);
-        if (!cand.valid) {
-          return;
-        }
-        const double cand_ov = primary_sm.grid->computeKnownOverlapRatio(cand.pose, scan);
-        const double min_rec_inlier = prior.anomalous_rot_jump ?
-          cfg_.min_match_inlier_ratio : std::max(cfg_.min_match_inlier_ratio, 0.40);
-        const bool cand_ok =
-          cand.score >= min_rec_score &&
-          cand.inlier_ratio >= min_rec_inlier &&
-          cand_ov >= cfg_.min_write_overlap_ratio;
-        if (cand_ok && (!res.match_ok || cand.score > res.mr.score + 0.03)) {
-          res.mr = cand;
-          res.known_overlap = cand_ov;
-          res.match_ok = true;
-          res.used_recovery = true;
-        }
-      };
+    auto try_seed = [&](const Pose2& seed_sm) {
+      const MatchResult cand = primary_sm.grid->matchScan(seed_sm, scan, rec_opt);
+      if (!cand.valid) {
+        return;
+      }
+      const double cand_ov = primary_sm.grid->computeKnownOverlapRatio(cand.pose, scan);
+      const double min_rec_inlier = prior.anomalous_rot_jump
+                                        ? cfg_.min_match_inlier_ratio
+                                        : std::max(cfg_.min_match_inlier_ratio, 0.40);
+      const bool cand_ok = cand.score >= min_rec_score && cand.inlier_ratio >= min_rec_inlier &&
+                           cand_ov >= cfg_.min_write_overlap_ratio;
+      if (cand_ok && (!res.match_ok || cand.score > res.mr.score + 0.03)) {
+        res.mr = cand;
+        res.known_overlap = cand_ov;
+        res.match_ok = true;
+        res.used_recovery = true;
+      }
+    };
 
     if (!res.match_ok) {
       try_seed(prior.prior_in_sm);
@@ -975,26 +961,22 @@ MapperCore::FrontendMatchStep MapperCore::runFrontendScanMatch(
         const Eigen::Vector2d tdir = eig_c.eigenvectors().col(1);
         const auto ti_fe0 = std::chrono::steady_clock::now();
         const IntensityRefineResult ir = primary_sm.grid->refineTangentialWithIntensity(
-          res.mr.pose, scan, tdir, cfg_.intensity_frontend);
+            res.mr.pose, scan, tdir, cfg_.intensity_frontend);
         const auto ti_fe1 = std::chrono::steady_clock::now();
         ++intensity_diag_.frontend_eval_frames;
         intensity_diag_.frontend_total_ms +=
-          std::chrono::duration<double, std::milli>(ti_fe1 - ti_fe0).count();
+            std::chrono::duration<double, std::milli>(ti_fe1 - ti_fe0).count();
         if (ir.reason == IntensityRefineReason::kMultipeakAmbiguous ||
-          ir.reason == IntensityRefineReason::kWallDisagree)
-        {
+            ir.reason == IntensityRefineReason::kWallDisagree) {
           ++intensity_diag_.frontend_multipeak_abstains;
           fault_flags |= MapFaultFlag::kIntensityMultipeakAbstain;
         }
         if (ir.accepted) {
           ++intensity_diag_.frontend_accepted_frames;
-          const Pose2 shifted(
-            res.mr.pose.x + ir.delta_s_m * tdir.x(),
-            res.mr.pose.y + ir.delta_s_m * tdir.y(),
-            res.mr.pose.theta);
+          const Pose2 shifted(res.mr.pose.x + ir.delta_s_m * tdir.x(),
+                              res.mr.pose.y + ir.delta_s_m * tdir.y(), res.mr.pose.theta);
           if (primary_sm.grid->computeKnownOverlapRatio(shifted, scan) >=
-            cfg_.min_write_overlap_ratio)
-          {
+              cfg_.min_write_overlap_ratio) {
             res.mr.pose = shifted;
             const double new_var = std::min(v_max, ir.sigma_s_m * ir.sigma_s_m);
             const Eigen::Vector3d u3(tdir.x(), tdir.y(), 0.0);
@@ -1008,10 +990,9 @@ MapperCore::FrontendMatchStep MapperCore::runFrontendScanMatch(
   return res;
 }
 
-double MapperCore::updateWarmupGyroBias(
-  double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
-  double bg_var_pred, double r_theta, std::uint32_t & fault_flags)
-{
+double MapperCore::updateWarmupGyroBias(double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
+                                        double bg_var_pred, double r_theta,
+                                        std::uint32_t& fault_flags) {
   const double imu_innov = wrap_angle(scan_dyaw - (step_imu_dyaw - gyro_bias_ * step_imu_dt));
   const double h_b = -step_imu_dt;
   const double s_b = h_b * h_b * bg_var_pred + r_theta + cfg_.imu_rot_var_floor;
@@ -1024,10 +1005,10 @@ double MapperCore::updateWarmupGyroBias(
   return std::clamp((1.0 - k_b * h_b) * bg_var_pred, 1e-7, 4.0);
 }
 
-void MapperCore::fuseFrontendPosterior(
-  const FrontendPriorStep & prior, const FrontendMatchStep & match, bool has_odom,
-  Pose2 & est_world, Cov3 & match_cov, std::uint32_t & fault_flags)
-{
+void MapperCore::fuseFrontendPosterior(const FrontendPriorStep& prior,
+                                       const FrontendMatchStep& match, bool has_odom,
+                                       Pose2& est_world, Cov3& match_cov,
+                                       std::uint32_t& fault_flags) {
   est_world = prior.prior_world;
   match_cov = Cov3::Identity() * 0.04;
   consecutive_match_failures_ = match.match_ok ? 0 : (consecutive_match_failures_ + 1);
@@ -1044,9 +1025,8 @@ void MapperCore::fuseFrontendPosterior(
   R_sm2w(0, 1) = -rs;
   R_sm2w(1, 0) = rs;
   R_sm2w(1, 1) = rc;
-  const Cov3 R_world = 0.5 * (
-    R_sm2w * match.mr.covariance * R_sm2w.transpose() +
-    (R_sm2w * match.mr.covariance * R_sm2w.transpose()).transpose());
+  const Cov3 R_world = 0.5 * (R_sm2w * match.mr.covariance * R_sm2w.transpose() +
+                              (R_sm2w * match.mr.covariance * R_sm2w.transpose()).transpose());
   match_cov = R_world;
 
   if (match.used_ieskf) {
@@ -1056,9 +1036,8 @@ void MapperCore::fuseFrontendPosterior(
     R4_sm2w(0, 1) = -rs;
     R4_sm2w(1, 0) = rs;
     R4_sm2w(1, 1) = rc;
-    P4_ = 0.5 * (
-      R4_sm2w * match.ieskf_res.posterior_P4 * R4_sm2w.transpose() +
-      (R4_sm2w * match.ieskf_res.posterior_P4 * R4_sm2w.transpose()).transpose());
+    P4_ = 0.5 * (R4_sm2w * match.ieskf_res.posterior_P4 * R4_sm2w.transpose() +
+                 (R4_sm2w * match.ieskf_res.posterior_P4 * R4_sm2w.transpose()).transpose());
     if (prior.use_imu_step && prior.imu_bias_ready) {
       const double raw_b = gyro_bias_ + match.ieskf_res.gyro_bias_delta;
       if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {
@@ -1067,19 +1046,17 @@ void MapperCore::fuseFrontendPosterior(
       gyro_bias_ = std::clamp(raw_b, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
     } else if (prior.use_imu_step && !prior.imu_bias_ready) {
       const double scan_dyaw = wrap_angle(est_world.theta - prior.prev_pose.theta);
-      P4_(3, 3) = updateWarmupGyroBias(
-        scan_dyaw, prior.step_imu_dyaw, prior.step_imu_dt,
-        prior.bg_var_pred, R_world(2, 2), fault_flags);
+      P4_(3, 3) = updateWarmupGyroBias(scan_dyaw, prior.step_imu_dyaw, prior.step_imu_dt,
+                                       prior.bg_var_pred, R_world(2, 2), fault_flags);
     }
     P4_(3, 3) = std::clamp(P4_(3, 3), 1e-7, 4.0);
     return;
   }
 
   if (cfg_.use_anisotropic_prior_fusion && (has_odom || prior.use_imu_step)) {
-    const Eigen::Vector3d innov(
-      obs_world.x - prior.prior_world.x,
-      obs_world.y - prior.prior_world.y,
-      wrap_angle(obs_world.theta - prior.prior_world.theta));
+    const Eigen::Vector3d innov(obs_world.x - prior.prior_world.x,
+                                obs_world.y - prior.prior_world.y,
+                                wrap_angle(obs_world.theta - prior.prior_world.theta));
     Cov3 S = prior.P4_pred.topLeftCorner<3, 3>() + R_world;
     S = 0.5 * (S + S.transpose()) + Cov3::Identity() * 1e-9;
     Eigen::LDLT<Cov3> ldlt(S);
@@ -1088,10 +1065,8 @@ void MapperCore::fuseFrontendPosterior(
       const Eigen::Matrix<double, 4, 3> K4 = S_inv_HP.transpose();
       const Eigen::Vector4d dx = K4 * innov;
       if (dx.allFinite()) {
-        est_world = Pose2(
-          prior.prior_world.x + dx(0),
-          prior.prior_world.y + dx(1),
-          wrap_angle(prior.prior_world.theta + dx(2)));
+        est_world = Pose2(prior.prior_world.x + dx(0), prior.prior_world.y + dx(1),
+                          wrap_angle(prior.prior_world.theta + dx(2)));
         double scale_b = 1.0;
         double warmup_bg_var = prior.bg_var_pred;
         if (prior.use_imu_step && prior.imu_bias_ready) {
@@ -1107,9 +1082,8 @@ void MapperCore::fuseFrontendPosterior(
         } else if (prior.use_imu_step && !prior.imu_bias_ready) {
           scale_b = 0.0;
           const double scan_dyaw = wrap_angle(est_world.theta - prior.prev_pose.theta);
-          warmup_bg_var = updateWarmupGyroBias(
-            scan_dyaw, prior.step_imu_dyaw, prior.step_imu_dt,
-            prior.bg_var_pred, R_world(2, 2), fault_flags);
+          warmup_bg_var = updateWarmupGyroBias(scan_dyaw, prior.step_imu_dyaw, prior.step_imu_dt,
+                                               prior.bg_var_pred, R_world(2, 2), fault_flags);
         } else {
           scale_b = 0.0;
         }
@@ -1136,12 +1110,8 @@ void MapperCore::fuseFrontendPosterior(
   resetPoseCovarianceKeepBias();
 }
 
-MapperUpdate MapperCore::processScanWithDelta(
-  double stamp_s,
-  const Scan & raw_scan,
-  const Pose2 & odom_delta,
-  bool has_odom)
-{
+MapperUpdate MapperCore::processScanWithDelta(double stamp_s, const Scan& raw_scan,
+                                              const Pose2& odom_delta, bool has_odom) {
   MapperUpdate out;
   const Scan scan = preprocessScan(raw_scan);
   if (scan.points.empty()) {
@@ -1175,18 +1145,17 @@ MapperUpdate MapperCore::processScanWithDelta(
   out.consecutive_match_failures = consecutive_match_failures_;
 
   if (prior.has_raw_imu_step && match.match_ok) {
-    const double scan_dyaw = wrap_angle((prior.sm_to_world * match.mr.pose).theta - prior.prev_pose.theta);
-    checkImuScaleAnomaly(
-      scan_dyaw, prior.step_imu_dyaw, prior.step_imu_dt,
-      prior.eff_odom_delta, has_odom, match.mr.inlier_ratio, out.fault_flags);
+    const double scan_dyaw =
+        wrap_angle((prior.sm_to_world * match.mr.pose).theta - prior.prev_pose.theta);
+    checkImuScaleAnomaly(scan_dyaw, prior.step_imu_dyaw, prior.step_imu_dt, prior.eff_odom_delta,
+                         has_odom, match.mr.inlier_ratio, out.fault_flags);
   }
 
   current_pose_ = est_world;
   if (has_odom && online_calib_.config().enabled) {
     calib_odom_accum_ = calib_odom_accum_ * odom_delta;
-    online_calib_.update(
-      est_world, calib_odom_accum_, match.match_ok && !match.used_recovery,
-      match.mr.score, match.mr.inlier_ratio);
+    online_calib_.update(est_world, calib_odom_accum_, match.match_ok && !match.used_recovery,
+                         match.mr.score, match.mr.inlier_ratio);
   }
   if (cfg_.enable_adaptive_trim_dist && match.match_ok) {
     const Pose2 dev = prior.prior_world.inverse() * current_pose_;
@@ -1195,23 +1164,19 @@ MapperUpdate MapperCore::processScanWithDelta(
   out.pose = current_pose_;
   out.gyro_bias = gyro_bias_;
 
-  // 2. 独立写图门控与关键帧门控：匹配失败、已知重叠不足或无IMU急转畸变风险帧仅输出位姿，禁止写图污染
+  // 2.
+  // 独立写图门控与关键帧门控：匹配失败、已知重叠不足或无IMU急转畸变风险帧仅输出位姿，禁止写图污染
   const bool rapid_turn_guard_trip =
-    !prior.use_imu_step &&
-    (cfg_.rapid_rot_write_guard_rad > 0.0) &&
-    (prior.dth > cfg_.rapid_rot_write_guard_rad) &&
-    (match.used_recovery || match.mr.inlier_ratio < cfg_.rapid_rot_min_inlier);
-  const bool tilt_guard_trip =
-    has_imu_tilt_ &&
-    (cfg_.max_tilt_write_guard_rad > 0.0) &&
-    (std::hypot(imu_roll_, imu_pitch_) > cfg_.max_tilt_write_guard_rad);
-  const bool allow_map_write =
-    match.match_ok &&
-    (match.known_overlap >= cfg_.min_write_overlap_ratio) &&
-    !rapid_turn_guard_trip &&
-    !tilt_guard_trip;
-  out.fault_flags |= compute_match_fault_flags(
-    match.mr, match.known_overlap, match.match_ok, rapid_turn_guard_trip, allow_map_write, cfg_);
+      !prior.use_imu_step && (cfg_.rapid_rot_write_guard_rad > 0.0) &&
+      (prior.dth > cfg_.rapid_rot_write_guard_rad) &&
+      (match.used_recovery || match.mr.inlier_ratio < cfg_.rapid_rot_min_inlier);
+  const bool tilt_guard_trip = has_imu_tilt_ && (cfg_.max_tilt_write_guard_rad > 0.0) &&
+                               (std::hypot(imu_roll_, imu_pitch_) > cfg_.max_tilt_write_guard_rad);
+  const bool allow_map_write = match.match_ok &&
+                               (match.known_overlap >= cfg_.min_write_overlap_ratio) &&
+                               !rapid_turn_guard_trip && !tilt_guard_trip;
+  out.fault_flags |= compute_match_fault_flags(match.mr, match.known_overlap, match.match_ok,
+                                               rapid_turn_guard_trip, allow_map_write, cfg_);
   out.map_write_allowed = allow_map_write;
   if (!allow_map_write || !shouldInsertKeyframe(current_pose_)) {
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
@@ -1224,10 +1189,9 @@ MapperUpdate MapperCore::processScanWithDelta(
   return out;
 }
 
-std::size_t MapperCore::numCachedLoopFields() const
-{
+std::size_t MapperCore::numCachedLoopFields() const {
   std::size_t count = 0u;
-  for (const auto & sm : finished_submaps_) {
+  for (const auto& sm : finished_submaps_) {
     if (sm.field != nullptr || (sm.grid && sm.grid->cachedMapField() != nullptr)) {
       ++count;
     }
@@ -1235,10 +1199,8 @@ std::size_t MapperCore::numCachedLoopFields() const
   return count;
 }
 
-void MapperCore::commitKeyframeAndSubmaps(
-  double stamp_s, const Scan & scan, const Pose2 & obs_world,
-  const Cov3 & match_cov, MapperUpdate & out)
-{
+void MapperCore::commitKeyframeAndSubmaps(double stamp_s, const Scan& scan, const Pose2& obs_world,
+                                          const Cov3& match_cov, MapperUpdate& out) {
   // 3. 插入新关键帧与相邻位姿图边
   const int prev_kf_id = keyframes_.back().id;
   const Pose2 prev_kf_pose = graph_.nodePose(prev_kf_id);
@@ -1251,8 +1213,7 @@ void MapperCore::commitKeyframeAndSubmaps(
   scan_match_edge.measurement = prev_kf_pose.inverse() * current_pose_;
   scan_match_edge.is_loop_closure = false;
   scan_match_edge.kind = PoseEdgeKind::kGeneric;
-  scan_match_edge.information = buildScanMatchEdgeInformation(
-    prev_kf_pose, match_cov, cfg_);
+  scan_match_edge.information = buildScanMatchEdgeInformation(prev_kf_pose, match_cov, cfg_);
   graph_.addEdge(scan_match_edge);
   maybeAddImuPoseEdge(prev_kf_id, kf_id, scan_match_edge.measurement.theta);
   // 仅在启用 2D 联合因子图时附加独立的原始轮速因子（与激光配准边解耦）
@@ -1273,7 +1234,7 @@ void MapperCore::commitKeyframeAndSubmaps(
 
   // 3.5 可选前端短滑窗固定滞后平滑：在当前关键帧写入活跃子图前完成多帧联合平滑与回写
   if (cfg_.local_smoother.enabled && !active_submaps_.empty() && active_submaps_.front().grid) {
-    const auto & primary_sm = active_submaps_.front();
+    const auto& primary_sm = active_submaps_.front();
     const Pose2 anchor_now = graph_.nodePose(primary_sm.anchor_kf_id);
     const Pose2 world_to_sm = primary_sm.anchor_pose_at_creation * anchor_now.inverse();
 
@@ -1289,17 +1250,17 @@ void MapperCore::commitKeyframeAndSubmaps(
     }
     snode.odom_rel_from_prev = rel_motion;
     snode.odom_info_local = LocalFixedLagSmoother::buildMotionInformation(
-      rel_motion, kf_has_eff_odom_, kf_smoother_used_imu_, kf_smoother_imu_dt_,
-      cfg_.prior_trans_var, cfg_.prior_rot_var);
+        rel_motion, kf_has_eff_odom_, kf_smoother_used_imu_, kf_smoother_imu_dt_,
+        cfg_.prior_trans_var, cfg_.prior_rot_var);
     snode.has_odom_edge = true;
     snode.scan = scan;
 
-    local_smoother_.pushKeyframe(
-      std::move(snode), primary_sm.grid.get(), world_to_sm, primary_sm.id);
-    const LocalSmootherResult sm_res = local_smoother_.optimize(
-      primary_sm.grid.get(), world_to_sm, primary_sm.id);
+    local_smoother_.pushKeyframe(std::move(snode), primary_sm.grid.get(), world_to_sm,
+                                 primary_sm.id);
+    const LocalSmootherResult sm_res =
+        local_smoother_.optimize(primary_sm.grid.get(), world_to_sm, primary_sm.id);
     if (sm_res.applied && !local_smoother_.window().empty()) {
-      const auto & win = local_smoother_.window();
+      const auto& win = local_smoother_.window();
       bool synced_region_shifted = false;
       for (std::size_t wi = 0; wi < win.size(); ++wi) {
         const int wid = win[wi].kf_id;
@@ -1316,8 +1277,8 @@ void MapperCore::commitKeyframeAndSubmaps(
       }
       for (std::size_t wi = 1; wi < win.size(); ++wi) {
         const Pose2 rel_smoothed = win[wi - 1u].pose.inverse() * win[wi].pose;
-        (void)graph_.updateSequentialEdgeMeasurement(
-          win[wi - 1u].kf_id, win[wi].kf_id, rel_smoothed);
+        (void)graph_.updateSequentialEdgeMeasurement(win[wi - 1u].kf_id, win[wi].kf_id,
+                                                     rel_smoothed);
       }
       if (synced_region_shifted) {
         invalidateLoopGraphSync();
@@ -1334,10 +1295,9 @@ void MapperCore::commitKeyframeAndSubmaps(
   // 4. 更新全部活跃子图（主活跃子图同步写入供下帧配准，副活跃子图异步卸载至后台线程）
   const ScanDescriptor kf_desc = computeScanDescriptor(scan);
   for (std::size_t sm_i = 0; sm_i < active_submaps_.size(); ++sm_i) {
-    auto & sm = active_submaps_[sm_i];
+    auto& sm = active_submaps_[sm_i];
     const Pose2 sm_anchor_now = graph_.nodePose(sm.anchor_kf_id);
-    const Pose2 pose_in_sm =
-      sm.anchor_pose_at_creation * (sm_anchor_now.inverse() * current_pose_);
+    const Pose2 pose_in_sm = sm.anchor_pose_at_creation * (sm_anchor_now.inverse() * current_pose_);
     if (sm_i == 0u || !cfg_.async_loop_closure) {
       sm.grid->insertScan(pose_in_sm, scan);
     } else {
@@ -1362,8 +1322,7 @@ void MapperCore::commitKeyframeAndSubmaps(
 
   // 当最新活跃子图过半时，派生下一个交叠活跃子图
   if (active_submaps_.size() < 2 &&
-    active_submaps_.back().scheduled_inserts >= cfg_.submap_num_scans / 2)
-  {
+      active_submaps_.back().scheduled_inserts >= cfg_.submap_num_scans / 2) {
     SubmapRecord next_sm;
     next_sm.id = next_submap_id_++;
     next_sm.anchor_kf_id = kf_id;
@@ -1400,8 +1359,7 @@ void MapperCore::commitKeyframeAndSubmaps(
         intensity_loop_index_.addSubmap(done.id, *done.grid);
       }
       if (!cfg_.async_loop_closure) {
-        done.field = done.grid->freezeToMapField(
-          cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
+        done.field = done.grid->freezeToMapField(cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
         if (done.field && done.field->valid()) {
           field_lru_order_.push_back(done.id);
         }
@@ -1417,11 +1375,9 @@ void MapperCore::commitKeyframeAndSubmaps(
 
   // 5. 闭环检测：同步执行或标记由外层 AsyncLoopWorker 异步执行
   int new_loops = 0;
-  const bool loop_due =
-    (cfg_.enable_loop_closure &&
-    !finished_submaps_.empty() &&
-    (kf_id % std::max(1, cfg_.loop_check_every_n_keyframes) == 0)) ||
-    (cfg_.async_loop_closure && submap_just_frozen);
+  const bool loop_due = (cfg_.enable_loop_closure && !finished_submaps_.empty() &&
+                         (kf_id % std::max(1, cfg_.loop_check_every_n_keyframes) == 0)) ||
+                        (cfg_.async_loop_closure && submap_just_frozen);
 
   if (loop_due) {
     ++loop_check_counter_;
@@ -1429,18 +1385,16 @@ void MapperCore::commitKeyframeAndSubmaps(
     if (cfg_.enable_global_loop_fallback) {
       if (cfg_.global_loop_every_n_keyframes > 0) {
         if (last_global_trigger_kf_ < 0 ||
-          (kf_id - last_global_trigger_kf_) >= cfg_.global_loop_every_n_keyframes)
-        {
+            (kf_id - last_global_trigger_kf_) >= cfg_.global_loop_every_n_keyframes) {
           global_due = true;
           last_global_trigger_kf_ = kf_id;
         }
       } else {
-        global_due =
-          (loop_check_counter_ % std::max(1, cfg_.global_loop_every_n_checks) == 0);
+        global_due = (loop_check_counter_ % std::max(1, cfg_.global_loop_every_n_checks) == 0);
       }
       next_global_confirm_only_ = false;
       if (!global_due && !pending_global_loops_.empty()) {
-        for (const auto & pg : pending_global_loops_) {
+        for (const auto& pg : pending_global_loops_) {
           if (kf_id > pg.to_id && (kf_id - pg.to_id) <= 6) {
             global_due = true;
             next_global_confirm_only_ = true;

@@ -30,11 +30,9 @@
 
 #include "scan_slam/common/se2.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
-enum class OdomLookupStatus
-{
+enum class OdomLookupStatus {
   kEmpty,
   kInterpolated,
   kExtrapolated,
@@ -42,8 +40,7 @@ enum class OdomLookupStatus
   kTooNew,
 };
 
-struct OdomSample
-{
+struct OdomSample {
   double stamp_s{0.0};
   Pose2 pose{};
   double vx{0.0};
@@ -52,63 +49,57 @@ struct OdomSample
 };
 
 class OdomSyncBuffer {
-public:
+ public:
   explicit OdomSyncBuffer(std::size_t max_size = 200)
-  : max_size_(std::max<std::size_t>(2, max_size)) {}
+      : max_size_(std::max<std::size_t>(2, max_size)) {}
 
-  void clear()
-  {
+  void clear() {
     buf_.clear();
   }
 
-  bool empty() const {return buf_.empty();}
-  std::size_t size() const {return buf_.size();}
+  bool empty() const {
+    return buf_.empty();
+  }
+  std::size_t size() const {
+    return buf_.size();
+  }
 
-  double latest_stamp() const
-  {
+  double latest_stamp() const {
     return buf_.empty() ? 0.0 : buf_.back().stamp_s;
   }
 
-  bool latest_pose(Pose2 & out) const
-  {
-    if (buf_.empty()) {return false;}
+  bool latest_pose(Pose2& out) const {
+    if (buf_.empty()) {
+      return false;
+    }
     out = buf_.back().pose;
     return true;
   }
 
-  void push(
-    double stamp_s, const Pose2 & pose,
-    double vx = 0.0, double vy = 0.0, double wz = 0.0)
-  {
-    if (!std::isfinite(stamp_s) ||
-      !std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.theta))
-    {
+  void push(double stamp_s, const Pose2& pose, double vx = 0.0, double vy = 0.0, double wz = 0.0) {
+    if (!std::isfinite(stamp_s) || !std::isfinite(pose.x) || !std::isfinite(pose.y) ||
+        !std::isfinite(pose.theta)) {
       return;
     }
     if (!buf_.empty() && stamp_s < buf_.back().stamp_s) {
       buf_.clear();
     }
-    buf_.push_back(OdomSample{
-        stamp_s,
-        Pose2(pose.x, pose.y, wrap_angle(pose.theta)),
-        std::isfinite(vx) ? vx : 0.0,
-        std::isfinite(vy) ? vy : 0.0,
-        std::isfinite(wz) ? wz : 0.0});
+    buf_.push_back(OdomSample{stamp_s, Pose2(pose.x, pose.y, wrap_angle(pose.theta)),
+                              std::isfinite(vx) ? vx : 0.0, std::isfinite(vy) ? vy : 0.0,
+                              std::isfinite(wz) ? wz : 0.0});
     while (buf_.size() > max_size_) {
       buf_.pop_front();
     }
   }
 
   // 查询指定时刻的 SE(2) 里程计位姿与覆盖状态（双端校验欠覆/超期）
-  OdomLookupStatus lookup_status(
-    double stamp_s, Pose2 & out,
-    double timeout_s, double & age_s) const
-  {
+  OdomLookupStatus lookup_status(double stamp_s, Pose2& out, double timeout_s,
+                                 double& age_s) const {
     age_s = 0.0;
-    if (buf_.empty()) {
+    if (buf_.empty() || !std::isfinite(stamp_s)) {
       return OdomLookupStatus::kEmpty;
     }
-    if (stamp_s <= 0.0) {
+    if (stamp_s < 0.0) {
       out = buf_.back().pose;
       return OdomLookupStatus::kExtrapolated;
     }
@@ -133,16 +124,15 @@ public:
       return OdomLookupStatus::kInterpolated;
     }
     for (std::size_t i = 0; i + 1 < buf_.size(); ++i) {
-      const auto & a = buf_[i];
-      const auto & b = buf_[i + 1];
+      const auto& a = buf_[i];
+      const auto& b = buf_[i + 1];
       if (stamp_s >= a.stamp_s && stamp_s <= b.stamp_s) {
         const double dt = b.stamp_s - a.stamp_s;
         const double alpha = (dt > 1e-9) ? std::clamp((stamp_s - a.stamp_s) / dt, 0.0, 1.0) : 0.0;
         const double dth = wrap_angle(b.pose.theta - a.pose.theta);
-        out = Pose2(
-          a.pose.x + alpha * (b.pose.x - a.pose.x),
-          a.pose.y + alpha * (b.pose.y - a.pose.y),
-          wrap_angle(a.pose.theta + alpha * dth));
+        out =
+            Pose2(a.pose.x + alpha * (b.pose.x - a.pose.x),
+                  a.pose.y + alpha * (b.pose.y - a.pose.y), wrap_angle(a.pose.theta + alpha * dth));
         return OdomLookupStatus::kInterpolated;
       }
     }
@@ -151,10 +141,8 @@ public:
   }
 
   // 查询指定时刻的 SE(2) 里程计位姿（线性位置 + 航向最短弧插值）
-  bool lookup(
-    double stamp_s, Pose2 & out,
-    double timeout_s, bool & stale, double & stale_age_s) const
-  {
+  bool lookup(double stamp_s, Pose2& out, double timeout_s, bool& stale,
+              double& stale_age_s) const {
     stale = false;
     stale_age_s = 0.0;
     double age = 0.0;
@@ -170,13 +158,11 @@ public:
   }
 
   // 查询 stamp_s 处的本体系速度估计（优先采用里程计消息速度，缺失时用相邻位姿有限差分）
-  bool estimate_twist(
-    double stamp_s, double & vx, double & vy, double & wz) const
-  {
+  bool estimate_twist(double stamp_s, double& vx, double& vy, double& wz) const {
     vx = 0.0;
     vy = 0.0;
     wz = 0.0;
-    if (buf_.empty()) {
+    if (buf_.empty() || !std::isfinite(stamp_s)) {
       return false;
     }
     if (buf_.size() == 1) {
@@ -185,9 +171,12 @@ public:
       wz = buf_.back().wz;
       return true;
     }
-    const OdomSample * a_ptr = &buf_[buf_.size() - 2];
-    const OdomSample * b_ptr = &buf_.back();
-    if (stamp_s < buf_.back().stamp_s) {
+    const OdomSample* a_ptr = &buf_[buf_.size() - 2];
+    const OdomSample* b_ptr = &buf_.back();
+    if (stamp_s >= 0.0 && stamp_s <= buf_.front().stamp_s) {
+      a_ptr = &buf_[0];
+      b_ptr = &buf_[1];
+    } else if (stamp_s < buf_.back().stamp_s) {
       for (std::size_t i = 0; i + 1 < buf_.size(); ++i) {
         if (buf_[i].stamp_s <= stamp_s && stamp_s <= buf_[i + 1].stamp_s) {
           a_ptr = &buf_[i];
@@ -221,13 +210,10 @@ public:
   }
 
   // 计算两时刻之间的本体系相对位姿增量：T_odom(from)^-1 * T_odom(to)
-  bool compute_delta(
-    double from_stamp_s, double to_stamp_s, Pose2 & delta) const
-  {
+  bool compute_delta(double from_stamp_s, double to_stamp_s, Pose2& delta) const {
     delta = Pose2{};
     if (buf_.empty() || !std::isfinite(from_stamp_s) || !std::isfinite(to_stamp_s) ||
-      to_stamp_s <= from_stamp_s || from_stamp_s < buf_.front().stamp_s - 0.05)
-    {
+        to_stamp_s <= from_stamp_s || from_stamp_s < buf_.front().stamp_s - 0.05) {
       return false;
     }
     Pose2 p_from{};
@@ -235,8 +221,7 @@ public:
     bool stale_dummy = false;
     double age_dummy = 0.0;
     if (!lookup(from_stamp_s, p_from, 0.0, stale_dummy, age_dummy) ||
-      !lookup(to_stamp_s, p_to, 0.0, stale_dummy, age_dummy))
-    {
+        !lookup(to_stamp_s, p_to, 0.0, stale_dummy, age_dummy)) {
       return false;
     }
     delta = p_from.inverse() * p_to;
@@ -245,19 +230,20 @@ public:
   }
 
   // 将异步全局搜索返回的位姿与备选假设统一向前外推至当前时刻
-  template<typename GlobalResultT>
-  static void extrapolate_global_result(GlobalResultT & g, const Pose2 & delta)
-  {
-    if (!g.valid) {return;}
+  template <typename GlobalResultT>
+  static void extrapolate_global_result(GlobalResultT& g, const Pose2& delta) {
+    if (!g.valid) {
+      return;
+    }
     g.pose = g.pose * delta;
     g.pose.theta = wrap_angle(g.pose.theta);
-    for (auto & alt : g.alternates) {
+    for (auto& alt : g.alternates) {
       alt = alt * delta;
       alt.theta = wrap_angle(alt.theta);
     }
   }
 
-private:
+ private:
   std::size_t max_size_{200};
   std::deque<OdomSample> buf_;
 };
@@ -266,19 +252,16 @@ private:
 // 防止车辆原地静止处于 LOST/GLOBAL 时每帧无节流重复提交 B&B 搜索打满 CPU；
 // 一旦机器人明显移动（>= min_move_m）或冷却到期（>= cooldown_s）即允许立即重试。
 class GlobalRetryGate {
-public:
-  void reset()
-  {
+ public:
+  void reset() {
     has_last_submit_ = false;
     last_submit_s_ = 0.0;
     has_last_odom_ = false;
     last_odom_ = Pose2{};
   }
 
-  bool should_submit(
-    double now_s, bool has_odom, const Pose2 & cur_odom,
-    bool worker_busy, double cooldown_s, double min_move_m) const
-  {
+  bool should_submit(double now_s, bool has_odom, const Pose2& cur_odom, bool worker_busy,
+                     double cooldown_s, double min_move_m) const {
     if (worker_busy) {
       return false;
     }
@@ -293,8 +276,7 @@ public:
       return true;
     }
     if (has_odom && has_last_odom_ && min_move_m > 0.0) {
-      const double moved = std::hypot(
-        cur_odom.x - last_odom_.x, cur_odom.y - last_odom_.y);
+      const double moved = std::hypot(cur_odom.x - last_odom_.x, cur_odom.y - last_odom_.y);
       const double turned = std::abs(wrap_angle(cur_odom.theta - last_odom_.theta));
       if (moved >= min_move_m || turned >= 0.25) {
         return true;
@@ -303,8 +285,7 @@ public:
     return false;
   }
 
-  void mark_submitted(double now_s, bool has_odom, const Pose2 & cur_odom)
-  {
+  void mark_submitted(double now_s, bool has_odom, const Pose2& cur_odom) {
     has_last_submit_ = true;
     last_submit_s_ = now_s;
     has_last_odom_ = has_odom;
@@ -313,7 +294,7 @@ public:
     }
   }
 
-private:
+ private:
   bool has_last_submit_{false};
   double last_submit_s_{0.0};
   bool has_last_odom_{false};

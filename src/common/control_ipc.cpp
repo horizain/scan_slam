@@ -27,18 +27,16 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
 
-namespace sloc
-{
+namespace sloc {
 
-namespace
-{
+namespace {
 
-bool find_json_value_start(const std::string & json, const std::string & key, std::size_t & pos)
-{
+bool find_json_value_start(const std::string& json, const std::string& key, std::size_t& pos) {
   const std::string needle = "\"" + key + "\"";
   std::size_t idx = json.find(needle);
   while (idx != std::string::npos) {
@@ -63,8 +61,7 @@ bool find_json_value_start(const std::string & json, const std::string & key, st
 
 }  // namespace
 
-bool json_get_string(const std::string & json, const std::string & key, std::string & out)
-{
+bool json_get_string(const std::string& json, const std::string& key, std::string& out) {
   std::size_t p = 0u;
   if (!find_json_value_start(json, key, p) || json[p] != '"') {
     return false;
@@ -92,13 +89,12 @@ bool json_get_string(const std::string & json, const std::string & key, std::str
   return false;
 }
 
-bool json_get_double(const std::string & json, const std::string & key, double & out)
-{
+bool json_get_double(const std::string& json, const std::string& key, double& out) {
   std::size_t p = 0u;
   if (!find_json_value_start(json, key, p)) {
     return false;
   }
-  char * endptr = nullptr;
+  char* endptr = nullptr;
   const double v = std::strtod(json.c_str() + p, &endptr);
   if (endptr == json.c_str() + p || !std::isfinite(v)) {
     return false;
@@ -107,8 +103,7 @@ bool json_get_double(const std::string & json, const std::string & key, double &
   return true;
 }
 
-bool json_get_int(const std::string & json, const std::string & key, int & out)
-{
+bool json_get_int(const std::string& json, const std::string& key, int& out) {
   double v = 0.0;
   if (!json_get_double(json, key, v)) {
     return false;
@@ -117,8 +112,7 @@ bool json_get_int(const std::string & json, const std::string & key, int & out)
   return true;
 }
 
-bool json_get_bool(const std::string & json, const std::string & key, bool & out)
-{
+bool json_get_bool(const std::string& json, const std::string& key, bool& out) {
   std::size_t p = 0u;
   if (!find_json_value_start(json, key, p)) {
     return false;
@@ -134,8 +128,7 @@ bool json_get_bool(const std::string & json, const std::string & key, bool & out
   return false;
 }
 
-std::string json_escape(const std::string & s)
-{
+std::string json_escape(const std::string& s) {
   std::string out;
   out.reserve(s.size() + 8u);
   for (const char ch : s) {
@@ -155,14 +148,11 @@ std::string json_escape(const std::string & s)
   return out;
 }
 
-ControlIpcServer::~ControlIpcServer()
-{
+ControlIpcServer::~ControlIpcServer() {
   stop();
 }
 
-bool ControlIpcServer::start(
-  const std::string & socket_path, HandlerFn handler, std::string & err)
-{
+bool ControlIpcServer::start(const std::string& socket_path, HandlerFn handler, std::string& err) {
   if (socket_path.empty() || !handler) {
     err = "ControlIpcServer::start: empty socket_path or handler";
     return false;
@@ -174,7 +164,14 @@ bool ControlIpcServer::start(
     err = "ControlIpcServer::start: socket_path too long";
     return false;
   }
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  int sock_type = SOCK_STREAM;
+#ifdef SOCK_NONBLOCK
+  sock_type |= SOCK_NONBLOCK;
+#endif
+#ifdef SOCK_CLOEXEC
+  sock_type |= SOCK_CLOEXEC;
+#endif
+  const int fd = ::socket(AF_UNIX, sock_type, 0);
   if (fd < 0) {
     err = "ControlIpcServer::start: socket() failed";
     return false;
@@ -184,7 +181,7 @@ bool ControlIpcServer::start(
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   std::strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1u);
-  if (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) < 0) {
+  if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0) {
     err = "ControlIpcServer::start: bind() failed on " + socket_path;
     ::close(fd);
     return false;
@@ -211,8 +208,7 @@ bool ControlIpcServer::start(
 #endif
 }
 
-void ControlIpcServer::stop()
-{
+void ControlIpcServer::stop() {
   stop_requested_.store(true, std::memory_order_release);
   if (server_thread_.joinable()) {
     server_thread_.join();
@@ -225,12 +221,12 @@ void ControlIpcServer::stop()
   }
   if (!socket_path_.empty()) {
     ::unlink(socket_path_.c_str());
+    socket_path_.clear();
   }
 #endif
 }
 
-void ControlIpcServer::serve_loop()
-{
+void ControlIpcServer::serve_loop() {
 #ifdef __unix__
   const ScopedThreadName scoped_name("sloc_ipc");
   while (!stop_requested_.load(std::memory_order_acquire)) {
@@ -241,7 +237,11 @@ void ControlIpcServer::serve_loop()
     if (pr <= 0 || (pfd.revents & POLLIN) == 0) {
       continue;
     }
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+    const int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+#else
     const int cfd = ::accept(listen_fd_, nullptr, nullptr);
+#endif
     if (cfd < 0) {
       continue;
     }
@@ -255,9 +255,15 @@ void ControlIpcServer::serve_loop()
     req.reserve(512u);
     char buf[1024];
     constexpr std::size_t kMaxReqBytes = 65536u;
-    while (req.size() < kMaxReqBytes) {
+    while (req.size() < kMaxReqBytes && !stop_requested_.load(std::memory_order_acquire)) {
       const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-      if (n <= 0) {
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (n == 0) {
         break;
       }
       req.append(buf, static_cast<std::size_t>(n));
@@ -270,13 +276,26 @@ void ControlIpcServer::serve_loop()
 
     std::string resp = "{\"ok\":false,\"error\":\"empty request\"}";
     if (!req.empty() && handler_) {
-      resp = handler_(req);
+      try {
+        resp = handler_(req);
+      } catch (const std::exception& ex) {
+        resp = std::string("{\"ok\":false,\"error\":\"handler exception: ") +
+               json_escape(ex.what()) + "\"}";
+      } catch (...) {
+        resp = "{\"ok\":false,\"error\":\"unknown handler exception\"}";
+      }
     }
     resp.push_back('\n');
     std::size_t sent = 0u;
-    while (sent < resp.size()) {
+    while (sent < resp.size() && !stop_requested_.load(std::memory_order_acquire)) {
       const ssize_t n = ::send(cfd, resp.data() + sent, resp.size() - sent, MSG_NOSIGNAL);
-      if (n <= 0) {
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (n == 0) {
         break;
       }
       sent += static_cast<std::size_t>(n);

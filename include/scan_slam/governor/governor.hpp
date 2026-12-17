@@ -30,19 +30,16 @@
 #include "scan_slam/governor/policy_engine.hpp"
 #include "scan_slam/governor/proc_monitor.hpp"
 
-namespace sloc::gov
-{
+namespace sloc::gov {
 
-struct ThreadRule
-{
+struct ThreadRule {
   std::string pattern;  // 进程名或线程名子串匹配（如 "scan_localizer", "sloc_global"）
   WorkloadRole role{WorkloadRole::kBackground};
   int nice_value{0};
   double rss_limit_mb{0.0};  // >0 时覆盖默认进程 RSS 上限
 };
 
-struct GovernorConfig
-{
+struct GovernorConfig {
   std::string sysfs_cpu_root{"/sys/devices/system/cpu"};
   std::string proc_root{"/proc"};
   std::string thermal_root{"/sys/class/thermal"};
@@ -82,28 +79,27 @@ struct GovernorConfig
   int static_audit_period_ticks{30};
 
   std::vector<ThreadRule> rules{
-    {"sloc_match", WorkloadRole::kRealtime, -5, 512.0},
-    {"smap_match", WorkloadRole::kRealtime, -5, 512.0},
-    {"scan_localizer", WorkloadRole::kRealtime, -5, 512.0},
-    {"scan_mapper", WorkloadRole::kRealtime, -5, 512.0},
-    {"sloc_global", WorkloadRole::kBackground, 10, 0.0},
-    {"smap_loop", WorkloadRole::kBackground, 10, 0.0},
-    {"sloc_loop", WorkloadRole::kBackground, 10, 0.0},
-    {"sloc_blackbox", WorkloadRole::kBackground, 10, 0.0},
-    {"sloc_bb", WorkloadRole::kBackground, 10, 0.0},
-    {"sloc_rec", WorkloadRole::kBackground, 10, 0.0},
-    {"sloc_ipc", WorkloadRole::kBackground, 10, 0.0},
-    {"sloc_gov", WorkloadRole::kBackground, 10, 0.0},
-    {"smap_mapbuild", WorkloadRole::kBackground, 10, 0.0},
-    {"smap_patch", WorkloadRole::kBackground, 10, 0.0},
-    {"controller_serv", WorkloadRole::kRealtime, -5, 512.0},
-    {"planner_server", WorkloadRole::kNavigation, 0, 768.0},
-    {"rosbag2", WorkloadRole::kBackground, 10, 512.0},
+      {"sloc_match", WorkloadRole::kRealtime, -5, 512.0},
+      {"smap_match", WorkloadRole::kRealtime, -5, 512.0},
+      {"scan_localizer", WorkloadRole::kRealtime, -5, 512.0},
+      {"scan_mapper", WorkloadRole::kRealtime, -5, 512.0},
+      {"sloc_global", WorkloadRole::kBackground, 10, 0.0},
+      {"smap_loop", WorkloadRole::kBackground, 10, 0.0},
+      {"sloc_loop", WorkloadRole::kBackground, 10, 0.0},
+      {"sloc_blackbox", WorkloadRole::kBackground, 10, 0.0},
+      {"sloc_bb", WorkloadRole::kBackground, 10, 0.0},
+      {"sloc_rec", WorkloadRole::kBackground, 10, 0.0},
+      {"sloc_ipc", WorkloadRole::kBackground, 10, 0.0},
+      {"sloc_gov", WorkloadRole::kBackground, 10, 0.0},
+      {"smap_mapbuild", WorkloadRole::kBackground, 10, 0.0},
+      {"smap_patch", WorkloadRole::kBackground, 10, 0.0},
+      {"controller_serv", WorkloadRole::kRealtime, -5, 512.0},
+      {"planner_server", WorkloadRole::kNavigation, 0, 768.0},
+      {"rosbag2", WorkloadRole::kBackground, 10, 512.0},
   };
 };
 
-struct GovernorStatus
-{
+struct GovernorStatus {
   double stamp_s{0.0};
   GovernorState state{GovernorState::kNormal};
   double system_cpu_pct{0.0};
@@ -120,16 +116,16 @@ struct GovernorStatus
 };
 
 class ResourceGovernor {
-public:
+ public:
   using ShedCallback = std::function<void(int shed_level, GovernorState state)>;
-  using AnomalyCallback = std::function<void(const std::vector<AnomalyEvent> & anomalies)>;
-  using ProcessSnapshotCallback = std::function<void(const SystemProcessSnapshot & snap)>;
+  using AnomalyCallback = std::function<void(const std::vector<AnomalyEvent>& anomalies)>;
+  using ProcessSnapshotCallback = std::function<void(const SystemProcessSnapshot& snap)>;
 
   explicit ResourceGovernor(GovernorConfig cfg = {});
   ~ResourceGovernor();
 
-  ResourceGovernor(const ResourceGovernor &) = delete;
-  ResourceGovernor & operator=(const ResourceGovernor &) = delete;
+  ResourceGovernor(const ResourceGovernor&) = delete;
+  ResourceGovernor& operator=(const ResourceGovernor&) = delete;
 
   void set_shed_callback(ShedCallback cb);
   void set_anomaly_callback(AnomalyCallback cb);
@@ -139,7 +135,7 @@ public:
   void report_scan_dt_ms(double dt_ms);
 
   // 由黑匣子或控制面请求立即在后台线程抓拍一次外部进程 Top-N 快照
-  void request_external_capture(const std::string & reason);
+  void request_external_capture(const std::string& reason);
 
   // 执行单次采样、策略评估与资源治理（可由外部定时器或测试确定性驱动）
   GovernorStatus tick(double now_s, double wakeup_jitter_ms = 0.0);
@@ -147,17 +143,18 @@ public:
   void start();
   void stop();
 
-  const CpuTopology & topology() const {return topo_;}
+  const CpuTopology& topology() const {
+    return topo_;
+  }
   GovernorStatus last_status() const;
   SystemProcessSnapshot last_process_snapshot() const;
   // 同步执行一次按需全系统外部进程 Top-N 抓拍（供 UDS 控制面实时查询）
-  SystemProcessSnapshot capture_external_now(const std::string & reason = "IPC_QUERY");
+  SystemProcessSnapshot capture_external_now(const std::string& reason = "IPC_QUERY");
 
-private:
+ private:
   void apply_pool_configs(int bg_cpu_max_pct);
   void run_loop();
-  const ThreadRule * match_rule(
-    const std::string & proc_comm, const std::string & thread_comm) const;
+  const ThreadRule* match_rule(const std::string& proc_comm, const std::string& thread_comm) const;
 
   GovernorConfig cfg_;
   CpuTopology topo_;
@@ -174,10 +171,10 @@ private:
   int last_bg_pct_{-1};
   std::unordered_map<int, WorkloadRole> pinned_tids_;
   double last_ext_capture_s_{-1e18};
-  std::uint64_t external_captures_{0};
+  std::atomic<std::uint64_t> external_captures_{0};
   std::atomic<double> pending_scan_dt_ms_{0.0};
   std::string pending_capture_reason_;
-  bool force_capture_requested_{false};
+  std::atomic<bool> force_capture_requested_{false};
   int core_audit_ticks_{0};
   bool has_logged_core_compliance_{false};
   bool last_core_compliant_{true};
