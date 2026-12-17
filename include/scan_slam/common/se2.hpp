@@ -16,11 +16,13 @@
 // ============================================================================
 // SE(2) 位姿代数与扫描数据结构 —— 全库的公共底座
 // ============================================================================
+#include <numbers>
+
+// C++ standard headers
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
-#include <numbers>
 #include <vector>
 
 #include "Eigen/Dense"
