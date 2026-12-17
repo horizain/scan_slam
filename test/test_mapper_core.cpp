@@ -1214,12 +1214,16 @@ TEST(MapperCoreTest, CompactScanPreservesMillimeterPrecisionAndFallback)
     EXPECT_NEAR(rt.intensities[i], s.intensities[i], 1.0);
   }
 
-  s.origins.resize(s.points.size(), Vec2(0.15, 0.0));
-  s.origins[1] = Vec2(-0.1, 0.3);
-  s.sensor_ids.resize(s.points.size(), 0u);
-  s.sensor_ids[1] = 1u;
+  for (std::size_t i = 0; i < s.points.size(); ++i) {
+    const bool secondary = (i == 1);
+    s.origins.push_back(secondary ? Vec2(-0.1, 0.3) : Vec2(0.15, 0.0));
+    s.sensor_ids.push_back(secondary ? 1u : 0u);
+  }
   const Scan multi = CompactScan::fromScan(s).toScan();
   ASSERT_EQ(multi.origins.size(), s.points.size());
+  ASSERT_GE(multi.origins.size(), 2u);
+  EXPECT_NEAR(multi.origins[0].x(), 0.15, 1e-6);
+  EXPECT_NEAR(multi.origins[1].x(), -0.1, 1e-6);
   EXPECT_NEAR(multi.origins[1].y(), 0.3, 1e-6);
   EXPECT_EQ(multi.sensor_ids, s.sensor_ids);
 
