@@ -260,6 +260,10 @@ TEST(LocalFixedLagSmootherTest, MapperCoreIntegrationWarehouseAndCorridor)
     }
   }
   const auto diag = mapper.localSmootherDiagnostics();
+  ASSERT_TRUE(mapper.poseGraph().isNodeFixed(0));
+  EXPECT_DOUBLE_EQ(mapper.keyframePose(0).x, 0.0);
+  EXPECT_DOUBLE_EQ(mapper.keyframePose(0).y, 0.0);
+  EXPECT_DOUBLE_EQ(mapper.keyframePose(0).theta, 0.0);
   EXPECT_GT(diag.total_solves, 20u);
   EXPECT_GT(diag.accepted_solves, 20u);
   EXPECT_GT(diag.marginalizations, 10u);

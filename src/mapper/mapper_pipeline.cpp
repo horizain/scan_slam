@@ -222,6 +222,11 @@ bool MapperPipeline::push_imu_gyro(double stamp_s, double wz)
   bool dt_rejected = false;
   {
     std::lock_guard<std::mutex> lk(sensor_mtx_);
+    if (has_last_imu_ &&
+      (stamp_s <= last_imu_stamp_s_ || stamp_s - last_imu_stamp_s_ > cfg_.max_imu_dt_s))
+    {
+      imu_gyro_ring_.clear();
+    }
     imu_gyro_ring_.push_back({stamp_s, wz});
     while (imu_gyro_ring_.size() > 512u ||
       (!imu_gyro_ring_.empty() && (stamp_s - imu_gyro_ring_.front().stamp_s) > 2.0))
@@ -339,16 +344,22 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
   double vy = 0.0;
   double wz = 0.0;
   bool have_twist = false;
+  std::vector<ImuGyroSample> imu_window;
   {
     std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
     imu_dyaw = pending_imu_dyaw_;
     imu_dt = pending_imu_dt_;
     pending_imu_dyaw_ = 0.0;
     pending_imu_dt_ = 0.0;
-    imu_gyro_ring_.clear();
     if (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) {
+      // 保留有界历史供相邻扫描和连续时间滑窗共用，仅消费上面的预测积分。
+      if (cfg_.core.use_imu && !core_.imuScaleAnomalyDetected() && imu_gyro_ring_.size() >= 2u) {
+        imu_window.assign(imu_gyro_ring_.begin(), imu_gyro_ring_.end());
+      }
       have_twist = odom_sync_.estimate_twist(stamp_s, vx, vy, wz);
-      if (has_last_imu_ && std::abs(stamp_s - last_imu_stamp_s_) <= cfg_.max_imu_dt_s) {
+      if (cfg_.core.use_imu && !core_.imuScaleAnomalyDetected() &&
+        has_last_imu_ && std::abs(stamp_s - last_imu_stamp_s_) <= cfg_.max_imu_dt_s)
+      {
         wz = last_imu_wz_ - core_.gyroBias();
       }
     }
@@ -378,13 +389,6 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     has_last_scan_odom_ = true;
   }
 
-  std::vector<ImuGyroSample> imu_window;
-  if (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) {
-    std::lock_guard<std::mutex> lk(sensor_mtx_);
-    if (imu_gyro_ring_.size() >= 2u) {
-      imu_window.assign(imu_gyro_ring_.begin(), imu_gyro_ring_.end());
-    }
-  }
   Scan ct_deskewed;
   const bool used_ct =
     cfg_.core.use_continuous_time_frontend &&
@@ -567,7 +571,7 @@ bool MapperPipeline::wait_async_idle(int timeout_ms)
     loop_worker_.dropped_count() > 0u &&
     core_.numKeyframes() > 0u)
   {
-    const int last_kf_id = static_cast<int>(core_.numKeyframes() - 1u);
+    const int last_kf_id = core_.keyframeIdAt(core_.numKeyframes() - 1u);
     (void)core_.detectAndAddLoopClosures(last_kf_id, true);
   }
   if (core_.numLoopClosures() > 0u) {
@@ -593,7 +597,7 @@ bool MapperPipeline::finalize_and_keyframe_poses(
   const std::size_t n = core_.numKeyframes();
   out_poses.resize(n);
   for (std::size_t i = 0; i < n; ++i) {
-    out_poses[i] = core_.keyframePose(static_cast<int>(i));
+    out_poses[i] = core_.keyframePose(core_.keyframeIdAt(i));
   }
   return idle;
 }
@@ -856,59 +860,50 @@ bool MapperPipeline::load_session(
   const Pose2 & resume_pose_hint,
   bool has_resume_hint)
 {
-  loop_worker_.invalidate();
   std::lock_guard<std::mutex> state_lk(state_mtx_);
-  std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
-  odom_sync_.clear();
-  has_last_imu_ = false;
-  last_imu_stamp_s_ = 0.0;
-  last_imu_wz_ = 0.0;
-  pending_imu_dyaw_ = 0.0;
-  pending_imu_dt_ = 0.0;
-  has_last_scan_odom_ = false;
-  last_scan_odom_ = Pose2{};
-  last_match_cpu_ms_ = 0.0;
-  last_mapbuild_cpu_us_.store(0u, std::memory_order_release);
-  core_.invalidateLoopGraphSync();
+  // loadSession 只在完整读取并校验成功后替换核心。失败时保留当前会话与在途任务。
   if (!core_.loadSession(ssmap_path, err, resume_pose_hint, has_resume_hint)) {
-    map_to_odom_ = Pose2{};
     emit_fault(make_fault(
       0.0, FaultSource::kMapper, FaultSeverity::kError,
       FaultCode::kMapLoadSessionFailed, 0.0, 0.0, err), true);
     return false;
   }
-  map_epoch_.fetch_add(1u, std::memory_order_acq_rel);
-  {
-    std::lock_guard<std::mutex> clk(map_cache_mtx_);
-    cached_map_version_ = 0u;
-    cached_global_map_ = OccupancyGrid{};
-  }
-  {
-    std::lock_guard<std::mutex> flk(frozen_map_cache_mtx_);
-    frozen_map_cache_.clear();
-  }
-  map_to_odom_ = core_.currentPose();
+  reset_session_state_locked();
   return true;
 }
 
 void MapperPipeline::reset()
 {
-  loop_worker_.invalidate();
   std::lock_guard<std::mutex> state_lk(state_mtx_);
-  std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
-  odom_sync_.clear();
-  has_last_imu_ = false;
-  last_imu_stamp_s_ = 0.0;
-  last_imu_wz_ = 0.0;
-  pending_imu_dyaw_ = 0.0;
-  pending_imu_dt_ = 0.0;
+  core_.reset();
+  reset_session_state_locked();
+}
+
+void MapperPipeline::reset_session_state_locked()
+{
+  loop_worker_.invalidate();
+  {
+    std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
+    odom_sync_.clear();
+    odom_ever_received_ = false;
+    has_last_imu_ = false;
+    last_imu_stamp_s_ = 0.0;
+    last_imu_wz_ = 0.0;
+    pending_imu_dyaw_ = 0.0;
+    pending_imu_dt_ = 0.0;
+    imu_gyro_ring_.clear();
+  }
+  last_scan_stamp_s_ = -1e18;
+  last_sys_stat_stamp_s_ = -1e18;
+  latest_scan_stamp_s_.store(0.0, std::memory_order_release);
+  last_calib_alarm_ = CalibAlarm::kNone;
+  last_straight_yaw_alarm_ = false;
   has_last_scan_odom_ = false;
   last_scan_odom_stamp_s_ = 0.0;
   last_scan_odom_ = Pose2{};
-  map_to_odom_ = Pose2{};
+  map_to_odom_ = core_.currentPose();
   last_match_cpu_ms_ = 0.0;
   last_mapbuild_cpu_us_.store(0u, std::memory_order_release);
-  core_.reset();
   map_epoch_.fetch_add(1u, std::memory_order_acq_rel);
   {
     std::lock_guard<std::mutex> clk(map_cache_mtx_);

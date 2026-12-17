@@ -23,6 +23,7 @@
 #include <limits>
 #include <utility>
 
+#include "scan_slam/common/ssmap_checksum.hpp"
 #include "scan_slam/common/ssmap_rle.hpp"
 #include "scan_slam/map/global_map_stitcher.hpp"
 
@@ -36,23 +37,13 @@ constexpr char kAtlasSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
 constexpr std::uint32_t kAtlasSsmapMinVer = 1u;
 constexpr std::uint32_t kAtlasSsmapMaxVer = 3u;
 
-std::uint32_t atlas_fnv1a(std::uint32_t hash, const void * data, std::size_t n)
-{
-  const auto * bytes = static_cast<const std::uint8_t *>(data);
-  for (std::size_t i = 0; i < n; ++i) {
-    hash ^= static_cast<std::uint32_t>(bytes[i]);
-    hash *= 16777619u;
-  }
-  return hash;
-}
-
 template<typename T>
 bool atlas_read_pod(std::istream & is, T & v, std::uint32_t & crc)
 {
   if (!is.read(reinterpret_cast<char *>(&v), sizeof(T))) {
     return false;
   }
-  crc = atlas_fnv1a(crc, &v, sizeof(T));
+  crc = ssmap_fnv1a(crc, &v, sizeof(T));
   return true;
 }
 
@@ -88,6 +79,10 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
     return nullptr;
   }
 
+  if (!check_ssmap_checksum(ifs)) {
+    err = "SubmapAtlas::loadFromSsmap: checksum mismatch";
+    return nullptr;
+  }
   char magic[8]{};
   if (!ifs.read(magic, sizeof(magic)) ||
     std::memcmp(magic, kAtlasSsmapMagic, sizeof(magic)) != 0)
@@ -95,7 +90,7 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
     err = "SubmapAtlas::loadFromSsmap: invalid magic header";
     return nullptr;
   }
-  std::uint32_t crc = atlas_fnv1a(2166136261u, magic, sizeof(magic));
+  std::uint32_t crc = ssmap_fnv1a(2166136261u, magic, sizeof(magic));
 
   std::uint32_t ver = 0u;
   double res = 0.05;
@@ -186,7 +181,7 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
         err = "SubmapAtlas::loadFromSsmap: truncated v3 rle payload";
         return nullptr;
       }
-      crc = atlas_fnv1a(crc, p8_enc.data(), p8_enc.size());
+      crc = ssmap_fnv1a(crc, p8_enc.data(), p8_enc.size());
       if (!rle_decode_bytes(p8_enc.data(), p8_enc.size(), n_bytes, p8)) {
         err = "SubmapAtlas::loadFromSsmap: corrupt v3 rle payload";
         return nullptr;
@@ -196,7 +191,7 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
         err = "SubmapAtlas::loadFromSsmap: truncated submap payload";
         return nullptr;
       }
-      crc = atlas_fnv1a(crc, p8.data(), p8.size());
+      crc = ssmap_fnv1a(crc, p8.data(), p8.size());
     }
 
     double tsdf_trunc_m = 0.15;
@@ -222,7 +217,7 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
             err = "SubmapAtlas::loadFromSsmap: truncated v3 tsdf rle payload";
             return nullptr;
           }
-          crc = atlas_fnv1a(crc, tsdf_enc.data(), tsdf_enc.size());
+          crc = ssmap_fnv1a(crc, tsdf_enc.data(), tsdf_enc.size());
           std::vector<std::uint8_t> tsdf_u8;
           if (!rle_decode_bytes(tsdf_enc.data(), tsdf_enc.size(), tsdf_len, tsdf_u8)) {
             err = "SubmapAtlas::loadFromSsmap: corrupt v3 tsdf rle payload";
@@ -239,7 +234,7 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(
             err = "SubmapAtlas::loadFromSsmap: truncated v2 tsdf payload";
             return nullptr;
           }
-          crc = atlas_fnv1a(crc, tsdf_i8.data(), tsdf_i8.size());
+          crc = ssmap_fnv1a(crc, tsdf_i8.data(), tsdf_i8.size());
         }
       }
     }

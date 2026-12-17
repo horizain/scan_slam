@@ -623,7 +623,8 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
   if (keyframes_.empty() && finished_submaps_.empty()) {
     return OccupancyGrid{};
   }
-  if (force_reproject) {
+  // 历史会话仅有压缩子图，单独重投影本次扫描会丢失整个历史区域。
+  if (force_reproject && keyframes_.size() == graph_.numNodes()) {
     SubmapConfig reproj_cfg = cfg_.submap;
     reproj_cfg.enable_dynamic_filter = false;
     reproj_cfg.dedup_log_odds_per_scan = true;

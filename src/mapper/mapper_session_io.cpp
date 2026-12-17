@@ -30,6 +30,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "scan_slam/common/ssmap_checksum.hpp"
 #include "scan_slam/common/ssmap_rle.hpp"
 #include "scan_slam/map/ssmap_session_commit.hpp"
 
@@ -42,20 +43,10 @@ namespace
 constexpr char kSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
 constexpr std::uint32_t kSsmapVersion = 3u;
 
-std::uint32_t fnv1a_update(std::uint32_t hash, const void * data, std::size_t n)
-{
-  const auto * bytes = static_cast<const std::uint8_t *>(data);
-  for (std::size_t i = 0; i < n; ++i) {
-    hash ^= static_cast<std::uint32_t>(bytes[i]);
-    hash *= 16777619u;
-  }
-  return hash;
-}
-
 template<typename T>
 bool write_pod(std::ostream & os, const T & v, std::uint32_t & crc)
 {
-  crc = fnv1a_update(crc, &v, sizeof(T));
+  crc = ssmap_fnv1a(crc, &v, sizeof(T));
   return static_cast<bool>(os.write(reinterpret_cast<const char *>(&v), sizeof(T)));
 }
 
@@ -65,7 +56,7 @@ bool read_pod(std::istream & is, T & v, std::uint32_t & crc)
   if (!is.read(reinterpret_cast<char *>(&v), sizeof(T))) {
     return false;
   }
-  crc = fnv1a_update(crc, &v, sizeof(T));
+  crc = ssmap_fnv1a(crc, &v, sizeof(T));
   return true;
 }
 
@@ -126,14 +117,25 @@ bool write_session_durable_atomic(
   }
 #endif
   if (fs::exists(dst, ec) && !ec && fs::is_regular_file(dst, ec) && !ec) {
-    const fs::path bak = dst.string() + ".bak";
-    std::error_code bak_ec;
-    fs::remove(bak, bak_ec);
-    bak_ec.clear();
-    fs::create_hard_link(dst, bak, bak_ec);
-    if (bak_ec) {
-      bak_ec.clear();
-      fs::copy_file(dst, bak, fs::copy_options::overwrite_existing, bak_ec);
+    std::ifstream previous(dst, std::ios::binary);
+    // 从 .bak 恢复后的首次保存不能让损坏的主文件覆盖唯一可用的备份。
+    if (check_ssmap_checksum(previous)) {
+      const fs::path bak = dst.string() + ".bak";
+      const fs::path staging = dst.string() + ".bak.tmp";
+      fs::remove(staging, ec);
+      if (!ec) {
+        fs::create_hard_link(dst, staging, ec);
+        if (ec) {
+          fs::copy_file(dst, staging, ec);
+        }
+      }
+      if (!ec) {fs::rename(staging, bak, ec);}
+      if (ec) {
+        fs::remove(staging, ec);
+        fs::remove(tmp, ec);
+        err = "MapperCore::saveSession: backup rotation failed";
+        return false;
+      }
     }
   }
   ec.clear();
@@ -187,7 +189,7 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
 
   std::uint32_t crc = 2166136261u;
   ofs.write(kSsmapMagic, sizeof(kSsmapMagic));
-  crc = fnv1a_update(crc, kSsmapMagic, sizeof(kSsmapMagic));
+  crc = ssmap_fnv1a(crc, kSsmapMagic, sizeof(kSsmapMagic));
 
   const std::uint32_t ver = kSsmapVersion;
   const double res = cfg_.submap.resolution;
@@ -259,7 +261,7 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
       const std::uint32_t p8_enc_len = static_cast<std::uint32_t>(p8_enc.size());
       ok = write_pod(ofs, p8_enc_len, crc);
       if (ok && p8_enc_len > 0u) {
-        crc = fnv1a_update(crc, p8_enc.data(), p8_enc.size());
+        crc = ssmap_fnv1a(crc, p8_enc.data(), p8_enc.size());
         ok = static_cast<bool>(
           ofs.write(reinterpret_cast<const char *>(p8_enc.data()),
             static_cast<std::streamsize>(p8_enc.size())));
@@ -285,7 +287,7 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
         const std::uint32_t tsdf_enc_len = static_cast<std::uint32_t>(tsdf_enc.size());
         ok = write_pod(ofs, tsdf_enc_len, crc);
         if (ok && tsdf_enc_len > 0u) {
-          crc = fnv1a_update(crc, tsdf_enc.data(), tsdf_enc.size());
+          crc = ssmap_fnv1a(crc, tsdf_enc.data(), tsdf_enc.size());
           ok = static_cast<bool>(
             ofs.write(reinterpret_cast<const char *>(tsdf_enc.data()),
               static_cast<std::streamsize>(tsdf_enc.size())));
@@ -308,8 +310,9 @@ bool MapperCore::loadSession(
   const Pose2 & resume_pose_hint,
   bool has_resume_hint)
 {
-  last_load_used_backup_ = false;
   if (loadSessionSingleFile(ssmap_path, err, resume_pose_hint, has_resume_hint)) {
+    last_load_used_backup_ = false;
+    err.clear();
     return true;
   }
   const std::string bak_path = ssmap_path + ".bak";
@@ -318,6 +321,7 @@ bool MapperCore::loadSession(
     std::string bak_err;
     if (loadSessionSingleFile(bak_path, bak_err, resume_pose_hint, has_resume_hint)) {
       last_load_used_backup_ = true;
+      err.clear();
       return true;
     }
     err += " (backup fallback failed: " + bak_err + ")";
@@ -337,12 +341,16 @@ bool MapperCore::loadSessionSingleFile(
     return false;
   }
 
+  if (!check_ssmap_checksum(ifs)) {
+    err = "MapperCore::loadSession: checksum mismatch";
+    return false;
+  }
   char magic[8]{};
   if (!ifs.read(magic, sizeof(magic)) || std::memcmp(magic, kSsmapMagic, sizeof(magic)) != 0) {
     err = "MapperCore::loadSession: invalid magic header";
     return false;
   }
-  std::uint32_t crc = fnv1a_update(2166136261u, magic, sizeof(magic));
+  std::uint32_t crc = ssmap_fnv1a(2166136261u, magic, sizeof(magic));
 
   std::uint32_t ver = 0u;
   double res = 0.05;
@@ -436,7 +444,7 @@ bool MapperCore::loadSessionSingleFile(
         err = "MapperCore::loadSession: truncated v3 rle payload";
         return false;
       }
-      crc = fnv1a_update(crc, p8_enc.data(), p8_enc.size());
+      crc = ssmap_fnv1a(crc, p8_enc.data(), p8_enc.size());
       if (!rle_decode_bytes(p8_enc.data(), p8_enc.size(), n_bytes, p8)) {
         err = "MapperCore::loadSession: corrupt v3 rle payload";
         return false;
@@ -446,7 +454,7 @@ bool MapperCore::loadSessionSingleFile(
         err = "MapperCore::loadSession: truncated submap payload";
         return false;
       }
-      crc = fnv1a_update(crc, p8.data(), p8.size());
+      crc = ssmap_fnv1a(crc, p8.data(), p8.size());
     }
 
     double tsdf_trunc_m = cfg_.submap.tsdf_trunc_m;
@@ -471,7 +479,7 @@ bool MapperCore::loadSessionSingleFile(
             err = "MapperCore::loadSession: truncated v3 tsdf rle payload";
             return false;
           }
-          crc = fnv1a_update(crc, tsdf_enc.data(), tsdf_enc.size());
+          crc = ssmap_fnv1a(crc, tsdf_enc.data(), tsdf_enc.size());
           std::vector<std::uint8_t> tsdf_u8;
           if (!rle_decode_bytes(tsdf_enc.data(), tsdf_enc.size(), tsdf_len, tsdf_u8)) {
             err = "MapperCore::loadSession: corrupt v3 tsdf rle payload";
@@ -488,7 +496,7 @@ bool MapperCore::loadSessionSingleFile(
             err = "MapperCore::loadSession: truncated v2 tsdf payload";
             return false;
           }
-          crc = fnv1a_update(crc, tsdf_i8.data(), tsdf_i8.size());
+          crc = ssmap_fnv1a(crc, tsdf_i8.data(), tsdf_i8.size());
         }
       }
     }

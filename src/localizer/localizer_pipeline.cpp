@@ -603,7 +603,7 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     }
 
     last_scan_ = active_scan;
-    has_last_scan_ = true;
+    has_last_scan_ = !last_scan_.points.empty();
 
     const auto t_scan0 = std::chrono::steady_clock::now();
     const ThreadCpuTimer match_cpu;
@@ -660,6 +660,12 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       for (std::size_t i = 0; i < npts; i += 2u) {
         shed_scan.points.push_back(active_scan.points[i]);
         if (has_int) {shed_scan.intensities.push_back(active_scan.intensities[i]);}
+        if (active_scan.origins.size() == npts) {
+          shed_scan.origins.push_back(active_scan.origins[i]);
+        }
+        if (active_scan.sensor_ids.size() == npts) {
+          shed_scan.sensor_ids.push_back(active_scan.sensor_ids[i]);
+        }
       }
       out = core_->on_scan(shed_scan);
     } else {
@@ -846,10 +852,10 @@ bool LocalizerPipeline::nomotion_update(
 {
   const ScopedThreadName scoped_name("sloc_match");
   std::lock_guard<std::mutex> lk(state_mtx_);
-  if (!field_ || !has_last_scan_) {return false;}
+  if (!field_ || !has_last_scan_ || !std::isfinite(stamp_s)) {return false;}
   if (max_scan_age_s > 0.0 && last_scan_stamp_s_ > -1e17) {
     const double scan_age_s = stamp_s - last_scan_stamp_s_;
-    if (!std::isfinite(scan_age_s) || scan_age_s > max_scan_age_s) {
+    if (!std::isfinite(scan_age_s) || scan_age_s < 0.0 || scan_age_s > max_scan_age_s) {
       return false;
     }
   }

@@ -662,6 +662,10 @@ Scan SemanticZoneMap::apply_scan_mask(
     if (!masked) {
       out.points.push_back(pt);
       if (has_origins) {out.origins.push_back(in.origins[i]);}
+      if (in.hasIntensities()) {out.intensities.push_back(in.intensities[i]);}
+      if (in.sensor_ids.size() == in.points.size()) {
+        out.sensor_ids.push_back(in.sensor_ids[i]);
+      }
     }
   }
 

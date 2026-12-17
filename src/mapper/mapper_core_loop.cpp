@@ -160,8 +160,12 @@ bool MapperCore::buildLoopJob(
   if (!cfg_.enable_loop_closure ||
     finished_submaps_.empty() ||
     active_submaps_.empty() ||
-    kf_id < 0 ||
-    static_cast<std::size_t>(kf_id) >= keyframes_.size())
+    keyframes_.empty() || kf_id < keyframes_.front().id)
+  {
+    return false;
+  }
+  const auto index = static_cast<std::size_t>(kf_id - keyframes_.front().id);
+  if (keyframeIdAt(index) != kf_id)
   {
     return false;
   }
@@ -171,7 +175,7 @@ bool MapperCore::buildLoopJob(
 
   out = LoopJob{};
   out.kf_id = kf_id;
-  out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan.toScan();
+  out.scan = keyframes_[index].scan.toScan();
   // 粗精分离：out.scan 保持全量供 Field-GN 精修与 beam_physics 校验；
   // 高点数雷达额外构造空间体素粗搜点云 out.coarse_scan（按闭环地图分辨率合并近处同格冗余点，
   // 100% 保留远处稀疏结构点），供宽窗 Correlative 与全局 B&B 粗搜提速。

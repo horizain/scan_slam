@@ -192,6 +192,9 @@ struct CompactScan
   std::vector<std::int16_t> xy_mm;
   std::vector<float> xy_f32;
   std::vector<std::uint8_t> intensity_u8;
+  std::vector<std::uint8_t> sensor_ids;
+  // 静态外参只保存一个原点；多雷达及逐束去畸变后保留各自射线原点。
+  std::vector<Eigen::Vector2f> origins;
   float intensity_scale{1.0f};
   bool use_float_fallback{false};
 
@@ -218,6 +221,21 @@ struct CompactScan
       for (std::size_t i = 0; i < n; ++i) {
         cs.xy_mm[2u * i] = static_cast<std::int16_t>(std::lround(s.points[i].x() * 1000.0));
         cs.xy_mm[2u * i + 1u] = static_cast<std::int16_t>(std::lround(s.points[i].y() * 1000.0));
+      }
+    }
+    if (s.sensor_ids.size() == n) {
+      cs.sensor_ids = s.sensor_ids;
+    }
+    if (n > 0u && s.origins.size() == n) {
+      const bool shared = std::all_of(
+        s.origins.begin(), s.origins.end(), [&](const Vec2 & o) {return o == s.origins.front();});
+      if (shared) {
+        cs.origins.push_back(s.origins.front().cast<float>());
+      } else {
+        cs.origins.reserve(n);
+        for (const auto & o : s.origins) {
+          cs.origins.push_back(o.cast<float>());
+        }
       }
     }
     if (s.intensities.size() == n && n > 0u) {
@@ -258,6 +276,17 @@ struct CompactScan
           static_cast<double>(xy_mm[2u * i + 1u]) * 1e-3);
       }
     }
+    if (sensor_ids.size() == n) {
+      s.sensor_ids = sensor_ids;
+    }
+    if (origins.size() == 1u) {
+      s.origins.assign(n, origins.front().cast<double>());
+    } else if (origins.size() == n) {
+      s.origins.reserve(n);
+      for (const auto & o : origins) {
+        s.origins.push_back(o.cast<double>());
+      }
+    }
     if (intensity_u8.size() == n && n > 0u) {
       s.intensities.resize(n);
       const double sc = static_cast<double>(intensity_scale) / 255.0;
@@ -277,7 +306,8 @@ struct CompactScan
   {
     return xy_mm.capacity() * sizeof(std::int16_t) +
            xy_f32.capacity() * sizeof(float) +
-           intensity_u8.capacity() * sizeof(std::uint8_t);
+           (intensity_u8.capacity() + sensor_ids.capacity()) * sizeof(std::uint8_t) +
+           origins.capacity() * sizeof(Eigen::Vector2f);
   }
 };
 
@@ -458,7 +488,12 @@ public:
   double gyroBias() const {return gyro_bias_;}
   bool imuScaleAnomalyDetected() const {return imu_scale_guard_.tripped();}
   double lastImuScaleRatio() const {return imu_scale_guard_.last_scale_ratio();}
+  // .ssmap 只恢复历史图节点。当前会话的原始扫描从历史节点之后开始编号。
   std::size_t numKeyframes() const {return keyframes_.size();}
+  int keyframeIdAt(std::size_t index) const
+  {
+    return index < keyframes_.size() ? keyframes_[index].id : -1;
+  }
   std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
   std::size_t numCachedLoopFields() const;
   std::size_t numPrunedSubmaps() const {return pruned_submaps_;}

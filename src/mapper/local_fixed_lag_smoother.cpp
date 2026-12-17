@@ -320,6 +320,11 @@ void LocalFixedLagSmoother::marginalizeOldest(
     b1.noalias() += J1.transpose() * W * e;
   }
 
+  // 固定节点的增量恒为零，保留相对因子对 n1 的完整约束。
+  if (n0.fixed) {
+    H01.setZero();
+  }
+
   // 4. 精确 Schur 补消元 n0，将信息无重复计权地传递至新首节点 n1
   H00 = 0.5 * (H00 + H00.transpose()) + Eigen::Matrix3d::Identity() * 1e-9;
   Eigen::LDLT<Eigen::Matrix3d> ldlt(H00);
@@ -474,6 +479,16 @@ LocalSmootherResult LocalFixedLagSmoother::optimize(
           const int idx = static_cast<int>(i * 3u);
           H_out->block<3, 3>(idx, idx).noalias() += u.H;
           b_out->segment<3>(idx).noalias() += u.b;
+        }
+      }
+      if (H_out != nullptr && b_out != nullptr) {
+        for (std::size_t i = 0; i < n; ++i) {
+          if (!window_[i].fixed) {continue;}
+          const int idx = static_cast<int>(i * 3u);
+          H_out->middleRows<3>(idx).setZero();
+          H_out->middleCols<3>(idx).setZero();
+          H_out->block<3, 3>(idx, idx).setIdentity();
+          b_out->segment<3>(idx).setZero();
         }
       }
       return total_cost;

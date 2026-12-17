@@ -33,6 +33,7 @@
 #include "Eigen/Geometry"
 #include "scan_slam/common/version.hpp"
 #include "scan_slam/ros/ros_diag_helper.hpp"
+#include "service_qos.hpp"
 
 namespace sloc
 {
@@ -456,25 +457,25 @@ MapperNode::CallbackReturn MapperNode::on_configure(const rclcpp_lifecycle::Stat
     std::bind(
       &MapperNode::onSaveMapSrv, this,
       std::placeholders::_1, std::placeholders::_2),
-    rclcpp::ServicesQoS(), work_cb_group_);
+    service_qos(), work_cb_group_);
   save_session_srv_ = create_service<std_srvs::srv::Trigger>(
     "mapper/save_session",
     std::bind(
       &MapperNode::onSaveSessionSrv, this,
       std::placeholders::_1, std::placeholders::_2),
-    rclcpp::ServicesQoS(), work_cb_group_);
+    service_qos(), work_cb_group_);
   optimize_srv_ = create_service<std_srvs::srv::Trigger>(
     "mapper/optimize_graph",
     std::bind(
       &MapperNode::onOptimizeSrv, this,
       std::placeholders::_1, std::placeholders::_2),
-    rclcpp::ServicesQoS(), work_cb_group_);
+    service_qos(), work_cb_group_);
   reset_srv_ = create_service<std_srvs::srv::Trigger>(
     "mapper/reset",
     std::bind(
       &MapperNode::onResetSrv, this,
       std::placeholders::_1, std::placeholders::_2),
-    rclcpp::ServicesQoS(), work_cb_group_);
+    service_qos(), work_cb_group_);
 
   RCLCPP_INFO(
     get_logger(),
@@ -734,6 +735,7 @@ void MapperNode::onSecondaryScan(
   const double stamp_s = stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
   std::lock_guard<std::mutex> slk(secondary_scans_mtx_);
   if (idx < secondary_scans_.size()) {
+    parsed.sensor_ids.assign(parsed.points.size(), static_cast<std::uint8_t>(idx + 1u));
     secondary_scans_[idx].scan = std::move(parsed);
     secondary_scans_[idx].rel_times = std::move(rel_times);
     secondary_scans_[idx].stamp_s = stamp_s;
@@ -767,6 +769,7 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
 
   // 多雷达同步融合：将同步窗口内副雷达点云与各自安装原点经时间戳运动补偿后合并至主帧
   if (multi_lidar) {
+    scan.sensor_ids.assign(scan.points.size(), 0u);
     std::vector<SecondaryScanCache> sec_copy;
     {
       std::lock_guard<std::mutex> slk(secondary_scans_mtx_);
@@ -798,6 +801,7 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     }
     for (const auto & sec : sec_copy) {
       Pose2 delta_p_to_s{};
+      bool aligned_by_tf = false;
       if (has_primary_odom && tf_buffer_ && std::abs(sec.stamp_s - stamp_s) > 1e-4) {
         try {
           const auto tf_s = tf_buffer_->lookupTransform(
@@ -809,29 +813,21 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
             tf_s.transform.translation.y,
             quatToYaw(tf_s.transform.rotation));
           delta_p_to_s = odom_primary.inverse() * odom_sec;
+          aligned_by_tf = true;
         } catch (const tf2::TransformException &) {
           delta_p_to_s = Pose2{};
         }
       }
-      const bool keep_rel =
-        !rel_times.empty() && sec.rel_times.size() == sec.scan.points.size();
-      const double dt = sec.stamp_s - stamp_s;
-      const Scan transformed = transform_scan_with_origins(delta_p_to_s, sec.scan);
-      const std::size_t n_sec_pts = transformed.points.size();
-      scan.points.reserve(scan.points.size() + n_sec_pts);
-      scan.origins.reserve(scan.origins.size() + n_sec_pts);
-      for (std::size_t i = 0; i < n_sec_pts; ++i) {
-        scan.points.push_back(transformed.points[i]);
-        const Vec2 orig =
-          (i < transformed.origins.size()) ? transformed.origins[i] : Vec2::Zero();
-        scan.origins.push_back(orig);
-        if (keep_rel) {
-          rel_times.push_back(sec.rel_times[i] + dt);
+      // TF 已补偿帧间偏移时只保留逐束时间，避免后续去畸变重复补偿。
+      const double dt = aligned_by_tf ? 0.0 : sec.stamp_s - stamp_s;
+      const bool timed = sec.rel_times.size() == sec.scan.points.size();
+      if (!rel_times.empty() || timed || dt != 0.0) {
+        rel_times.resize(scan.points.size(), 0.0);
+        for (std::size_t i = 0; i < sec.scan.points.size(); ++i) {
+          rel_times.push_back(dt + (timed ? sec.rel_times[i] : 0.0));
         }
       }
-      if (!keep_rel) {
-        rel_times.clear();
-      }
+      append_aligned_scan(scan, transform_scan_with_origins(delta_p_to_s, sec.scan));
     }
   }
 

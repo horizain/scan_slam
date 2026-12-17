@@ -172,6 +172,8 @@ add_library(scan_slam_core STATIC
   ${SLOC_MAPPER_SRCS}
 )
 add_dependencies(scan_slam_core scan_slam_gen_version)
+# 公共头文件使用 std::numbers 和 C++20 迭代器概念，向下游传播语言要求。
+target_compile_features(scan_slam_core PUBLIC cxx_std_20)
 target_include_directories(scan_slam_core
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -490,6 +492,9 @@ endif()
 
 if(SLOC_BUILD_ROS)
   ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
-  ament_export_dependencies(Eigen3)
+  ament_export_dependencies(Eigen3 Threads)
+  if(ZLIB_FOUND)
+    ament_export_dependencies(ZLIB)
+  endif()
   ament_package()
 endif()

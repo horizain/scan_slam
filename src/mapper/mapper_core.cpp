@@ -358,6 +358,9 @@ void MapperCore::checkImuScaleAnomaly(
     P4_(3, 3) = cfg_.gyro_bias_init_var;
     kf_imu_dyaw_ = 0.0;
     kf_imu_dt_ = 0.0;
+    kf_smoother_imu_dyaw_ = 0.0;
+    kf_smoother_imu_dt_ = 0.0;
+    kf_smoother_used_imu_ = false;
     fault_flags |= MapFaultFlag::kImuScaleAnomaly;
   }
 }
@@ -516,6 +519,12 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
     sub.points.push_back(filtered.points[i]);
     if (has_origins) {
       sub.origins.push_back(filtered.origins[i]);
+    }
+    if (filtered.hasIntensities()) {
+      sub.intensities.push_back(filtered.intensities[i]);
+    }
+    if (filtered.sensor_ids.size() == filtered.points.size()) {
+      sub.sensor_ids.push_back(filtered.sensor_ids[i]);
     }
   }
   return sub;
@@ -726,6 +735,7 @@ MapperUpdate MapperCore::handleFirstOrResumedScan(
   if (cfg_.local_smoother.enabled) {
     LocalSmootherNode init_node;
     init_node.kf_id = kf_id;
+    init_node.fixed = graph_.isNodeFixed(kf_id);
     init_node.submap_id = active_submaps_.front().id;
     init_node.pose = current_pose_;
     init_node.match_obs_world = current_pose_;
@@ -740,12 +750,12 @@ MapperUpdate MapperCore::handleFirstOrResumedScan(
   out.keyframe_id = kf_id;
   out.match_score = 1.0;
   out.gyro_bias = gyro_bias_;
+  ++map_version_;
   if (is_resume) {
     resetPoseCovarianceKeepBias();
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
     out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
   } else {
-    ++map_version_;
     out.match_inlier_ratio = 1.0;
     out.known_overlap_ratio = 1.0;
     out.match_accepted = true;

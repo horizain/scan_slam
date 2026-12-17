@@ -460,6 +460,20 @@ TEST(MapperPipelineTest, SaveAndLoadSessionRoundtripReportsAsyncIdle)
   const auto d2 = pipe2.diagnostics();
   EXPECT_GE(d2.num_finished_submaps, 1u);
 
+  // 历史节点未携带原始扫描；续建轨迹须从本次会话的首个图节点开始。
+  const auto initial = pipe2.build_global_map();
+  ASSERT_FALSE(initial.cells.empty());
+  const auto first = pipe2.process_scan_with_odom(
+    20.0, sim::make_scan(gt_map, traj[n - 1u], scfg, rng), true, Pose2{});
+  ASSERT_TRUE(first.keyframe_inserted);
+  ASSERT_GT(first.keyframe_id, 0);
+  ASSERT_GT(first.pose.trans().norm(), 1.0);
+  std::vector<Pose2> poses;
+  ASSERT_TRUE(pipe2.finalize_and_keyframe_poses(poses, 5000));
+  ASSERT_EQ(poses.size(), 1u);
+  EXPECT_NEAR((poses.front().trans() - first.pose.trans()).norm(), 0.0, 1e-6);
+  EXPECT_NEAR(wrap_angle(poses.front().theta - first.pose.theta), 0.0, 1e-6);
+
   std::error_code ec;
   std::filesystem::remove(ssmap_path, ec);
 }
@@ -869,4 +883,58 @@ TEST(MapperPipelineTest, ResetAndLoadSessionInvalidateGlobalAndFrozenMapCaches)
   const auto rebuilt = pipe.build_global_map();
   EXPECT_FALSE(rebuilt.cells.empty());
   std::filesystem::remove(ssmap_path);
+}
+
+TEST(MapperPipelineTest, FailedSessionLoadPreservesLiveTransformAndSensors)
+{
+  MapperPipelineConfig cfg;
+  cfg.auto_record.enabled = false;
+  cfg.enable_resource_governor = false;
+  MapperPipeline pipe(cfg);
+  const auto world = sim::make_warehouse(0.05);
+  std::mt19937 rng(72);
+  const Pose2 odom(3.0, 1.0, 0.1);
+  const auto scan = sim::make_scan(world, Pose2(4.0, 3.0, 0.1), {}, rng);
+  pipe.push_odom(10.0, odom);
+  ASSERT_TRUE(pipe.process_scan(10.0, scan).keyframe_inserted);
+  const auto before = pipe.map_to_odom();
+  ASSERT_GT(before.trans().norm(), 1.0);
+  std::string err;
+  ASSERT_FALSE(pipe.load_session("/dev/null/missing.ssmap", err));
+  EXPECT_EQ(pipe.diagnostics().num_keyframes, 1u);
+  EXPECT_DOUBLE_EQ(pipe.map_to_odom().x, before.x);
+  EXPECT_DOUBLE_EQ(pipe.map_to_odom().y, before.y);
+  EXPECT_DOUBLE_EQ(pipe.map_to_odom().theta, before.theta);
+  (void)pipe.process_scan(10.1, scan);
+  EXPECT_NEAR(pipe.map_to_odom().x, before.x, 0.05);
+}
+
+TEST(MapperPipelineTest, ImuWindowDrivesBeamDeskewAndResetsBetweenSessions)
+{
+  MapperPipelineConfig cfg;
+  cfg.auto_record.enabled = false;
+  cfg.enable_resource_governor = false;
+  cfg.core.use_imu = true;
+  cfg.core.use_continuous_time_frontend = false;
+  MapperPipeline measured(cfg);
+  MapperPipeline reference(cfg);
+  const auto world = sim::make_warehouse(0.05);
+  std::mt19937 rng(77);
+  const auto raw = sim::make_scan(world, Pose2(4.0, 3.0, 0.1), {}, rng);
+  const std::vector<double> times(raw.points.size(), 0.1);
+  const std::vector<ImuGyroSample> imu{{10.0, 0.0}, {10.05, 4.0}, {10.1, 0.0}};
+  for (const auto & sample : imu) {
+    ASSERT_TRUE(measured.push_imu_gyro(sample.stamp_s, sample.wz));
+  }
+  const auto corrected = deskew_scan_with_imu(raw, times, 10.0, 0.0, 0.0, 0.0, 0.0, imu);
+  ASSERT_TRUE(measured.process_scan(10.0, raw, times).keyframe_inserted);
+  ASSERT_TRUE(reference.process_scan(10.0, corrected).keyframe_inserted);
+  const auto expected = reference.build_global_map();
+  ASSERT_FALSE(expected.cells.empty());
+  EXPECT_TRUE(measured.build_global_map().cells == expected.cells);
+  measured.reset();
+  reference.reset();
+  ASSERT_TRUE(measured.process_scan(10.0, raw, times).keyframe_inserted);
+  ASSERT_TRUE(reference.process_scan(10.0, raw).keyframe_inserted);
+  EXPECT_TRUE(measured.build_global_map().cells == reference.build_global_map().cells);
 }
