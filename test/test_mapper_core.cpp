@@ -1214,6 +1214,15 @@ TEST(MapperCoreTest, CompactScanPreservesMillimeterPrecisionAndFallback)
     EXPECT_NEAR(rt.intensities[i], s.intensities[i], 1.0);
   }
 
+  s.origins.resize(s.points.size(), Vec2(0.15, 0.0));
+  s.origins[1] = Vec2(-0.1, 0.3);
+  s.sensor_ids.resize(s.points.size(), 0u);
+  s.sensor_ids[1] = 1u;
+  const Scan multi = CompactScan::fromScan(s).toScan();
+  ASSERT_EQ(multi.origins.size(), s.points.size());
+  EXPECT_NEAR(multi.origins[1].y(), 0.3, 1e-6);
+  EXPECT_EQ(multi.sensor_ids, s.sensor_ids);
+
   // Long-range scan (> 32.5m) automatically falls back to float32 without overflow
   Scan far_s;
   far_s.points = {{45.5, -38.25}};
@@ -1888,7 +1897,18 @@ TEST(MapperCoreTest, SaveSessionPreservesBackupAndAutoRecoversOnCorruptPrimary)
   MapperCore loaded(cfg);
   ASSERT_TRUE(loaded.loadSession(path, err)) << err;
   EXPECT_TRUE(loaded.lastLoadUsedBackup());
+  EXPECT_TRUE(err.empty());
   EXPECT_GE(loaded.numFinishedSubmaps(), 1);
+
+  // 恢复后回存，若主文件再次损坏，上一份有效备份仍须可用。
+  ASSERT_TRUE(loaded.saveSession(path, err)) << err;
+  {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs << "SSMAP001";
+  }
+  MapperCore recovered(cfg);
+  ASSERT_TRUE(recovered.loadSession(path, err)) << err;
+  EXPECT_TRUE(recovered.lastLoadUsedBackup());
 
   std::filesystem::remove(path, ec);
   std::filesystem::remove(bak, ec);
@@ -1971,4 +1991,42 @@ TEST(MapperCoreTest, RemoveBadLoopEdgeAndReoptimizeRestoresTrajectory)
   g.optimize();
   EXPECT_NEAR(g.nodePose(2).x, 2.0, 1e-3);
   EXPECT_NEAR(g.nodePose(2).y, 0.0, 1e-3);
+}
+
+TEST(MapperCoreTest, ResumePreservesOldMapAndUsesGraphIdsForLoopJobs)
+{
+  MapperConfig cfg;
+  cfg.async_loop_closure = false;
+  cfg.loop_min_submap_gap = 1;
+  cfg.loop_search_radius_m = 20.0;
+  cfg.scan_subsample = 2;
+  MapperCore mapper(cfg);
+  const auto world = sim::make_warehouse(0.05);
+  std::mt19937 rng(16);
+  auto scan = sim::make_scan(world, Pose2(4.0, 3.0, 0.0), {}, rng);
+  scan.intensities.assign(scan.points.size(), 51.0f);
+  scan.sensor_ids.assign(scan.points.size(), 1u);
+  scan.origins.assign(scan.points.size(), Vec2(0.15, 0.0));
+  ASSERT_TRUE(mapper.processScan(1.0, scan, Pose2{}).keyframe_inserted);
+  const std::string path = "/tmp/sloc_resume_graph_ids.ssmap";
+  std::string err;
+  ASSERT_TRUE(mapper.saveSession(path, err)) << err;
+  MapperCore resumed(cfg);
+  ASSERT_TRUE(resumed.loadSession(path, err, Pose2(2.0, 0.0, 0.0), true)) << err;
+  std::remove(path.c_str());
+  EXPECT_FALSE(resumed.buildGlobalMap(true).cells.empty());
+  const auto ver = resumed.mapVersion();
+  const auto update = resumed.processScan(2.0, scan, Pose2{});
+  ASSERT_TRUE(update.keyframe_inserted);
+  EXPECT_TRUE(update.map_write_allowed);
+  EXPECT_GT(resumed.mapVersion(), ver);
+  EXPECT_TRUE(resumed.buildGlobalMap(true).cells == resumed.buildGlobalMap(false).cells);
+  LoopJob job;
+  EXPECT_FALSE(resumed.buildLoopJob(0, job));
+  ASSERT_TRUE(resumed.buildLoopJob(update.keyframe_id, job));
+  EXPECT_EQ(job.kf_id, update.keyframe_id);
+  EXPECT_TRUE(job.scan.hasIntensities());
+  EXPECT_EQ(job.scan.sensor_ids.size(), job.scan.points.size());
+  ASSERT_EQ(job.scan.origins.size(), job.scan.points.size());
+  EXPECT_NEAR(job.scan.origins.front().x(), 0.15, 1e-6);
 }

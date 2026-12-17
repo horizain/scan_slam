@@ -38,6 +38,7 @@
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/systemd_notify.hpp"
 #include "scan_slam/ros/ros_diag_helper.hpp"
+#include "service_qos.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/version.hpp"
 
@@ -387,7 +388,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       std_srvs::srv::Trigger::Response::SharedPtr res) {
       onGlobalRelocalize(req, res);
     },
-    rclcpp::ServicesQoS(), work_cb_group_);
+    service_qos(), work_cb_group_);
   fine_srv_ = create_service<std_srvs::srv::SetBool>(
     set_fine_mode_service_,
     [this](
@@ -395,7 +396,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       std_srvs::srv::SetBool::Response::SharedPtr res) {
       onSetFineMode(req, res);
     },
-    rclcpp::ServicesQoS(), work_cb_group_);
+    service_qos(), work_cb_group_);
   nomotion_srv_ = create_service<std_srvs::srv::Empty>(
     nomotion_update_service_,
     [this](
@@ -403,7 +404,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       std_srvs::srv::Empty::Response::SharedPtr res) {
       onNoMotionUpdate(req, res);
     },
-    rclcpp::ServicesQoS(), work_cb_group_);
+    service_qos(), work_cb_group_);
 
 #ifdef SLOC_HAS_NAV2_MSGS
   opt_deps_->load_map_srv = create_service<nav2_msgs::srv::LoadMap>(
@@ -422,7 +423,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       nav2_msgs::srv::LoadMap::Response::RESULT_SUCCESS :
       nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
     },
-    rclcpp::ServicesQoS(), work_cb_group_);
+    service_qos(), work_cb_group_);
 #endif
 
   // TF 保活定时器
@@ -888,6 +889,9 @@ bool LocalizerNode::parseLaserScan(
   const int step = std::max(1, subsample);
   out_scan.points.clear();
   out_scan.origins.clear();
+  out_scan.intensities.clear();
+  out_scan.sensor_ids.clear();
+  const bool has_intensities = msg.intensities.size() == msg.ranges.size();
   out_scan.points.reserve(static_cast<std::size_t>(n / step + 1));
   if (populate_origins) {
     out_scan.origins.reserve(static_cast<std::size_t>(n / step + 1));
@@ -948,6 +952,9 @@ bool LocalizerNode::parseLaserScan(
       bx = p_base.x();
       by = p_base.y();
     }
+    if (has_intensities) {
+      out_scan.intensities.push_back(msg.intensities[static_cast<std::size_t>(i)]);
+    }
     if (beam_dt > 0.0) {
       const double dt_i = static_cast<double>(i) * beam_dt;
       const Vec2 deskewed = deskew_point(Vec2(bx, by), dt_i, vx, vy, wz);
@@ -989,6 +996,7 @@ void LocalizerNode::onSecondaryScan(
     stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
   std::lock_guard<std::mutex> slk(sensor_mtx_);
   if (idx < secondary_scans_.size()) {
+    parsed.sensor_ids.assign(parsed.points.size(), static_cast<std::uint8_t>(idx + 1u));
     secondary_scans_[idx].scan = std::move(parsed);
     secondary_scans_[idx].stamp_s = stamp_s;
     secondary_scans_[idx].valid = true;
@@ -1022,6 +1030,7 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
   }
 
   if (multi_lidar) {
+    scan.sensor_ids.assign(scan.points.size(), 0u);
     const double primary_s =
       scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
     std::vector<SecondaryScanCache> sec_copy;
@@ -1061,10 +1070,7 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
       }
       const Scan aligned = (std::abs(dt) > 1e-4) ?
         transform_scan_with_origins(delta_p_to_s, sec.scan) : sec.scan;
-      scan.points.insert(
-        scan.points.end(), aligned.points.begin(), aligned.points.end());
-      scan.origins.insert(
-        scan.origins.end(), aligned.origins.begin(), aligned.origins.end());
+      append_aligned_scan(scan, aligned);
     }
   }
   if (static_cast<int>(scan.points.size()) < min_pts) {

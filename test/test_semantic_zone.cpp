@@ -248,9 +248,13 @@ TEST(SemanticZoneTest, ScanMaskRespectsPoseRotationStateAndSafetyFloor)
     scan.points.emplace_back(2.5 + 0.2 * static_cast<double>(i), 0.0);
   }
 
+  scan.intensities.assign(30u, 12.0f);
+  scan.sensor_ids.assign(30u, 1u);
   // In TRACKING with low sigma: 5 glass points stripped, 25 safe points remain
   const sloc::Scan masked = zm.apply_scan_mask(scan, pose_pred, sloc::LocState::TRACKING, 0.05);
   EXPECT_EQ(masked.points.size(), 25u);
+  EXPECT_EQ(masked.sensor_ids.size(), 25u);
+  EXPECT_TRUE(masked.hasIntensities());
 
   // In DEGRADED or high sigma: masking disabled
   EXPECT_EQ(

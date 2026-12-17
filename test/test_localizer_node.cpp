@@ -818,8 +818,18 @@ TEST_F(LocalizerNodeTest, ServicesMapReloadMapPathAndHypotheses)
   hyp_pub->publish(hyps);
   spinUntil(exec, []() {return false;}, 100);
 
+  // 切图和服务调用耗时受调度影响。用同一传感器时钟按 10 Hz 发布配对帧，
+  // 避免测试运行时间超过 odom_timeout 后把正常的过期诊断误判为切图失败。
+  int frame = 0;
+  const auto publish_frame = [&]() {
+      const auto stamp = t0 + rclcpp::Duration::from_seconds(0.1 * ++frame);
+      odom_pub->publish(makeRosOdom(gt, stamp, "odom_srv", "base_srv"));
+      exec.spin_some();
+      scan_pub->publish(makeRosScan(sharedWarehouse(), gt, stamp, "base_srv"));
+    };
+
   const int c_before_hyp = diag_count.load();
-  scan_pub->publish(makeRosScan(sharedWarehouse(), gt, helper->now(), "base_srv"));
+  publish_frame();
   ASSERT_TRUE(spinUntil(exec, [&]() {return diag_count.load() > c_before_hyp;}));
   {
     std::lock_guard<std::mutex> lk(mtx);
@@ -831,7 +841,7 @@ TEST_F(LocalizerNodeTest, ServicesMapReloadMapPathAndHypotheses)
   map_pub->publish(toRosMap(sharedWarehouse(), helper->now(), "map_srv"));
   spinUntil(exec, []() {return false;}, 150);
   const int c_before_reload = diag_count.load();
-  scan_pub->publish(makeRosScan(sharedWarehouse(), gt, helper->now(), "base_srv"));
+  publish_frame();
   ASSERT_TRUE(spinUntil(exec, [&]() {return diag_count.load() > c_before_reload;}));
   {
     std::lock_guard<std::mutex> lk(mtx);
@@ -852,7 +862,7 @@ TEST_F(LocalizerNodeTest, ServicesMapReloadMapPathAndHypotheses)
   map_path_pub->publish(mp_msg);
   spinUntil(exec, []() {return false;}, 150);
   const int c_before_keep = diag_count.load();
-  scan_pub->publish(makeRosScan(sharedWarehouse(), gt, helper->now(), "base_srv"));
+  publish_frame();
   ASSERT_TRUE(spinUntil(exec, [&]() {return diag_count.load() > c_before_keep;}));
   {
     std::lock_guard<std::mutex> lk(mtx);

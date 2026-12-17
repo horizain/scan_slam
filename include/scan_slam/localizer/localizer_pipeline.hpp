@@ -251,12 +251,25 @@ public:
     const CoreOutput * out = nullptr) const;
 
 private:
+  struct MapRequest
+  {
+    std::uint64_t seq;
+    bool switching;
+    const Pose2 * initial_pose;
+  };
+  MapRequest begin_map_request(bool switching = false, const Pose2 * initial_pose = nullptr);
+  bool load_yaml_internal(
+    const std::string & path, bool keep_pose,
+    const std::string & zones_json_path, MapRequest request);
+  bool load_ssmap_internal(
+    const std::string & path, bool keep_pose,
+    const std::string & zones_json_path, MapRequest request);
   bool load_map_internal(
     std::shared_ptr<OccupancyGrid> grid,
     std::shared_ptr<SubmapAtlas> atlas,
     bool keep_pose,
     const std::string & zones_json_path,
-    const std::string & map_yaml_hint);
+    const std::string & map_yaml_hint, MapRequest request);
   GlobalResult run_global_locked(const Scan & scan, double cur_stamp_s);
   double effective_global_budget_ms_locked() const;
   void sync_effective_config_locked();

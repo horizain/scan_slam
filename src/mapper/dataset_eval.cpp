@@ -975,7 +975,7 @@ int main(int argc, char ** argv)
 
     std::vector<Pose2> kf_opt(num_keyframes);
     for (std::size_t k = 0; k < num_keyframes; ++k) {
-      kf_opt[k] = core.keyframePose(static_cast<int>(k));
+      kf_opt[k] = core.keyframePose(core.keyframeIdAt(k));
     }
     reconstruct_final_poses(kf_opt);
 

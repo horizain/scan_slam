@@ -230,6 +230,8 @@ TEST(Se2Test, TransformScanWithOriginsCompensatesCrossFrameMotion)
   sloc::Scan sec;
   sec.points.emplace_back(2.0, 0.0);
   sec.origins.emplace_back(0.3, 0.1);
+  sec.intensities = {17.0f};
+  sec.sensor_ids = {1u};
 
   // 副雷达晚于主雷达 150ms，底盘以 1.0 m/s 沿 X 前进（delta = +0.15m）
   const sloc::Pose2 delta(0.15, 0.0, 0.0);
@@ -240,6 +242,15 @@ TEST(Se2Test, TransformScanWithOriginsCompensatesCrossFrameMotion)
   EXPECT_NEAR(aligned.points[0].y(), 0.0, 1e-9);
   EXPECT_NEAR(aligned.origins[0].x(), 0.45, 1e-9);
   EXPECT_NEAR(aligned.origins[0].y(), 0.1, 1e-9);
+  sloc::Scan combined = sec;
+  combined.sensor_ids.front() = 0u;
+  sloc::append_aligned_scan(combined, aligned);
+  EXPECT_EQ(combined.sensor_ids, (std::vector<std::uint8_t>{0u, 1u}));
+  EXPECT_EQ(combined.intensities, (std::vector<float>{17.0f, 17.0f}));
+  sec.intensities.clear();
+  sloc::append_aligned_scan(combined, sec);
+  EXPECT_TRUE(combined.intensities.empty());
+  EXPECT_EQ(combined.origins.size(), 3u);
 }
 
 }  // namespace
@@ -289,4 +300,19 @@ TEST(Se2Test, DeskewScanWithImuPiecewiseGyroIntegration)
   EXPECT_NEAR(out.points[0].y(), 0.0, 1e-6);
   EXPECT_NEAR(out.points[1].x(), 2.0 * std::cos(0.18), 1e-4);
   EXPECT_NEAR(out.points[1].y(), 2.0 * std::sin(0.18), 1e-4);
+}
+
+TEST(Se2Test, PartialImuWindowFallsBackToConstantTwist)
+{
+  sloc::Scan raw;
+  raw.points.emplace_back(2.0, 0.0);
+  raw.origins.emplace_back(0.2, 0.0);
+  for (const double dt : {-0.10, 0.10}) {
+    const auto out = sloc::deskew_scan_with_imu(
+      raw, {dt}, 10.0, 0.0, 0.0, 2.0, 0.0, {{9.95, 1.0}, {10.05, 1.0}});
+    ASSERT_EQ(out.points.size(), 1u);
+    EXPECT_NEAR(out.points[0].y(), 2.0 * std::sin(dt * 2.0), 1e-9);
+    ASSERT_EQ(out.origins.size(), 1u);
+    EXPECT_NEAR(out.origins[0].y(), 0.2 * std::sin(dt * 2.0), 1e-9);
+  }
 }

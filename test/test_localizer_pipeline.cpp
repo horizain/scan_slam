@@ -555,6 +555,13 @@ TEST(LocalizerPipelineTest, SwitchMapHotSwapsSsmapWithOptionalInitialPose)
   const std::string h2 = pipe.map_hash();
   EXPECT_FALSE(h2.empty());
   EXPECT_NE(h1, h2);
+  EXPECT_DOUBLE_EQ(pipe.pose().x, 0.2);
+  EXPECT_FALSE(pipe.switch_map(m1, true, sloc::Pose2(std::nan(""), 0.0, 0.0)));
+  EXPECT_EQ(pipe.map_hash(), h2);
+  EXPECT_DOUBLE_EQ(pipe.pose().x, 0.2);
+  EXPECT_FALSE(pipe.switch_map("/dev/null/absent.yaml", true, sloc::Pose2{}));
+  EXPECT_EQ(pipe.map_hash(), h2);
+  EXPECT_DOUBLE_EQ(pipe.pose().x, 0.2);
 
   std::error_code ec;
   fs::remove(m1, ec);
@@ -808,6 +815,9 @@ TEST(LocalizerPipelineTest, NoMotionUpdateRejectsStaleScan)
   sloc::CoreOutput out;
   EXPECT_TRUE(loc.nomotion_update(10.5, out, nullptr, 2.0));
   EXPECT_FALSE(loc.nomotion_update(15.0, out, nullptr, 2.0));
+  EXPECT_FALSE(loc.nomotion_update(9.5, out, nullptr, 2.0));
+  ASSERT_TRUE(loc.load_map(world, false));
+  EXPECT_FALSE(loc.nomotion_update(10.6, out, nullptr, 2.0));
 }
 
 TEST(LocalizerPipelineTest, ConsecutiveLifelongPatchesDoNotOverwritePriorUpdates)

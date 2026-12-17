@@ -71,6 +71,7 @@ struct LocalSmootherNode
   Eigen::Matrix3d odom_info_local{Eigen::Matrix3d::Identity() * 50.0};
   bool has_odom_edge{false};
   Scan scan;  // 用于滑窗直接 TSDF 重线性化（最新帧未入图，零自锁）
+  bool fixed{false};  // 与位姿图共享固定锚点，不参与滑窗增量求解
 };
 
 struct LocalSmootherDiagnostics

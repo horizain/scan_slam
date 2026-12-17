@@ -225,6 +225,7 @@ public:
 
 private:
   int drain_and_apply_async_loops_locked();
+  void reset_session_state_locked();
   std::string handle_control_json(const std::string & req_json);
 
   MapperPipelineConfig cfg_{};

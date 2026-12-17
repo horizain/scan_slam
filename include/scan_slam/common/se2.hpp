@@ -165,7 +165,27 @@ inline Scan transform_scan_with_origins(const Pose2 & delta, const Scan & src)
         delta.y + s * o.x() + c * o.y());
     }
   }
+  if (src.hasIntensities()) {out.intensities = src.intensities;}
+  if (src.sensor_ids.size() == src.points.size()) {out.sensor_ids = src.sensor_ids;}
   return out;
+}
+
+// 副雷达点云已对齐主帧。仅拼接完整的逐束通道，避免部分强度被误配到其他雷达。
+inline void append_aligned_scan(Scan & dst, const Scan & src)
+{
+  if (src.points.empty()) {return;}
+  const auto n = dst.points.size();
+  auto append_channel = [&](auto & target, const auto & channel) {
+      if (target.size() == n && channel.size() == src.points.size()) {
+        target.insert(target.end(), channel.begin(), channel.end());
+      } else {
+        target.clear();
+      }
+    };
+  append_channel(dst.origins, src.origins);
+  append_channel(dst.intensities, src.intensities);
+  append_channel(dst.sensor_ids, src.sensor_ids);
+  dst.points.insert(dst.points.end(), src.points.begin(), src.points.end());
 }
 
 // 整帧扫描去畸变（rel_times_s 与 raw.points 等长；若为空或尺寸不匹配则原样返回）
@@ -220,14 +240,26 @@ inline Scan deskew_scan_with_imu(
     return raw;
   }
   if (imu_samples.size() < 2u ||
-    !std::isfinite(scan_stamp_s) || !std::isfinite(gyro_bias))
+    !std::isfinite(scan_stamp_s) || !std::isfinite(gyro_bias) ||
+    !std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(fallback_wz))
   {
     return deskew_scan(raw, rel_times_s, vx, vy, fallback_wz);
   }
+  for (std::size_t i = 0; i < imu_samples.size(); ++i) {
+    if (!std::isfinite(imu_samples[i].stamp_s) || !std::isfinite(imu_samples[i].wz) ||
+      (i > 0u && imu_samples[i].stamp_s <= imu_samples[i - 1u].stamp_s))
+    {
+      return deskew_scan(raw, rel_times_s, vx, vy, fallback_wz);
+    }
+  }
   const double t_first = imu_samples.front().stamp_s;
   const double t_last = imu_samples.back().stamp_s;
-  if (scan_stamp_s < t_first - 0.1 || scan_stamp_s > t_last + 0.1) {
-    return deskew_scan(raw, rel_times_s, vx, vy, fallback_wz);
+  for (const auto dt : rel_times_s) {
+    if (!std::isfinite(dt) || scan_stamp_s + std::min(0.0, dt) < t_first ||
+      scan_stamp_s + std::max(0.0, dt) > t_last)
+    {
+      return deskew_scan(raw, rel_times_s, vx, vy, fallback_wz);
+    }
   }
 
   auto integrate_yaw = [&](double t0, double t1) -> double {
@@ -238,10 +270,15 @@ inline Scan deskew_scan_with_imu(
       const double a = std::min(t0, t1);
       const double b = std::max(t0, t1);
       double yaw = 0.0;
-      for (std::size_t k = 0; k + 1u < imu_samples.size(); ++k) {
+      const auto first = std::upper_bound(
+        imu_samples.begin(), imu_samples.end(), a,
+        [](double t, const ImuGyroSample & s) {return t < s.stamp_s;});
+      for (auto it = first; it != imu_samples.end(); ++it) {
+        const auto k = static_cast<std::size_t>(it - imu_samples.begin() - 1);
         const double s0 = imu_samples[k].stamp_s;
         const double s1 = imu_samples[k + 1u].stamp_s;
-        if (s1 <= a || s0 >= b || s1 <= s0) {
+        if (s0 >= b) {break;}
+        if (s1 <= a || s1 <= s0) {
           continue;
         }
         const double lo = std::max(a, s0);

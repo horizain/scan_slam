@@ -119,7 +119,7 @@ ContinuousTimeResult ContinuousTimeSe2Spline::optimizeScan(
         yaw += 0.5 * ((w0 + (w1 - w0) * fl) + (w0 + (w1 - w0) * fh)) * (hi - lo);
         covered += (hi - lo);
       }
-      if (covered < 0.25 * (b - a)) {
+      if (covered + 1e-9 < b - a) {
         return wz * (tb - ta);
       }
       return sign * yaw;

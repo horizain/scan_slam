@@ -43,8 +43,9 @@ bool LocalizerPipeline::load_map(
   const OccupancyGrid & grid, bool keep_pose,
   const std::string & zones_json_path)
 {
-  auto copy = std::make_shared<OccupancyGrid>(grid);
-  return load_map(std::move(copy), keep_pose, zones_json_path, "");
+  const auto request = begin_map_request();
+  return load_map_internal(
+    std::make_shared<OccupancyGrid>(grid), nullptr, keep_pose, zones_json_path, "", request);
 }
 
 bool LocalizerPipeline::load_map(
@@ -53,7 +54,15 @@ bool LocalizerPipeline::load_map(
   const std::string & map_yaml_hint)
 {
   return load_map_internal(
-    std::move(grid), nullptr, keep_pose, zones_json_path, map_yaml_hint);
+    std::move(grid), nullptr, keep_pose, zones_json_path, map_yaml_hint, begin_map_request());
+}
+
+LocalizerPipeline::MapRequest LocalizerPipeline::begin_map_request(
+  bool switching, const Pose2 * initial_pose)
+{
+  // 在文件读取前分配序号，旧请求晚完成时不得清空或覆盖新地图。
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return {++map_load_seq_, switching, initial_pose};
 }
 
 bool LocalizerPipeline::load_map_internal(
@@ -61,13 +70,13 @@ bool LocalizerPipeline::load_map_internal(
   std::shared_ptr<SubmapAtlas> atlas,
   bool keep_pose,
   const std::string & zones_json_path,
-  const std::string & map_yaml_hint)
+  const std::string & map_yaml_hint, MapRequest request)
 {
   if (!grid || grid->width <= 0 || grid->height <= 0 ||
     !is_finite_positive(grid->resolution))
   {
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kCritical,
       FaultCode::kLocMapLoadFailed, 0.0, 0.0, "invalid map dimensions or resolution"), true);
     return false;
   }
@@ -76,7 +85,7 @@ bool LocalizerPipeline::load_map_internal(
     static_cast<std::size_t>(grid->height);
   if (grid->cells.size() != expected_cells) {
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kCritical,
       FaultCode::kLocMapLoadFailed, static_cast<double>(grid->cells.size()),
       static_cast<double>(expected_cells), "map cell buffer size mismatch"), true);
     return false;
@@ -89,10 +98,9 @@ bool LocalizerPipeline::load_map_internal(
   bool zones_strict_hash = false;
   int pool_levels = 1;
   std::size_t max_mem_mb = 0;
-  std::uint64_t my_load_seq = 0u;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    my_load_seq = ++map_load_seq_;
+    if (request.seq != map_load_seq_) {return false;}
     sigma = cfg_.likelihood_sigma;
     matcher_name = cfg_.matcher_name;
     ndt_voxel = cfg_.ndt_voxel;
@@ -124,12 +132,13 @@ bool LocalizerPipeline::load_map_internal(
   {
     {
       std::lock_guard<std::mutex> lk(state_mtx_);
+      if (request.seq != map_load_seq_) {return false;}
       last_map_load_ok_ = false;
       last_map_load_error_ =
         "MapField::build failed (invalid map or memory limit exceeded)";
     }
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kCritical,
       FaultCode::kLocMapLoadFailed, static_cast<double>(max_mem_mb), 0.0,
       "MapField::build failed"), true);
     return false;
@@ -137,7 +146,7 @@ bool LocalizerPipeline::load_map_internal(
   auto matcher = make_matcher(matcher_name, grid.get(), ndt_voxel);
   if (!matcher) {
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kCritical,
       FaultCode::kLocMapLoadFailed, 0.0, 0.0, "make_matcher failed: " + matcher_name), true);
     return false;
   }
@@ -167,20 +176,20 @@ bool LocalizerPipeline::load_map_internal(
         loaded_zones = std::move(zm);
       } else {
         emit_fault(make_fault(
-          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+          latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kError,
           FaultCode::kLocSemanticZoneLoadFailed, static_cast<double>(hm), 0.0,
           "semantic zones hash validation failed: " + eff_zones_path));
       }
     } else {
       emit_fault(make_fault(
-        active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+        latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kError,
         FaultCode::kLocSemanticZoneLoadFailed, 0.0, 0.0,
         "load_semantic_zones_file failed: " + zerr));
     }
   }
 
   std::lock_guard<std::mutex> lk(state_mtx_);
-  if (my_load_seq != map_load_seq_) {
+  if (request.seq != map_load_seq_) {
     // 已有更新的切图请求接管，丢弃过时的后台构建结果以防跨地图混用
     return false;
   }
@@ -201,6 +210,16 @@ bool LocalizerPipeline::load_map_internal(
   calib_monitor_.break_continuity();
   core_->set_map(field_);
   core_->set_matcher(matcher_);
+  // 旧地图上的缓存扫描和局部补丁不能在新坐标系中继续参与匹配。
+  last_scan_ = Scan{};
+  has_last_scan_ = false;
+  last_scan_stamp_s_ = -1e18;
+  scan_stack_buf_.clear();
+  active_patch_zone_.clear();
+  if (!first) {
+    zone_patches_.clear();
+    core_->clear_external_anchor();
+  }
   zone_map_ = std::move(loaded_zones);
   active_zone_mask_.clear();
   active_zones_str_.clear();
@@ -225,13 +244,17 @@ bool LocalizerPipeline::load_map_internal(
       std::error_code pec;
       if (std::filesystem::exists(cfg_.pose_persist_path, pec) && !pec) {
         emit_fault(make_fault(
-          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kWarn,
+          latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kWarn,
           FaultCode::kLocPosePersistLoadFailed, 0.0, 0.0,
           "persisted pose load or hash check failed"));
       }
     }
   }
-  if (!first && !keep_pose) {
+  // 在同一临界区提交地图和初始位姿，避免并行切图把旧位姿写到新图。
+  if (request.initial_pose) {
+    pending_hypotheses_.clear();
+    core_->set_initial_pose(*request.initial_pose);
+  } else if ((!first && !keep_pose) || (request.switching && cfg_.use_global_search)) {
     core_->request_global(true);
   }
   return true;
@@ -247,7 +270,7 @@ bool LocalizerPipeline::register_zone_patch(
     patch_grid.resolution <= 0.0)
   {
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kError,
       FaultCode::kLocZonePatchFailed, 0.0, 0.0, "invalid zone patch grid: " + zone_id));
     return false;
   }
@@ -255,20 +278,24 @@ bool LocalizerPipeline::register_zone_patch(
   const double sigma = std::clamp(likelihood_sigma, 0.03, 0.50);
   int pool_levels = 1;
   std::size_t max_mem_mb = 0u;
+  std::uint64_t epoch = 0u;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
+    epoch = map_epoch_;
     pool_levels = cfg_.use_global_search ?
       std::clamp(cfg_.map_max_pool_levels, 1, 16) : 1;
     max_mem_mb = cfg_.map_max_memory_mb;
   }
   if (!f->build(patch_grid, sigma, 65, 25, pool_levels, true, max_mem_mb)) {
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kError,
       FaultCode::kLocZonePatchFailed, sigma, 0.0, "zone patch MapField::build failed: " + zone_id));
     return false;
   }
   std::lock_guard<std::mutex> lk(state_mtx_);
+  if (epoch != map_epoch_) {return false;}
   zone_patches_[zone_id] = std::move(f);
+  if (active_patch_zone_ == zone_id) {active_patch_zone_.clear();}
   if (zone_map_ && active_zone_mask_.any()) {
     sync_effective_config_locked();
   }
@@ -284,7 +311,7 @@ bool LocalizerPipeline::register_zone_patch_yaml(
   std::string err;
   if (!sloc::load_map_yaml(yaml_path, g, err)) {
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kError,
       FaultCode::kLocZonePatchFailed, 0.0, 0.0, "zone patch yaml load failed: " + err));
     return false;
   }
@@ -307,25 +334,41 @@ bool LocalizerPipeline::load_map_yaml(
   const std::string & yaml_path, bool keep_pose,
   const std::string & zones_json_path)
 {
+  return load_yaml_internal(yaml_path, keep_pose, zones_json_path, begin_map_request());
+}
+
+bool LocalizerPipeline::load_yaml_internal(
+  const std::string & yaml_path, bool keep_pose,
+  const std::string & zones_json_path, MapRequest request)
+{
   auto grid = std::make_shared<OccupancyGrid>();
   std::string err;
   if (!sloc::load_map_yaml(yaml_path, *grid, err)) {
     {
       std::lock_guard<std::mutex> lk(state_mtx_);
+      if (request.seq != map_load_seq_) {return false;}
       last_map_load_ok_ = false;
       last_map_load_error_ = err;
     }
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kCritical,
       FaultCode::kLocMapLoadFailed, 0.0, 0.0, "load_map_yaml failed: " + err), true);
     return false;
   }
-  return load_map(std::move(grid), keep_pose, zones_json_path, yaml_path);
+  return load_map_internal(
+    std::move(grid), nullptr, keep_pose, zones_json_path, yaml_path, request);
 }
 
 bool LocalizerPipeline::load_ssmap(
   const std::string & ssmap_path, bool keep_pose,
   const std::string & zones_json_path)
+{
+  return load_ssmap_internal(ssmap_path, keep_pose, zones_json_path, begin_map_request());
+}
+
+bool LocalizerPipeline::load_ssmap_internal(
+  const std::string & ssmap_path, bool keep_pose,
+  const std::string & zones_json_path, MapRequest request)
 {
   std::string err;
   auto atlas = SubmapAtlas::loadFromSsmap(ssmap_path, err, true);
@@ -337,7 +380,7 @@ bool LocalizerPipeline::load_ssmap(
       auto bak_atlas = SubmapAtlas::loadFromSsmap(bak_path, bak_err, true);
       if (bak_atlas && !bak_atlas->empty()) {
         emit_fault(make_fault(
-          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kWarn,
+          latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kWarn,
           FaultCode::kLocMapLoadFailed, 0.0, 0.0,
           "load_ssmap primary failed (" + err + "), rolled back to backup: " + bak_path), true);
         atlas = std::move(bak_atlas);
@@ -349,17 +392,18 @@ bool LocalizerPipeline::load_ssmap(
   if (!atlas || atlas->empty()) {
     {
       std::lock_guard<std::mutex> lk(state_mtx_);
+      if (request.seq != map_load_seq_) {return false;}
       last_map_load_ok_ = false;
       last_map_load_error_ = err.empty() ? "empty ssmap atlas" : err;
     }
     emit_fault(make_fault(
-      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      latest_scan_stamp_s_.load(), FaultSource::kLocalizer, FaultSeverity::kCritical,
       FaultCode::kLocMapLoadFailed, 0.0, 0.0, "load_ssmap failed: " + err), true);
     return false;
   }
   auto grid = std::make_shared<OccupancyGrid>(atlas->buildGlobalOccupancyGrid());
   return load_map_internal(
-    std::move(grid), std::move(atlas), keep_pose, zones_json_path, ssmap_path);
+    std::move(grid), std::move(atlas), keep_pose, zones_json_path, ssmap_path, request);
 }
 
 bool LocalizerPipeline::switch_map(
@@ -368,36 +412,16 @@ bool LocalizerPipeline::switch_map(
   const Pose2 & init_pose,
   const std::string & zones_json_path)
 {
-  if (map_path.empty()) {
-    return false;
-  }
+  if (map_path.empty() ||
+    (has_init_pose && (!std::isfinite(init_pose.x) || !std::isfinite(init_pose.y) ||
+    !std::isfinite(init_pose.theta))))
   {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    if (global_worker_) {global_worker_->invalidate();}
-    retry_gate_.reset();
-    global_timeout_streak_ = 0;
-    pending_hypotheses_.clear();
-    global_alternates_.clear();
-    stable_tracking_count_ = 0;
-    calib_monitor_.break_continuity();
-    if (core_) {
-      core_->clear_external_anchor();
-    }
-  }
-  const bool is_ssmap = map_path.size() >= 6u &&
-    map_path.compare(map_path.size() - 6u, 6u, ".ssmap") == 0;
-  const bool ok = is_ssmap ?
-    load_ssmap(map_path, false, zones_json_path) :
-    load_map_yaml(map_path, false, zones_json_path);
-  if (!ok) {
     return false;
   }
-  if (has_init_pose) {
-    set_initial_pose(init_pose);
-  } else if (cfg_.use_global_search) {
-    (void)request_global(true, 0.0);
-  }
-  return true;
+  const auto request = begin_map_request(true, has_init_pose ? &init_pose : nullptr);
+  return map_path.ends_with(".ssmap") ?
+    load_ssmap_internal(map_path, false, zones_json_path, request) :
+    load_yaml_internal(map_path, false, zones_json_path, request);
 }
 
 void LocalizerPipeline::invalidate_lifelong_worker_locked()
@@ -419,7 +443,7 @@ void LocalizerPipeline::submit_lifelong_patch_locked(std::shared_ptr<const Subma
     return;
   }
   const int pool_levels = cfg_.use_global_search ?
-    std::max(1, cfg_.map_max_pool_levels) : 1;
+    std::clamp(cfg_.map_max_pool_levels, 1, 16) : 1;
   LifelongBuildJob job;
   job.base_atlas = atlas_;
   job.patch = std::move(patch);
@@ -455,7 +479,9 @@ void LocalizerPipeline::apply_ready_lifelong_patch_locked()
   std::shared_ptr<Matcher> ready_matcher;
   {
     std::lock_guard<std::mutex> lk(lifelong_mtx_);
-    if (!lifelong_ready_atlas_ || lifelong_ready_epoch_ != lifelong_epoch_) {
+    if (!lifelong_ready_atlas_ || !lifelong_ready_field_ ||
+      lifelong_ready_epoch_ != lifelong_epoch_)
+    {
       lifelong_ready_atlas_.reset();
       lifelong_ready_field_.reset();
       lifelong_ready_matcher_.reset();
@@ -481,7 +507,7 @@ void LocalizerPipeline::apply_ready_lifelong_patch_locked()
     }
   }
   if (core_) {
-    core_->hot_swap_lifelong_map(atlas_, field_);
+    core_->hot_swap_lifelong_map(atlas_, active_patch_zone_.empty() ? field_ : nullptr);
   }
 }
 
@@ -528,10 +554,13 @@ void LocalizerPipeline::lifelong_worker_loop()
       if (!lifelong_stop_ && next_atlas && updated_sm > 0 && job.epoch == lifelong_epoch_) {
         lifelong_latest_atlas_ = next_atlas;
         lifelong_latest_epoch_ = job.epoch;
-        lifelong_ready_atlas_ = std::move(next_atlas);
-        lifelong_ready_field_ = std::move(next_field);
-        lifelong_ready_matcher_ = std::move(next_matcher);
-        lifelong_ready_epoch_ = job.epoch;
+        // 保留已融合的补丁供持久化与下一次重建；仅发布完整的一组定位数据。
+        if (next_field && (!job.rebuild_ndt || next_matcher)) {
+          lifelong_ready_atlas_ = std::move(next_atlas);
+          lifelong_ready_field_ = std::move(next_field);
+          lifelong_ready_matcher_ = std::move(next_matcher);
+          lifelong_ready_epoch_ = job.epoch;
+        }
       }
     }
     lifelong_cv_.notify_all();
@@ -591,9 +620,13 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
 {
   {
     std::unique_lock<std::mutex> lk(lifelong_mtx_);
-    lifelong_cv_.wait_for(
-      lk, std::chrono::milliseconds(3000),
-      [this]() {return lifelong_queue_.empty() && !lifelong_busy_;});
+    if (!lifelong_cv_.wait_for(
+        lk, std::chrono::milliseconds(3000),
+        [this]() {return lifelong_queue_.empty() && !lifelong_busy_;}))
+    {
+      err = "commit_lifelong_updates_to_ssmap: timed out waiting for map updates";
+      return false;
+    }
   }
   std::shared_ptr<const SubmapAtlas> atlas_snap;
   std::shared_ptr<const SubmapGrid> sess;
@@ -602,8 +635,12 @@ bool LocalizerPipeline::commit_lifelong_updates_to_ssmap(
     atlas_snap = atlas_;
     {
       std::lock_guard<std::mutex> llk(lifelong_mtx_);
-      if (lifelong_ready_atlas_ && lifelong_ready_epoch_ == lifelong_epoch_) {
-        atlas_snap = lifelong_ready_atlas_;
+      if (lifelong_busy_ || !lifelong_queue_.empty()) {
+        err = "commit_lifelong_updates_to_ssmap: new map updates pending";
+        return false;
+      }
+      if (lifelong_latest_atlas_ && lifelong_latest_epoch_ == lifelong_epoch_) {
+        atlas_snap = lifelong_latest_atlas_;
       }
     }
     sess = core_ ? core_->session_submap_snapshot() : nullptr;
