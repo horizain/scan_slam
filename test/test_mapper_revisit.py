@@ -106,8 +106,12 @@ def support(scans, trajectory, pairs, folder):
         a, b = project(i), project(j)
         matched += hits(cKDTree(a), b) + hits(cKDTree(b), a)
         total += len(a) + len(b)
-    return dict(full=ratio(counts), corridor=ratio(counts[3990:4522]),
-                tail=ratio(counts[6000:]), revisit=matched / total)
+    return {
+        'full': ratio(counts),
+        'corridor': ratio(counts[3990:4522]),
+        'tail': ratio(counts[6000:]),
+        'revisit': matched / total,
+    }
 
 
 def check_quality(metrics):
@@ -122,7 +126,7 @@ def check_quality(metrics):
 class TestMapperGate(unittest.TestCase):
 
     def test_each_segment_has_its_own_floor(self):
-        good = dict(full=0.88, corridor=0.93, tail=0.82, revisit=0.69)
+        good = {'full': 0.88, 'corridor': 0.93, 'tail': 0.82, 'revisit': 0.69}
         check_quality(good)
         for key in good:
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
