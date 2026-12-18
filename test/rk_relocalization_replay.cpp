@@ -74,7 +74,7 @@ bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_
     return false;
   const double t0 = data.scans[first].stamp_s;
   std::size_t im = 0;
-  while (im < data.imus.size() && data.imus[im].stamp_s < t0)
+  while (first != 0 && im < data.imus.size() && data.imus[im].stamp_s < t0)
     ++im;
   const Time base = Clock::now();
   const auto due_at = [&](double t) {
@@ -88,7 +88,9 @@ bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_
     const Time due = due_at(t);
     while (im < data.imus.size() && data.imus[im].stamp_s <= t) {
       const auto& v = data.imus[im];
-      std::this_thread::sleep_until(due_at(v.stamp_s));
+      if (v.stamp_s >= t0) {
+        std::this_thread::sleep_until(due_at(v.stamp_s));
+      }
       pipe.push_imu_gyro(v.stamp_s, v.wz);
       if (im > 0) {
         const auto& prev = data.imus[im - 1];

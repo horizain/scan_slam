@@ -418,6 +418,14 @@ if(BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
   else()
     find_package(GTest REQUIRED)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+      add_test(NAME test_rk_relocalization
+        COMMAND ${CMAKE_COMMAND} -E env
+          "SCAN_SLAM_RK_REPLAY_BIN=$<TARGET_FILE:rk_relocalization_replay>"
+          "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_rk_relocalization.py")
+      set_tests_properties(test_rk_relocalization PROPERTIES TIMEOUT 1850)
+    endif()
   endif()
 
   sloc_add_gtest(test_odom_sync_buffer test/test_odom_sync_buffer.cpp scan_slam_core)
