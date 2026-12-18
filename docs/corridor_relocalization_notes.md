@@ -56,3 +56,32 @@
 
 - 将 `beam_visibility_consistency` 的未知外溢与障碍穿行比例阈值抽离为可配置参数，方便在极小房间与高动态仓储场景间切换。
 - 为 `global_correlative` 增加基于网格分桶的强制空间多样性保留，从算法层解决超大规模对称地图 `top-K` 被单一局域占满的问题。
+
+## RK3588 实录回归
+
+使用独立提供的 `merged.slocraw`、`map.yaml`、`map.pgm`。三个文件应位于同一目录，
+SHA-256 清单见 `test/test_rk_relocalization.py`。普通 CI 运行门控单测，
+具备该录包的环境按以下方式启用 1× 实录测试，预计需要约 13 分钟。
+
+```sh
+cmake -S . -B build -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target rk_relocalization_replay -j4
+SCAN_SLAM_RK_REPLAY_DIR=/path/to/recording python3 test/test_rk_relocalization.py -v
+```
+
+交叉编译时可设置 `SCAN_SLAM_RK_REPLAY_BIN` 指向板上可执行文件。也可以分别运行
+`rk_relocalization_replay merged.slocraw map.yaml full` 和
+`rk_relocalization_replay merged.slocraw map.yaml cold`，将标准输出保存为 CSV。
+前者在 6671 帧中每隔 133 帧请求全局定位，共 50 次。后者按固定窗口重建定位器，
+分别从零开始。两者都使用逐帧里程计并独立积分陀螺仪，定位器不使用建图轨迹作为初值。
+
+- 全局搜索在限时模式下将每个候选的粗搜采样量限制在 256 束以内，前台精配准和物理校验使用原扫描。
+- 手动全局请求有里程计时也检查连续性。搜索超时的结果需要后续帧确认。
+  有效远距回波充足时，用当前帧及最多四个分离视点复核新位置。
+  关闭可见性检查会同时关闭远距校验。相似走廊证据不足时可能保持 GLOBAL 或 LOST。
+- 首次恢复要求 TRACKING 且 accepted。迟到按输出晚于下一帧计划到达时间统计。
+  未恢复和忙碌请求保留在总数中。用轮速、陀螺仪和建图参考检查反向跳变，
+  并检查已恢复后的整段跟踪，避免仅统计第一次锁定。
+- 该录包的建图参考与最终地图存在局部偏移，位置接近只表示与参考吻合。
+  5 米位置检查同时要求与里程计和建图参考冲突。测试阈值仅针对这套数据及
+  db6105b 的 RK3588S 基线，不能推算现场绝对误锁率。

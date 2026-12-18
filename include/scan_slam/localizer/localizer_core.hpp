@@ -225,7 +225,8 @@ private:
     int eval_count{0};
     Pose2 seed_pose{};
     bool seeded_ambiguous{false};
-    bool from_timed_out_weak{false};
+    bool from_global_search{false};
+    bool needs_confirmation{false};
     std::uint64_t source_request_id{0};
   };
 
@@ -289,10 +290,10 @@ private:
   std::vector<GlobalEvalCand> evaluate_global_candidates(
     const GlobalResult & gres, const Scan & active_scan) const;
   bool try_guard_global_jump(
-    const std::vector<GlobalEvalCand> & dedup, const Scan & active_scan, CoreOutput & out);
+    const GlobalEvalCand & best, const Scan & active_scan, bool uncertain, CoreOutput & out);
   void seed_ambiguous_hypotheses(
     const std::vector<GlobalEvalCand> & dedup, const GlobalResult & gres,
-    bool timed_out_weak, CoreOutput & out);
+    bool needs_confirmation, CoreOutput & out);
   void commit_global_tracking_lock(
     const Pose2 & pose, const Cov3 & cov, double score, double inlier_ratio,
     const std::vector<Pose2> & backup_hyps, CoreOutput & out);
@@ -357,6 +358,15 @@ private:
   bool manual_global_{false};
   bool has_mahal_soft_cand_{false};
   Pose2 mahal_soft_cand_pose_{};
+
+  struct RecoveryView
+  {
+    Pose2 odom;
+    Scan rays;
+  };
+  std::deque<RecoveryView> recovery_views_;
+  void remember_recovery_view(const Scan & scan);
+  bool supports_new_basin(const Pose2 & pose, const Scan & scan) const;
 
   std::vector<Hypothesis> hypotheses_;
   std::deque<bool> anomaly_window_;

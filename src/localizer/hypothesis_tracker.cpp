@@ -39,6 +39,47 @@ using detail::is_finite_pose;
 using detail::is_valid_spd_cov3;
 using detail::ScanObservation;
 
+// BnB and odometry already place each mode in a local basin. Bound the coarse
+// grid for dense scans, retaining all beams for GN and physical verification.
+MatchOptions recovery_options(const Matcher & matcher, const Scan & scan, MatchOptions opt)
+{
+  if (scan.points.size() >= 512 && dynamic_cast<const ComposedMatcher *>(&matcher)) {
+    opt.correlative_two_stage = false;
+    opt.step_lin = std::max(opt.step_lin, 0.05);
+    opt.step_ang = std::max(opt.step_ang, 0.05);
+    opt.max_iterations = std::min(opt.max_iterations, 10);
+  }
+  return opt;
+}
+
+// Nearby parallel walls can account for almost all returns at either heading.
+// Require independent support from the longest rays before acquiring a new basin.
+Scan long_returns(const Scan & scan)
+{
+  constexpr std::size_t kMinRays = 16;
+  const std::size_t count = std::min<std::size_t>(256, scan.points.size() / 10);
+  if (count < kMinRays) {return {};}
+  const bool origins = scan.origins.size() == scan.points.size();
+  std::vector<std::pair<double, std::size_t>> ranges;
+  ranges.reserve(scan.points.size());
+  for (std::size_t i = 0; i < scan.points.size(); ++i) {
+    const auto & p = scan.points[i];
+    const double r2 = origins ? (p - scan.origins[i]).squaredNorm() : p.squaredNorm();
+    if (std::isfinite(r2)) {
+      ranges.emplace_back(r2, i);
+    }
+  }
+  if (ranges.size() < count) {return {};}
+  auto start = ranges.end() - count;
+  std::nth_element(ranges.begin(), start, ranges.end());
+  Scan tail;
+  tail.points.reserve(count);
+  for (auto it = start; it != ranges.end(); ++it) {
+    tail.points.push_back(scan.points[it->second]);
+  }
+  return tail;
+}
+
 double compute_reflector_and_anchor_bonus(
   const IntensityLayer2D * intensity_layer,
   const Pose2 & pose,
@@ -89,6 +130,47 @@ double compute_reflector_and_anchor_bonus(
 }
 
 }  // namespace
+
+// Retain a bounded set of spatially separated views. Re-observing one
+// symmetric hallway at rest must not accumulate independent votes.
+void LocalizerCore::remember_recovery_view(const Scan & scan)
+{
+  if (!has_odom_ || !cfg_.use_visibility_check) {
+    recovery_views_.clear();
+    return;
+  }
+  if (!recovery_views_.empty()) {
+    const auto delta = recovery_views_.back().odom.inverse() * last_odom_;
+    if (std::hypot(delta.x, delta.y) < 0.5 && std::abs(delta.theta) < 0.35) {return;}
+  }
+  auto rays = long_returns(scan);
+  if (rays.points.empty()) {return;}
+  if (recovery_views_.size() >= 4) {recovery_views_.pop_front();}
+  recovery_views_.push_back({last_odom_, std::move(rays)});
+}
+
+bool LocalizerCore::supports_new_basin(const Pose2 & pose, const Scan & scan) const
+{
+  if (!cfg_.use_visibility_check || has_external_anchor_) {return true;}
+  const auto rays = long_returns(scan);
+  if (rays.points.empty()) {return true;}
+  const double gate = 2.0 * cfg_.match_opt.inlier_gate;
+  if (compute_inlier_ratio(*field_, pose, rays, gate) < cfg_.min_inlier_ratio) {
+    return false;
+  }
+  // Reproject older returns without scan matching. A mode that slides down
+  // a parallel wall can otherwise obtain a high score at every frame.
+  const auto map_from_odom = pose * last_odom_.inverse();
+  for (const auto & view : recovery_views_) {
+    const Pose2 past_pose = map_from_odom * view.odom;
+    if (compute_inlier_ratio(*field_, past_pose, view.rays, gate * 1.5) <
+      cfg_.min_inlier_ratio)
+    {
+      return false;
+    }
+  }
+  return true;
+}
 
 void LocalizerCore::add_hypotheses(const std::vector<Pose2> & hyps)
 {
@@ -186,6 +268,11 @@ bool LocalizerCore::try_promote_hypotheses(
   if (hypotheses_.empty() || !field_ || !matcher_) {
     return false;
   }
+  // Preserve explicit user-supplied hypotheses. A manual global search with
+  // odometry still has a useful reference for detecting corridor reversals.
+  const bool protect_continuity = first_fix_ && !has_external_anchor_ &&
+    (!manual_global_ || (has_odom_ && hypotheses_.front().from_global_search));
+  const auto opt = recovery_options(*matcher_, scan, cfg_.match_opt);
   const int req_frames = std::max(1, cfg_.hyp_confirm_frames);
   const int ambig_frames = std::max(req_frames, cfg_.hyp_ambiguous_confirm_frames);
   const bool real_scan = scan.points.size() >= 16;
@@ -228,7 +315,8 @@ bool LocalizerCore::try_promote_hypotheses(
 
   for (std::size_t i = 0; i < hypotheses_.size(); ++i) {
     auto & h = hypotheses_[i];
-    MatchResult mr = matcher_->match(*field_, h.pose, scan, cfg_.match_opt);
+    MatchResult mr = matcher_->match(*field_, h.pose, scan, opt);
+    bool visible = true;
     const bool valid_match = mr.valid &&
       is_finite_pose(mr.pose) &&
       std::isfinite(mr.score) &&
@@ -239,6 +327,7 @@ bool LocalizerCore::try_promote_hypotheses(
         cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
       mr.score = obs.global_rank_score();
       mr.inlier_ratio = obs.geom_inlier;
+      visible = !cfg_.use_visibility_check || obs.wall_visibility >= cfg_.min_wall_visibility;
       if (h.eval_count > 0) {
         max_score_innov = std::max(max_score_innov, std::abs(mr.score - h.last_score));
       }
@@ -269,7 +358,7 @@ bool LocalizerCore::try_promote_hypotheses(
       h.ema_score = (h.eval_count == 0) ? 0.0 : (0.7 * h.ema_score);
       ++h.eval_count;
     }
-    const bool ok = valid_match &&
+    const bool ok = valid_match && visible &&
       mr.score >= cfg_.hyp_min_score &&
       mr.inlier_ratio >= cfg_.hyp_min_inlier;
     evals[i].ok = ok;
@@ -278,7 +367,7 @@ bool LocalizerCore::try_promote_hypotheses(
       h.pose = Pose2(mr.pose.x, mr.pose.y, wrap_angle(mr.pose.theta));
       h.last_score = mr.score;
       ++h.confirm_count;
-      const int eff_req_frames = (real_scan && h.from_timed_out_weak) ?
+      const int eff_req_frames = (real_scan && h.needs_confirmation) ?
         std::max(req_frames, 3) : req_frames;
       if (h.confirm_count >= eff_req_frames && mr.score > best_score) {
         best_score = mr.score;
@@ -336,7 +425,7 @@ bool LocalizerCore::try_promote_hypotheses(
   double max_lw = 0.0;  // 含虚拟离群零假设 log_w_null = 0.0
   for (std::size_t i = 0; i < hypotheses_.size(); ++i) {
     auto & h = hypotheses_[i];
-    if (h.eval_count == 1 && !manual_global_ && first_fix_ &&
+    if (h.eval_count == 1 && protect_continuity &&
       evals[i].valid && !is_far_from_anchor(evals[i].mr.pose))
     {
       h.log_weight += 2.2;
@@ -373,10 +462,10 @@ bool LocalizerCore::try_promote_hypotheses(
   bool local_reanchored = false;
   MatchResult best_mr = evals[best_idx].mr;
 
-  // 自动恢复连续性保护（!manual_global_ && first_fix_）：
+  // 远距离候选的连续性保护：
   // 拟晋升为远距离/反朝向假设时，优先核验锚点附近是否存在健康局部匹配；若存在且远端分差
   // 未超过跳变裕度，则抑制跨区瞬移，改由局部连续假设/重锚定接管。
-  if (!manual_global_ && first_fix_ && is_far_from_anchor(best_mr.pose)) {
+  if (protect_continuity && is_far_from_anchor(best_mr.pose)) {
     int local_idx = -1;
     double local_best_score = -1.0;
     for (std::size_t i = 0; i < hypotheses_.size(); ++i) {
@@ -403,7 +492,7 @@ bool LocalizerCore::try_promote_hypotheses(
       }
     } else {
       MatchResult local_mr = matcher_->match(
-        *field_, last_pose_, scan, cfg_.match_opt);
+        *field_, last_pose_, scan, opt);
       const bool local_valid = local_mr.valid &&
         is_finite_pose(local_mr.pose) &&
         std::isfinite(local_mr.score) &&
@@ -415,7 +504,7 @@ bool LocalizerCore::try_promote_hypotheses(
           cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
         local_mr.score = local_obs.global_rank_score();
       }
-      const bool local_healthy = local_valid &&
+      const bool local_healthy = local_valid && !is_far_from_anchor(local_mr.pose) &&
         local_obs.wall_visibility >= cfg_.min_wall_visibility &&
         local_mr.score >= cfg_.min_score &&
         local_mr.inlier_ratio >= cfg_.min_inlier_ratio;
@@ -458,6 +547,16 @@ bool LocalizerCore::try_promote_hypotheses(
       if (!first_fix_ && best_h.seeded_ambiguous &&
         (cfg_.cold_ambig_min_disp_m > 0.0 || cfg_.cold_ambig_min_rot_rad > 0.0))
       {
+        // Revalidate translated, ambiguous modes with a fresh global search.
+        // Pure rotation keeps the sensor at the same location. After translation
+        // local refinement alone can silently discard the opposite corridor.
+        if (has_odom_ && !has_external_anchor_ && best_h.from_global_search &&
+          !best_h.needs_confirmation && recovery_views_.size() > 1 &&
+          cfg_.cold_ambig_min_disp_m > 0.0 && net_disp >= cfg_.cold_ambig_min_disp_m)
+        {
+          clear_hypotheses();
+          return false;
+        }
         bool still_competing = false;
         for (std::size_t i = 0; i < hypotheses_.size(); ++i) {
           if (static_cast<int>(i) == best_idx || !evals[i].ok) {continue;}
@@ -471,18 +570,21 @@ bool LocalizerCore::try_promote_hypotheses(
         const bool enough_cold_motion =
           (cfg_.cold_ambig_min_disp_m > 0.0 && net_disp >= cfg_.cold_ambig_min_disp_m) ||
           (cfg_.cold_ambig_min_rot_rad > 0.0 && net_rot >= cfg_.cold_ambig_min_rot_rad);
-        if (still_competing && !enough_cold_motion) {
+        if (still_competing && (!enough_cold_motion ||
+          (has_odom_ && !has_external_anchor_ && recovery_views_.size() > 1 &&
+          net_rot < cfg_.cold_ambig_min_rot_rad))) {
           prune_dead_hypotheses();
           return false;
         }
       }
-      if (!manual_global_ && first_fix_ && is_far_from_anchor(best_mr.pose) &&
+      if (protect_continuity && is_far_from_anchor(best_mr.pose) &&
         best_h.seeded_ambiguous)
       {
         const bool high_geom_lock =
           best_mr.score >= 0.85 && best_mr.inlier_ratio >= 0.75;
         const bool enough_motion = net_disp >= 0.50 || net_rot >= 0.35;
-        if (!high_geom_lock && !enough_motion) {
+        if (!high_geom_lock && (!enough_motion || (has_odom_ && best_h.from_global_search)))
+        {
           prune_dead_hypotheses();
           return false;
         }
@@ -507,7 +609,7 @@ bool LocalizerCore::try_promote_hypotheses(
           prune_dead_hypotheses();
           return false;
         }
-        if (!manual_global_ && first_fix_ && is_far_from_anchor(best_mr.pose) &&
+        if (protect_continuity && is_far_from_anchor(best_mr.pose) &&
           hypotheses_[best_idx].ema_score < competing_ema + 0.02 &&
           c < ambig_frames * 2)
         {
@@ -516,6 +618,14 @@ bool LocalizerCore::try_promote_hypotheses(
         }
       }
     }
+  }
+
+  if (!local_reanchored && !has_external_anchor_ &&
+    (!first_fix_ || is_far_from_anchor(best_mr.pose)) &&
+    !supports_new_basin(best_mr.pose, scan))
+  {
+    clear_hypotheses();
+    return false;
   }
 
   {
@@ -541,6 +651,7 @@ bool LocalizerCore::try_promote_hypotheses(
   P4_(3, 3) = bias_var;
   state_ = LocState::TRACKING;
   manual_global_ = false;
+  recovery_views_.clear();
   reject_streak_ = 0;
   global_fail_streak_ = 0;
   stable_tracking_streak_ = 0;
@@ -592,7 +703,7 @@ std::vector<LocalizerCore::GlobalEvalCand> LocalizerCore::evaluate_global_candid
     }
   }
 
-  MatchOptions cand_opt = cfg_.match_opt;
+  MatchOptions cand_opt = recovery_options(*matcher_, active_scan, cfg_.match_opt);
   cand_opt.window_lin = std::max(cand_opt.window_lin, 0.20);
   cand_opt.window_ang = std::max(cand_opt.window_ang, 0.15);
 
@@ -745,20 +856,13 @@ std::vector<LocalizerCore::GlobalEvalCand> LocalizerCore::evaluate_global_candid
 }
 
 bool LocalizerCore::try_guard_global_jump(
-  const std::vector<GlobalEvalCand> & dedup, const Scan & active_scan, CoreOutput & out)
+  const GlobalEvalCand & best, const Scan & active_scan, bool uncertain, CoreOutput & out)
 {
-  if (!first_fix_ || manual_global_ || dedup.empty()) {
+  if (!first_fix_ || (manual_global_ && !has_odom_) || has_external_anchor_) {
     return false;
   }
-  const auto & best = dedup[0];
-  const double jump_dist = std::hypot(
-    best.pose.x - last_pose_.x, best.pose.y - last_pose_.y);
-  const double jump_ang = std::abs(
-    wrap_angle(best.pose.theta - last_pose_.theta));
-  if (jump_dist <= cfg_.global_jump_min_dist && jump_ang <= 0.8) {
-    return false;
-  }
-  MatchResult local_mr = matcher_->match(*field_, last_pose_, active_scan, cfg_.match_opt);
+  const auto opt = recovery_options(*matcher_, active_scan, cfg_.match_opt);
+  MatchResult local_mr = matcher_->match(*field_, last_pose_, active_scan, opt);
   const bool local_valid = local_mr.valid &&
     is_finite_pose(local_mr.pose) &&
     std::isfinite(local_mr.score) &&
@@ -774,36 +878,25 @@ bool LocalizerCore::try_guard_global_jump(
     local_obs.wall_visibility >= cfg_.min_wall_visibility &&
     local_mr.score >= cfg_.min_score &&
     local_mr.inlier_ratio >= cfg_.min_inlier_ratio;
-  if (!local_healthy || best.eff_score >= local_mr.score + cfg_.global_jump_score_margin) {
+  if (!local_healthy ||
+    std::hypot(local_mr.pose.x - last_pose_.x, local_mr.pose.y - last_pose_.y) >
+    cfg_.global_jump_min_dist ||
+    std::abs(wrap_angle(local_mr.pose.theta - last_pose_.theta)) > 0.8 ||
+    (!uncertain && best.eff_score >= local_mr.score + cfg_.global_jump_score_margin))
+  {
     return false;
   }
 
-  last_pose_ = Pose2(local_mr.pose.x, local_mr.pose.y, wrap_angle(local_mr.pose.theta));
-  state_ = LocState::TRACKING;
-  reject_streak_ = 0;
-  global_fail_streak_ = 0;
-  stable_tracking_streak_ = 0;
-  anomaly_window_.clear();
-  std::vector<Pose2> far_hyps;
-  far_hyps.reserve(dedup.size());
-  for (const auto & d : dedup) {
-    far_hyps.push_back(d.pose);
-  }
-  add_hypotheses(far_hyps);
-
-  out.pose = last_pose_;
-  out.covariance = last_cov();
-  out.state = state_;
-  out.accepted = true;
-  out.score = local_mr.score;
-  out.inlier_ratio = local_mr.inlier_ratio;
-  out.reject_streak = 0;
+  const Cov3 cov = is_valid_spd_cov3(local_mr.covariance) ?
+    local_mr.covariance : last_cov();
+  commit_global_tracking_lock(
+    local_mr.pose, cov, local_mr.score, local_mr.inlier_ratio, {}, out);
   return true;
 }
 
 void LocalizerCore::seed_ambiguous_hypotheses(
   const std::vector<GlobalEvalCand> & dedup, const GlobalResult & gres,
-  bool timed_out_weak, CoreOutput & out)
+  bool needs_confirmation, CoreOutput & out)
 {
   const auto & best = dedup[0];
   clear_hypotheses();
@@ -814,7 +907,9 @@ void LocalizerCore::seed_ambiguous_hypotheses(
       continue;
     }
     // 超时截断产生的低内点垃圾候选不得入队，避免阻断指数退避重试或旋转期单峰误锁
-    if (timed_out_weak && d.inlier < cfg_.min_inlier_ratio) {
+    if (needs_confirmation && (d.inlier < cfg_.min_inlier_ratio ||
+      (cfg_.use_visibility_check && d.wall_visibility < cfg_.min_wall_visibility)))
+    {
       continue;
     }
     Hypothesis h;
@@ -827,7 +922,8 @@ void LocalizerCore::seed_ambiguous_hypotheses(
     h.ema_score = d.eff_score;
     h.eval_count = 1;
     h.seeded_ambiguous = true;
-    h.from_timed_out_weak = timed_out_weak;
+    h.from_global_search = true;
+    h.needs_confirmation = needs_confirmation;
     h.source_request_id = gres.request_id;
     hypotheses_.push_back(h);
   }
@@ -870,6 +966,7 @@ void LocalizerCore::commit_global_tracking_lock(
   imu_consumed_ = true;
   state_ = LocState::TRACKING;
   manual_global_ = false;
+  recovery_views_.clear();
   reject_streak_ = 0;
   global_fail_streak_ = 0;
   stable_tracking_streak_ = 0;
@@ -954,6 +1051,13 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
   bool imu_used = false;
   double dt_imu = 0.0;
   compute_motion_delta(delta, imu_used, dt_imu);
+  if ((cfg_.odom_jump_max_trans > 0.0 &&
+    std::hypot(delta.x, delta.y) > cfg_.odom_jump_max_trans) ||
+    (cfg_.odom_jump_max_rot > 0.0 && std::abs(delta.theta) > cfg_.odom_jump_max_rot))
+  {
+    recovery_views_.clear();
+  }
+  remember_recovery_view(active_scan);
   if (first_fix_) {
     last_pose_ = last_pose_ * delta;
   }
@@ -963,11 +1067,10 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
       return true;
     }
     // 仅当存在本轮匹配健康的活跃竞争假设时，才暂缓重跑全局搜索；
-    // 若假设来自 timed_out_weak（全局未穷举完的弱候选），除非后续帧已真正通过确认门槛
-    // (confirm_count > 0)，否则立即清队放行更大预算的指数退避重搜。
+    // 超时、软召回或远端跳变候选若无法通过后续帧确认，放行更大预算的退避重搜。
     bool has_live_competing = false;
     for (const auto & h : hypotheses_) {
-      if (h.from_timed_out_weak) {
+      if (h.needs_confirmation) {
         if (h.confirm_count > 0) {
           has_live_competing = true;
           break;
@@ -980,6 +1083,8 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
       }
     }
     if (has_live_competing) {
+      apply_global_timeout_if_needed(out);
+      if (out.diag.global_timeout_lost) {clear_hypotheses();}
       return true;
     }
     if (global_multi_fn_ || builtin_global_enabled_ || global_fn_) {
@@ -999,9 +1104,6 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
     if (gres.valid && is_finite_pose(gres.pose)) {
       const std::vector<GlobalEvalCand> dedup = evaluate_global_candidates(gres, active_scan);
       if (!dedup.empty()) {
-        if (try_guard_global_jump(dedup, active_scan, out)) {
-          return true;
-        }
         const auto & best = dedup[0];
         double competing_eff = -1.0;
         for (std::size_t i = 1; i < dedup.size(); ++i) {
@@ -1040,31 +1142,28 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
               << " min_score=" << cfg_.hyp_min_score << " min_inlier=" << cfg_.hyp_min_inlier;
           log_message(LogLevel::kInfo, "GLOBAL_VERIFY", msg.str());
         }
-        if (timed_out_ambiguous) {
+        const bool jump = first_fix_ && (
+          std::hypot(best.pose.x - last_pose_.x, best.pose.y - last_pose_.y) >
+          cfg_.global_jump_min_dist ||
+          std::abs(wrap_angle(best.pose.theta - last_pose_.theta)) > 0.8);
+        const bool uncertain = gres.timed_out || ambiguous || soft_hyp_only;
+        if ((jump || (has_odom_ && uncertain)) &&
+          try_guard_global_jump(best, active_scan, uncertain, out))
+        {
+          return true;
+        }
+        // An incomplete search cannot disprove a continuous odometry track.
+        // Ask for a fresh search rather than integrating only the surviving peak.
+        const bool unsupported = (!first_fix_ || jump) && !has_external_anchor_ &&
+          !supports_new_basin(best.pose, active_scan);
+        const bool weak_jump = jump && has_odom_ && !has_external_anchor_ &&
+          (uncertain || best.eff_score < 0.85 || best.inlier < 0.75);
+        if (timed_out_ambiguous || unsupported || weak_jump || (!uncertain && below_min_floor)) {
           clear_hypotheses();
           if (has_odom_ && !first_fix_) {
             odom_at_last_scan_ = last_odom_;
           }
-          state_ = LocState::GLOBAL;
-          out.pose = last_pose_;
-          out.covariance = last_cov();
-          out.state = state_;
-          out.accepted = false;
-          out.score = best.eff_score;
-          out.inlier_ratio = best.inlier;
-          out.reject_streak = reject_streak_;
-          return true;
-        }
-        if (ambiguous || timed_out_weak || soft_hyp_only) {
-          seed_ambiguous_hypotheses(dedup, gres, timed_out_weak || soft_hyp_only, out);
-          return true;
-        }
-        if (below_min_floor) {
-          clear_hypotheses();
-          if (has_odom_ && !first_fix_) {
-            odom_at_last_scan_ = last_odom_;
-          }
-          state_ = LocState::GLOBAL;
+          if (state_ != LocState::LOST) {state_ = LocState::GLOBAL;}
           out.pose = last_pose_;
           out.covariance = last_cov();
           out.state = state_;
@@ -1075,7 +1174,13 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
           apply_global_timeout_if_needed(out);
           return true;
         }
-
+        const bool confirm_jump = jump && has_odom_ && !has_external_anchor_ &&
+          active_scan.points.size() >= 16;
+        if (uncertain || confirm_jump) {
+          seed_ambiguous_hypotheses(
+            dedup, gres, gres.timed_out || soft_hyp_only || confirm_jump, out);
+          return true;
+        }
         has_external_anchor_ = false;
         std::vector<Pose2> twin_hyps;
         for (const auto & d : dedup) {

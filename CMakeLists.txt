@@ -404,6 +404,10 @@ function(sloc_add_gtest target_name src_file)
 endfunction()
 
 if(BUILD_TESTING)
+  add_executable(rk_relocalization_replay test/rk_relocalization_replay.cpp)
+  target_link_libraries(rk_relocalization_replay PRIVATE scan_slam_core)
+  target_compile_options(rk_relocalization_replay PRIVATE ${SCAN_SLAM_WARN_FLAGS})
+
   if(SLOC_BUILD_ROS)
     find_package(ament_lint_auto REQUIRED)
     # Exclude uncrustify (fragile on C++20 continuation indentation);

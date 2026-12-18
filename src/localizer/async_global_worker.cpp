@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -355,10 +356,19 @@ void AsyncGlobalWorker::worker_loop() {
         cached_bev_index_ = MapBevIndex{};
       }
       if (!gres.valid) {
+        // Bound proposal cost on dense scans under a wall-clock budget. Keep
+        // the original scan for angular resolution and full candidate scoring.
+        int stride = std::max(1, local_cfg.beams_subsample);
+        if (limited) {
+          constexpr std::size_t kProposalBeams = 256;
+          const auto n = job.scan.points.size();
+          const auto required = n / kProposalBeams + (n % kProposalBeams != 0);
+          stride = std::max(stride, static_cast<int>(std::min<std::size_t>(
+                                        required, std::numeric_limits<int>::max())));
+        }
         const double before_build = remaining_ms();
         bool use_bev = local_cfg.enable_bev_recall && (!limited || before_build > 0.0) &&
-                       MapBevIndex::eligible(job.scan, local_cfg.beams_subsample,
-                                             local_cfg.bev_top_k, before_build);
+                       MapBevIndex::eligible(job.scan, stride, local_cfg.bev_top_k, before_build);
         if (use_bev && cached_bev_field_.lock() != job.field) {
           cached_bev_field_.reset();
           use_bev = cached_bev_index_.buildWithin(*job.field, 2.0,
@@ -372,12 +382,12 @@ void AsyncGlobalWorker::worker_loop() {
         if (limited && remaining <= 0.0) {
           gres.timed_out = true;
         } else if (use_bev) {
-          gres = global_relocalize_bev_first(
-              *job.field, cached_bev_index_, job.scan, local_cfg.beams_subsample, ang_step,
-              local_cfg.n_hypotheses, remaining, local_cfg.bev_top_k);
+          gres =
+              global_relocalize_bev_first(*job.field, cached_bev_index_, job.scan, stride, ang_step,
+                                          local_cfg.n_hypotheses, remaining, local_cfg.bev_top_k);
         } else {
-          gres = global_correlative(*job.field, job.scan, local_cfg.beams_subsample, ang_step,
-                                    local_cfg.n_hypotheses, remaining);
+          gres = global_correlative(*job.field, job.scan, stride, ang_step, local_cfg.n_hypotheses,
+                                    remaining);
         }
       }
       if (atlas_soft_fallback.valid) {
