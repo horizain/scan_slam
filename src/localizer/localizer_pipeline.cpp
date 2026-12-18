@@ -22,6 +22,7 @@
 #include <sstream>
 #include <utility>
 
+#include "cold_start.hpp"
 #include "global_retry_budget.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
@@ -71,6 +72,16 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
   });
   if (cfg_.use_global_search && cfg_.global_async) {
     global_worker_ = std::make_unique<AsyncGlobalWorker>(cfg_.global_worker);
+    cold_start_ = std::make_unique<detail::ColdStartRecovery>();
+    core_->cold_start_fn_ = [this](const Scan& scan, const Pose2& odom,
+                                  const CoreConfig& core) -> detail::ColdStartStep {
+      if (!cfg_.use_global_search || !pending_hypotheses_.empty()) {
+        cold_start_->reset();
+        return {};
+      }
+      return cold_start_->update(scan, odom, core, active_scan_stamp_s_, field_, *global_worker_,
+                                 cfg_.global_worker.max_time_ms, global_timeout_streak_);
+    };
   }
   if (cfg_.blackbox.enabled) {
     BlackboxConfig bb_cfg = cfg_.blackbox;
@@ -123,6 +134,7 @@ void LocalizerPipeline::set_external_anchor(const Pose2& pose, double radius_m,
                                             double score_bonus) {
   std::lock_guard<std::mutex> lk(state_mtx_);
   if (core_) {
+    if (cold_start_) cold_start_->reset();
     core_->set_external_anchor(pose, radius_m, score_bonus);
   }
 }
@@ -145,6 +157,7 @@ void LocalizerPipeline::set_initial_pose(const Pose2& pose, const Cov3& cov) {
   pending_hypotheses_.clear();
   global_alternates_.clear();
   stable_tracking_count_ = 0;
+  if (cold_start_) cold_start_->reset();
   core_->set_initial_pose(pose, cov);
 }
 
@@ -154,6 +167,7 @@ void LocalizerPipeline::add_hypotheses(const std::vector<Pose2>& poses) {
   }
   std::lock_guard<std::mutex> lk(state_mtx_);
   stable_tracking_count_ = 0;
+  if (cold_start_) cold_start_->reset();
   if (core_->state() == LocState::TRACKING || core_->state() == LocState::DEGRADED) {
     core_->add_hypotheses(poses);
     pending_hypotheses_.clear();
@@ -169,6 +183,7 @@ bool LocalizerPipeline::request_global(bool manual, double trigger_stamp_s) {
   std::lock_guard<std::mutex> lk(state_mtx_);
   const bool ok = core_->request_global(manual);
   if (ok) {
+    if (cold_start_) cold_start_->reset();
     stable_tracking_count_ = 0;
     if (global_worker_) {
       global_worker_->invalidate();
@@ -205,6 +220,7 @@ bool LocalizerPipeline::set_matcher(const std::string& name) {
     matcher_ = std::move(m);
     core_->set_matcher(matcher_);
   }
+  if (cold_start_) cold_start_->reset();
   cfg_.matcher_name = name;
   return true;
 }
@@ -214,6 +230,7 @@ void LocalizerPipeline::update_runtime_config(
     double global_retry_cooldown_s, double global_retry_move_m, double odom_timeout_s,
     double pose_persist_interval_s, bool semantic_zones_strict_hash) {
   std::lock_guard<std::mutex> lk(state_mtx_);
+  if (cold_start_) cold_start_->reset();
   cfg_.core = core_cfg;
   cfg_.filter = filter_cfg;
   cfg_.use_global_search = use_global_search;
@@ -498,6 +515,7 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(double stamp_s, const Scan&
     if (have_odom) {
       core_->on_odom(odom_at_scan);
     } else {
+      if (cold_start_) cold_start_->reset();
       core_->on_odom_unavailable();
     }
     {
@@ -696,6 +714,7 @@ void LocalizerPipeline::finalize_scan_telemetry_locked(
     if (out.diag.local_recovery && global_worker_) {
       global_worker_->invalidate();
     }
+    if (cold_start_) cold_start_->reset();
     retry_gate_.reset();
   }
   calib_monitor_.update(out.pose, odom_at_scan,
@@ -814,6 +833,7 @@ bool LocalizerPipeline::nomotion_update(double stamp_s, CoreOutput& out, double*
     if (out.diag.local_recovery && global_worker_) {
       global_worker_->invalidate();
     }
+    if (cold_start_) cold_start_->reset();
     retry_gate_.reset();
     if (last_reported_state_ == LocState::GLOBAL || last_reported_state_ == LocState::LOST ||
         last_reported_state_ == LocState::UNINIT) {
@@ -892,7 +912,7 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
   GlobalResult g;
   if (cfg_.global_async && global_worker_) {
     GlobalWorkerResult wres;
-    if (global_worker_->poll_result(wres)) {
+    if (global_worker_->poll_result(wres) && !wres.cold_view) {
       global_timeout_streak_ =
           detail::timeout_streak_after_result(global_timeout_streak_, wres.result);
       if (wres.result.valid) {
@@ -955,10 +975,13 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
         std::lock_guard<std::mutex> slk(sensor_mtx_);
         has_cur = odom_sync_.latest_pose(cur_odom);
       }
-      if (retry_gate_.should_submit(cur_stamp_s, has_cur, cur_odom, global_worker_->is_busy(),
-                                    cfg_.global_retry_cooldown_s, cfg_.global_retry_move_m)) {
-        global_worker_->submit(cur_stamp_s, field_, scan, effective_global_budget_ms_locked(),
-                               atlas_);
+      const auto budget =
+          cold_start_->single_frame_budget(cur_stamp_s, effective_global_budget_ms_locked());
+      if (budget && retry_gate_.should_submit(cur_stamp_s, has_cur, cur_odom,
+                                              global_worker_->is_busy(),
+                                              cfg_.global_retry_cooldown_s,
+                                              cfg_.global_retry_move_m)) {
+        global_worker_->submit(cur_stamp_s, field_, scan, *budget, atlas_);
         retry_gate_.mark_submitted(cur_stamp_s, has_cur, cur_odom);
       }
       return out;
@@ -1008,13 +1031,7 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
 }
 
 double LocalizerPipeline::effective_global_budget_ms_locked() const {
-  const double base = cfg_.global_worker.max_time_ms;
-  if (!std::isfinite(base) || base <= 0.0 || global_timeout_streak_ <= 0) {
-    return base;
-  }
-  const double mult = static_cast<double>(1 << std::min(global_timeout_streak_, 4));
-  const double cap = std::max(6000.0, base * 4.0);
-  return std::min(base * mult, cap);
+  return detail::retry_budget_ms(cfg_.global_worker.max_time_ms, global_timeout_streak_);
 }
 
 void LocalizerPipeline::sync_effective_config_locked() {

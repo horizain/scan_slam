@@ -32,11 +32,23 @@ FIXTURE = {
     'map.pgm': 'c4f3ff49f514cb2f1e69098418f8c2d0e197a3dd5052d9ea8b8c1723a2cfecc3',
 }
 COLD = (1330, 3458, 3591, 3857, 3990, 4123, 4389, 4655, 4788)
+COLD_CORRIDOR = (3857, 3990, 4123, 4389)
+SHIFTED = (1330, 3857, 3927, 3990, 4005, 4069, 4123, 4192, 4233, 4256, 4274,
+           4315, 4333, 4356, 4389, 4438, 4479)
 STRIDE = 133
 COUNT = 6671
 HARD = range(3325, 4921)
 CORRIDOR = (3990, 4123, 4256, 4389)
 REQUESTS = tuple(range(0, COUNT - STRIDE // 2, STRIDE))
+
+
+def sweep_starts():
+    """Return the request order, including all nine standard starts."""
+    ids = sorted(set(range(0, COUNT - STRIDE + 1, STRIDE)) |
+                 set(range(13, COUNT - STRIDE + 1, 59)) |
+                 set(range(3331, 4801, 41)) | set(range(3705, 4655, 12)))
+    first = ids.index(4123)
+    return ids[first:] + ids[:first]
 
 
 def angle(delta):
@@ -100,9 +112,29 @@ def check_corridor(row, previous):
         raise ValueError(f"Corridor discontinuity at {row['idx']}")
 
 
-def measure(rows, cold, hard=False):
+def compare_continuous(rows, continuous, starts=COLD):
+    """Cross-check the new locks against overlapping tracking on the full route."""
+    for i, start in enumerate(starts):
+        overlap = 0
+        for row in rows[i * STRIDE:(i + 1) * STRIDE]:
+            reference = continuous[int(row['idx'])]
+            if not (tracking(row) and tracking(reference)):
+                continue
+            overlap += 1
+            if (math.hypot(row['x'] - reference['x'], row['y'] - reference['y']) > 1 or
+                    angle(row['yaw'] - reference['yaw']) > 0.2):
+                raise ValueError(f"Cold and continuous tracks diverge at {row['idx']}")
+        if not overlap and start in COLD_CORRIDOR:
+            raise ValueError(f'No common tracking at {start}')
+
+
+def measure(rows, cold, hard=False, independent_starts=None):
     """Count every scheduled request, including denied and unresolved requests."""
     starts = COLD if cold else REQUESTS
+    if independent_starts is not None:
+        if not cold or hard:
+            raise ValueError('Custom windows require independent cold starts')
+        starts = independent_starts
     expected = ([i for j in starts for i in range(j, j + STRIDE)] if cold
                 else list(range(COUNT)))
     if hard:
@@ -124,6 +156,8 @@ def measure(rows, cold, hard=False):
         end = windows[starts[i + 1]] if i + 1 < len(starts) else len(rows)
         origin = rows[pos]
         before = rows[pos - 1] if pos and not cold else origin
+        if cold:
+            previous = None
         locked = []
         streak = 0
         confirmed = None
@@ -132,14 +166,18 @@ def measure(rows, cold, hard=False):
                 streak = 0
                 continue
             check_pose(row, before)
-            if not cold and CORRIDOR[0] <= start <= CORRIDOR[-1] + STRIDE:
+            if cold or CORRIDOR[0] <= start <= CORRIDOR[-1] + STRIDE:
                 check_corridor(row, previous)
             previous = row
             locked.append(row)
             streak += 1
             if streak == 3 and confirmed is None:
                 confirmed = row
-        if not cold and start in CORRIDOR and (origin['req'] != 1 or confirmed is None):
+        # A shifted start in a featureless corridor may safely abstain. Positive
+        # controls must still recover with the wheel origin reset.
+        required = (not cold and start in CORRIDOR) or (
+            independent_starts is not None and start in COLD)
+        if required and (origin['req'] != 1 or confirmed is None):
             raise ValueError(f'No sustained recovery at {start}')
         if origin['req'] != 1 or not locked:
             missed.append(start)
@@ -176,6 +214,13 @@ def measure(rows, cold, hard=False):
 
 class TestReplayChecks(unittest.TestCase):
 
+    def test_sweep_covers_all_standard_starts_once(self):
+        ids = sweep_starts()
+        self.assertEqual(len(ids), 271)
+        self.assertEqual(len(set(ids)), len(ids))
+        self.assertTrue(set(COLD).issubset(ids))
+        self.assertTrue(all(0 <= i <= COUNT - STRIDE for i in ids))
+
     def test_physical_contradictions(self):
         ref = {
             'idx': 0, 'a': 0, 'd': 0, 'x': 0, 'y': 0,
@@ -193,7 +238,8 @@ class TestReplayChecks(unittest.TestCase):
         rows = [
             {
                 'idx': i, 'req': int(i in COLD), 'state': 'G', 'ok': 0, 't': i / 10,
-                'a': 0, 'd': 0, 'yaw': 0, 'gyro': 0, 'oyaw': 0, 'start_lag_ms': 0,
+                'a': 0, 'd': 0, 'x': 0, 'y': 0, 'ox': 0, 'oy': 0,
+                'yaw': 0, 'gyro': 0, 'oyaw': 0, 'start_lag_ms': 0,
                 'end_lag_ms': 15, 'scan_ms': 15, 'next_ms': 100,
             }
             for start in COLD for i in range(start, start + STRIDE)
@@ -239,6 +285,55 @@ class TestReplayChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'offset'):
             measure(rows, cold=False, hard=True)
 
+    def test_independent_windows_do_not_hide_short_or_wrong_locks(self):
+        rows = [
+            {
+                'idx': i, 'req': int(i == start), 'state': 'T', 'ok': 1, 't': i / 10,
+                'a': 0, 'd': 0, 'x': 0, 'y': 0, 'ox': 0, 'oy': 0, 'yaw': 0, 'gyro': 0,
+                'oyaw': 0, 'start_lag_ms': 0, 'end_lag_ms': 5, 'scan_ms': 5, 'next_ms': 100,
+            }
+            for start in SHIFTED for i in range(start, start + STRIDE)
+        ]
+        target = SHIFTED.index(3990) * STRIDE
+        for row in rows[target + 1:target + STRIDE]:
+            row['ok'] = 0
+        with self.assertRaisesRegex(ValueError, 'sustained'):
+            measure(rows, cold=True, independent_starts=SHIFTED)
+        rows[target + 1]['ok'] = rows[target + 2]['ok'] = 1
+        j = SHIFTED.index(4256) * STRIDE
+        for row in rows[j:j + STRIDE]:
+            row['ok'] = 0
+        stats = measure(rows, cold=True, independent_starts=SHIFTED)
+        self.assertEqual(stats['missed'], [4256])
+        rows[j].update(ok=1, x=2.6)
+        with self.assertRaisesRegex(ValueError, 'offset'):
+            measure(rows, cold=True, independent_starts=SHIFTED)
+        # Across independent restarts an abrupt change in the wheel offset
+        # need not indicate a jump. Within one window the same change must fail.
+        for row in rows[j:j + STRIDE]:
+            row.update(ok=1, x=1.5)
+        stats = measure(rows, cold=True, independent_starts=SHIFTED)
+        self.assertEqual(stats['stable'], len(SHIFTED))
+        rows[j + 1]['x'] = 0
+        with self.assertRaisesRegex(ValueError, 'discontinuity'):
+            measure(rows, cold=True, independent_starts=SHIFTED)
+
+    def test_cold_track_cannot_slide_along_a_parallel_wall(self):
+        starts = (3990, 4005)
+        continuous = [dict(state='T', ok=1, x=0, y=0, yaw=0) for _ in range(COUNT)]
+        rows = [dict(continuous[i], idx=i)
+                for start in starts for i in range(start, start + STRIDE)]
+        compare_continuous(rows, continuous, starts)
+        # Steady longitudinal drift can pass wheel and frame-to-frame checks.
+        for i, row in enumerate(rows[STRIDE:]):
+            row['x'] = 1.15 * i / STRIDE
+        with self.assertRaisesRegex(ValueError, 'diverge'):
+            compare_continuous(rows, continuous, starts)
+        for row in rows[:STRIDE]:
+            row['ok'] = 0
+        with self.assertRaisesRegex(ValueError, 'No common tracking at 3990'):
+            compare_continuous(rows, continuous, starts)
+
     def test_gap_includes_unresolved_tail_and_crosses_requests(self):
         rows = [{'t': t, 'state': 'T', 'ok': int(t in (2, 7)), 'req': int(t == 5)}
                 for t in range(15)]
@@ -260,21 +355,29 @@ class TestRecording(unittest.TestCase):
             self.assertEqual(sha.hexdigest(), expected, name)
         exe = os.getenv('SCAN_SLAM_RK_REPLAY_BIN', 'build/rk_relocalization_replay')
         with tempfile.TemporaryDirectory() as tmp:
-            for mode in ('hard', 'cold', 'full'):
+            for mode in ('hard', 'cold', 'shifted', 'full'):
                 path = Path(tmp) / (mode + '.csv')
                 with path.open('w', encoding='utf-8') as stream:
                     subprocess.run([exe, root / 'merged.slocraw', root / 'map.yaml', mode],
                                    stdout=stream, check=True, timeout=900)
-                stats = measure(read_trace(path), cold=mode == 'cold', hard=mode == 'hard')
+                rows = read_trace(path)
+                stats = measure(rows, cold=mode in ('cold', 'shifted'), hard=mode == 'hard',
+                                independent_starts=SHIFTED if mode == 'shifted' else None)
                 print(mode, stats)
                 if mode == 'cold':
-                    self.assertGreaterEqual(stats['recovered'], 4)
+                    self.assertEqual(stats['missed'], [])
+                    self.assertEqual(stats['stable'], len(COLD))
+                    continue
+                if mode == 'shifted':
+                    self.assertTrue(set(COLD_CORRIDOR).isdisjoint(stats['missed']))
                     continue
                 self.assertLess(stats['longest_gap_s'], 58.55)
                 if mode == 'hard':
                     self.assertEqual(stats['stable'], len(HARD) // STRIDE)
                     self.assertLess(stats['p95_ms'], 8640)
                     continue
+                compare_continuous(read_trace(Path(tmp) / 'cold.csv'), rows)
+                compare_continuous(read_trace(Path(tmp) / 'shifted.csv'), rows, SHIFTED)
                 self.assertGreaterEqual(stats['aligned'], 33)
                 self.assertGreaterEqual(stats['stable'], 46)
                 self.assertTrue({3591, 3857, 6118}.isdisjoint(stats['missed']))
@@ -282,6 +385,23 @@ class TestRecording(unittest.TestCase):
                 self.assertLess(stats['aligned_p95_ms'], 6808)
                 self.assertLess(stats['p99_scan_ms'], 192.57)
                 self.assertLess(stats['late'], 782)
+                if os.getenv('SCAN_SLAM_RK_SWEEP') == '1':
+                    self.check_sweep(exe, root, Path(tmp), rows)
+
+    def check_sweep(self, exe, root, folder, continuous):
+        rows = []
+        for i in range(4):
+            path = folder / f'sweep{i}.csv'
+            with path.open('w', encoding='utf-8') as stream:
+                subprocess.run([exe, root / 'merged.slocraw', root / 'map.yaml', f'sweep{i}'],
+                               stdout=stream, check=True, timeout=1100)
+            rows.extend(read_trace(path))
+        starts = sweep_starts()
+        stats = measure(rows, cold=True, independent_starts=starts)
+        compare_continuous(rows, continuous, starts)
+        print('sweep', stats)
+        self.assertTrue(set(COLD).isdisjoint(stats['missed']))
+        self.assertGreaterEqual(stats['stable'], 163)
 
 
 if __name__ == '__main__':

@@ -45,6 +45,11 @@ namespace sloc
 
 using Cov4 = Eigen::Matrix4d;
 
+namespace detail
+{
+struct ColdStartStep;
+}  // namespace detail
+
 
 struct CoreConfig
 {
@@ -371,6 +376,11 @@ private:
   // Distance since observed tracking. Requests must not renew a stale anchor.
   double unverified_travel_m_{-1.0};
   bool try_local_recovery(const Scan & scan, CoreOutput & out);
+  bool confirm_recovery(const Pose2 & prior, const Scan & scan, CoreOutput & out);
+  friend class LocalizerPipeline;
+  using ColdStartFn = std::function<detail::ColdStartStep(
+      const Scan &, const Pose2 &, const CoreConfig &)>;
+  ColdStartFn cold_start_fn_;
 
   struct RecoveryView
   {

@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 #include "scan_slam/matching/matchers.hpp"
 
 namespace sloc::detail
@@ -24,6 +27,16 @@ namespace sloc::detail
 inline int timeout_streak_after_result(int previous, const GlobalResult & result)
 {
   return result.timed_out ? (previous < 4 ? previous + 1 : 4) : previous;
+}
+
+inline double retry_budget_ms(double base, int streak)
+{
+  if (!std::isfinite(base) || base <= 0.0 || streak <= 0) {
+    return base;
+  }
+  const double mult = static_cast<double>(1 << std::min(streak, 4));
+  const double cap = std::max(6000.0, base * 4.0);
+  return std::min(base * mult, cap);
 }
 
 }  // namespace sloc::detail

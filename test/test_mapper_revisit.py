@@ -72,10 +72,8 @@ def wheel_pairs(times, poses):
             if i < j and distances[i, j] <= 1.0 and nearest[j] == i]
 
 
-def support(scans, trajectory, pairs, folder):
-    """Measure raw endpoint support without using the mapper's match score."""
+def occupied(folder):
     import numpy as np
-    from scipy.spatial import cKDTree
     from tools.analyze_map_zones import load_ros_map
 
     grid = load_ros_map(str(folder / 'map.yaml'))
@@ -84,7 +82,47 @@ def support(scans, trajectory, pairs, folder):
     if not len(x) or grid.resolution != 0.05:
         raise ValueError('Missing occupied cells or unexpected resolution')
     centers = (np.column_stack((x, y)) + 0.5) * grid.resolution
-    walls = cKDTree(centers + [grid.origin_x, grid.origin_y])
+    return centers + [grid.origin_x, grid.origin_y]
+
+
+def compare_runs(first, second):
+    """Use fixed world coordinates and timestamps, without post-alignment."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    def agreement(a, b):
+        distances = cKDTree(a).query(b)[0]
+        return float(np.mean(distances <= 0.05 + 1e-9))
+
+    traj_a, walls_a = first
+    traj_b, walls_b = second
+    distance = np.linalg.norm(traj_a[:, 1:3] - traj_b[:, 1:3], axis=1)
+    yaw_a = np.arctan2(traj_a[:, 6], traj_a[:, 7])
+    yaw_b = np.arctan2(traj_b[:, 6], traj_b[:, 7])
+    angle = np.abs(np.angle(np.exp(2j * (yaw_a - yaw_b))))
+    return {
+        'wall_agreement': min(agreement(walls_a, walls_b), agreement(walls_b, walls_a)),
+        'trajectory_rms': float(np.sqrt(np.mean(distance ** 2))),
+        'trajectory_peak': float(np.max(distance)),
+        'yaw_peak': float(np.max(angle)),
+    }
+
+
+def check_consistency(metrics):
+    # A high mean overlap alone can hide a displaced corridor or a single jump.
+    if not metrics['wall_agreement'] >= 0.98:
+        raise ValueError('Wall mismatch across schedules')
+    if not (metrics['trajectory_rms'] <= 0.02 and metrics['trajectory_peak'] <= RADIUS
+            and metrics['yaw_peak'] <= 0.05):
+        raise ValueError('Trajectory mismatch across schedules')
+
+
+def support(scans, trajectory, pairs, folder):
+    """Measure raw endpoint support without using the mapper's match score."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    walls = cKDTree(occupied(folder))
 
     def project(i):
         yaw = 2 * math.atan2(trajectory[i, 6], trajectory[i, 7])
@@ -125,6 +163,15 @@ def check_quality(metrics):
 
 class TestMapperGate(unittest.TestCase):
 
+    def test_consistency_gate_checks_local_jumps_and_wall_coverage(self):
+        good = {'wall_agreement': 0.999, 'trajectory_rms': 0.001,
+                'trajectory_peak': 0.015, 'yaw_peak': 0.02}
+        check_consistency(good)
+        for key in good:
+            value = 0.8 if key == 'wall_agreement' else 0.2
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_consistency({**good, key: value})
+
     def test_each_segment_has_its_own_floor(self):
         good = {'full': 0.88, 'corridor': 0.93, 'tail': 0.82, 'revisit': 0.69}
         check_quality(good)
@@ -146,10 +193,15 @@ class TestMapperRecording(unittest.TestCase):
                 digest.update(block)
         self.assertEqual(digest.hexdigest(), SHA256)
         exe = Path(os.getenv('SCAN_SLAM_DATASET_EVAL_BIN', 'build/scan_mapper_dataset_eval'))
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
+        times, poses, scans = load_scans(fixture)
+        self.assertEqual(len(times), COUNT)
+        pairs = wheel_pairs(times, poses)
+        self.assertEqual(len(pairs), 48)
+
+        def replay(folder, period):
+            folder.mkdir()
             subprocess.run([exe.resolve(), '--input', fixture, '--profile', 'pro', '--realtime',
-                            '--map-publish-period-s', '1', '--map-out', 'map',
+                            '--map-publish-period-s', period, '--map-out', 'map',
                             '--traj-out', 'trajectory.tum', '--json-out', 'summary.json',
                             '--algo-csv', 'frames.csv'], cwd=folder, timeout=900, check=True)
             summary = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
@@ -159,8 +211,6 @@ class TestMapperRecording(unittest.TestCase):
             self.assertEqual(summary['mode'], 'async')
             self.assertEqual(summary['playback_rate'], 1)
             self.assertTrue(summary['realtime_sim'])
-            times, poses, scans = load_scans(fixture)
-            self.assertEqual(len(times), COUNT)
             traj = np.loadtxt(folder / 'trajectory.tum')
             self.assertEqual(traj.shape, (COUNT, 8))
             self.assertTrue(np.isfinite(traj).all())
@@ -172,11 +222,19 @@ class TestMapperRecording(unittest.TestCase):
             # A false local loop used to move the robot by >2 m in one scan at frame 6190.
             step = np.linalg.norm(np.diff(online[6000:], axis=0), axis=1)
             self.assertLess(float(step.max()), 0.50)
-            pairs = wheel_pairs(times, poses)
-            self.assertEqual(len(pairs), 48)
             metrics = support(scans, traj, pairs, folder)
-            print('Mapper replay', metrics, 'max tail displacement', float(step.max()))
+            print('Mapper replay', period, metrics, 'max tail step', float(step.max()))
             check_quality(metrics)
+            return traj, occupied(folder)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Keep the 1x input clock and change only the asynchronous map
+            # publication cadence to vary the overlap with loop processing.
+            first = replay(Path(tmp) / 'normal', '1')
+            second = replay(Path(tmp) / 'frequent', '0.25')
+            metrics = compare_runs(first, second)
+            print('Mapper consistency', metrics)
+            check_consistency(metrics)
 
 
 if __name__ == '__main__':

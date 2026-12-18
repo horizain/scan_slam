@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "cold_start.hpp"
 #include "localizer_core_internal.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/localizer/localizer_core.hpp"
@@ -152,6 +153,11 @@ void LocalizerCore::remember_recovery_view(const Scan & scan)
 bool LocalizerCore::supports_new_basin(const Pose2 & pose, const Scan & scan) const
 {
   if (!cfg_.use_visibility_check || has_external_anchor_) {return true;}
+  if (!first_fix_ && has_odom_ && detail::supports_cold_scan(scan) &&
+    !detail::cold_pose_visible(*field_, pose, scan))
+  {
+    return false;
+  }
   const auto rays = long_returns(scan);
   if (rays.points.empty()) {return true;}
   const double gate = 2.0 * cfg_.match_opt.inlier_gate;
@@ -1067,16 +1073,25 @@ bool LocalizerCore::try_local_recovery(const Scan & scan, CoreOutput & out)
     if (manual_global_) {++track.warmup;}
     return false;
   }
+  return confirm_recovery(last_pose_, scan, out);
+}
+
+bool LocalizerCore::confirm_recovery(const Pose2 & prior, const Scan & scan, CoreOutput & out)
+{
+  auto & track = local_recovery_;
   auto opt = recovery_options(*matcher_, scan, cfg_.match_opt);
   MatchResult mr;
   ScanObservation obs;
   const auto match = [&](double radius) {
-      mr = matcher_->match(*field_, last_pose_, scan, opt);
+      // A single scan in a corridor can slide along the wall. Keep a
+      // cold fix within one coarse translation step of the verified prior.
+      if (!first_fix_) {radius = std::min(radius, detail::kColdGridStepM);}
+      mr = matcher_->match(*field_, prior, scan, opt);
       if (!mr.valid || !is_finite_pose(mr.pose) || !std::isfinite(mr.score) ||
         !std::isfinite(mr.inlier_ratio) || !is_valid_spd_cov3(mr.covariance) ||
-        std::hypot(mr.pose.x - last_pose_.x, mr.pose.y - last_pose_.y) >
+        std::hypot(mr.pose.x - prior.x, mr.pose.y - prior.y) >
         std::min(radius, cfg_.global_jump_min_dist) ||
-        std::abs(wrap_angle(mr.pose.theta - last_pose_.theta)) > 0.15)
+        std::abs(wrap_angle(mr.pose.theta - prior.theta)) > 0.15)
       {
         return false;
       }
@@ -1143,6 +1158,29 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
     unverified_travel_m_ = -1.0;
   } else if (unverified_travel_m_ >= 0.0) {
     unverified_travel_m_ += std::hypot(delta.x, delta.y);
+  }
+  if (!first_fix_ && has_odom_ && cfg_.use_visibility_check && !has_external_anchor_ &&
+    cold_start_fn_ && std::all_of(hypotheses_.begin(), hypotheses_.end(),
+    [](const Hypothesis & h) {return h.from_global_search;}))
+  {
+    const auto step = cold_start_fn_(active_scan, last_odom_, cfg_);
+    const bool checking = step.phase == detail::ColdStartStep::kConfirming;
+    if (checking || step.phase == detail::ColdStartStep::kSearching) {
+      if (checking) {
+        clear_hypotheses();
+        if (confirm_recovery(step.prior, active_scan, out)) {return true;}
+      } else {
+        local_recovery_.count = 0;
+        remember_recovery_view(active_scan);
+        if (!hypotheses_.empty()) {
+          propagate_hypotheses(delta);
+          if (try_promote_hypotheses(active_scan, delta, out)) {return true;}
+        }
+      }
+      apply_global_timeout_if_needed(out);
+      if (out.diag.global_timeout_lost) {clear_hypotheses();}
+      return true;
+    }
   }
   remember_recovery_view(active_scan);
   if (first_fix_) {

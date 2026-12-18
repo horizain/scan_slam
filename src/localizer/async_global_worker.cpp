@@ -23,6 +23,7 @@
 #include <string>
 #include <utility>
 
+#include "cold_start.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 #include "scan_slam/localizer/submap_atlas.hpp"
@@ -188,10 +189,16 @@ void AsyncGlobalWorker::invalidate() {
 
 std::uint64_t AsyncGlobalWorker::submit(double stamp_s, std::shared_ptr<const MapField> field,
                                         Scan scan, double max_time_ms_override,
-                                        std::shared_ptr<const SubmapAtlas> atlas) {
+                                        std::shared_ptr<const SubmapAtlas> atlas,
+                                        std::shared_ptr<const detail::ColdQuery> cold) {
   std::uint64_t id = 0;
   {
     std::lock_guard<std::mutex> lk(mtx_);
+    // Multi-view work shares the worker with ordinary search. Let the
+    // latter finish and be consumed before taking ownership of the slot.
+    if (cold && (running_ || has_pending_ || has_result_)) {
+      return 0;
+    }
     if (has_pending_) {
       dropped_.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -203,6 +210,7 @@ std::uint64_t AsyncGlobalWorker::submit(double stamp_s, std::shared_ptr<const Ma
     pending_job_.field = std::move(field);
     pending_job_.atlas = std::move(atlas);
     pending_job_.scan = std::move(scan);
+    pending_job_.cold = std::move(cold);
     has_pending_ = true;
     busy_.store(true, std::memory_order_release);
   }
@@ -324,7 +332,11 @@ void AsyncGlobalWorker::worker_loop() {
     const auto t0 = std::chrono::steady_clock::now();
     const ThreadCpuTimer cpu_timer;
     GlobalResult gres;
-    if (job.field && job.field->valid() && !job.scan.points.empty()) {
+    if (job.field && job.cold) {
+      const double budget = job.max_time_ms_override >= 0.0 ? job.max_time_ms_override :
+                            local_cfg.max_time_ms;
+      gres = detail::match_cold_views(*job.field, *job.cold, budget);
+    } else if (job.field && job.field->valid() && !job.scan.points.empty()) {
       const double ang_step = (std::isfinite(local_cfg.ang_step) && local_cfg.ang_step > 0.0)
                                   ? local_cfg.ang_step
                                   : compute_adaptive_ang_step(*job.field, job.scan);
@@ -421,6 +433,8 @@ void AsyncGlobalWorker::worker_loop() {
         latest_result_.elapsed_ms = elapsed_ms;
         latest_result_.cpu_ms = cpu_ms;
         latest_result_.result = std::move(gres);
+        latest_result_.cold_view = job.cold && !job.cold->views.empty() ?
+                                       job.cold->views.back().scan : nullptr;
         has_result_ = true;
         accepted_epoch = true;
       }

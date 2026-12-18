@@ -571,6 +571,7 @@ class MapperCore {
 
   Scan preprocessScan(const Scan& raw_scan) const;
   bool shouldInsertKeyframe(const Pose2& pose) const;
+  void updateLoopFieldCache(const LoopWorkerResult& result);
   void enforceLoopFieldLru(int keep_submap_id = -1);
   void pruneStaleSubmapsIfNeeded();
   void rebuildSubmapSpatialHash();

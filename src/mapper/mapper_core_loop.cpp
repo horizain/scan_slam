@@ -72,6 +72,34 @@ void MapperCore::indexFinishedSubmap(std::size_t sm_idx) {
   }
 }
 
+void MapperCore::updateLoopFieldCache(const LoopWorkerResult& res) {
+  // Update recency before attaching any reconstructed fields. The foreground
+  // owns the cache. An evicted field from a stale snapshot stays evicted.
+  if (cfg_.max_cached_loop_fields > 0) {
+    for (int id : res.local_evaluated_ids) {
+      const auto it = std::find(field_lru_order_.begin(), field_lru_order_.end(), id);
+      if (it != field_lru_order_.end()) {
+        std::rotate(it, it + 1, field_lru_order_.end());
+      }
+    }
+  }
+  for (const auto& bf : res.built_fields) {
+    if (!bf.second || !bf.second->valid()) {
+      continue;
+    }
+    for (auto& sm : finished_submaps_) {
+      if (sm.id == bf.first) {
+        sm.field = bf.second;
+        field_lru_order_.erase(std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
+                               field_lru_order_.end());
+        field_lru_order_.push_back(sm.id);
+        enforceLoopFieldLru(sm.id);
+        break;
+      }
+    }
+  }
+}
+
 void MapperCore::enforceLoopFieldLru(int keep_submap_id) {
   if (cfg_.max_cached_loop_fields <= 0) {
     return;
@@ -777,22 +805,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
     for (const auto& feat : r.built_intensity_features) {
       intensity_loop_index_.addFeatures(feat);
     }
-    for (const auto& bf : r.built_fields) {
-      if (!bf.second || !bf.second->valid()) {
-        continue;
-      }
-      for (auto& sm : finished_submaps_) {
-        if (sm.id == bf.first) {
-          sm.field = bf.second;
-          field_lru_order_.erase(
-              std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
-              field_lru_order_.end());
-          field_lru_order_.push_back(sm.id);
-          enforceLoopFieldLru(sm.id);
-          break;
-        }
-      }
-    }
+    updateLoopFieldCache(r);
   }
 
   // 2. 插入新闭环边并直接应用后台稀疏 LM 求解结果（前端 O(N) 刚体尾段传播，零求解阻塞）
@@ -910,21 +923,7 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback) 
   for (const auto& feat : res.built_intensity_features) {
     intensity_loop_index_.addFeatures(feat);
   }
-  for (const auto& bf : res.built_fields) {
-    if (!bf.second || !bf.second->valid()) {
-      continue;
-    }
-    for (auto& sm : finished_submaps_) {
-      if (sm.id == bf.first) {
-        sm.field = bf.second;
-        field_lru_order_.erase(std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
-                               field_lru_order_.end());
-        field_lru_order_.push_back(sm.id);
-        enforceLoopFieldLru(sm.id);
-        break;
-      }
-    }
-  }
+  updateLoopFieldCache(res);
   if (!res.found) {
     return 0;
   }

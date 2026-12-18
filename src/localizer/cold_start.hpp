@@ -1,0 +1,100 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include "scan_slam/localizer/async_global_worker.hpp"
+#include "scan_slam/localizer/localizer_core.hpp"
+
+namespace sloc::detail {
+
+// Bound memory retained across foreground scans and the worker snapshot.
+// Use the same spatial limits in scheduling, matching and final confirmation.
+inline constexpr std::size_t kMinColdViews = 4;
+inline constexpr std::size_t kMaxColdViews = 20;
+inline constexpr double kColdBaselineM = 1.25;
+inline constexpr double kColdGridStepM = .25;
+
+inline bool supports_cold_scan(const Scan& scan) {
+  return scan.points.size() >= 512 && scan.points.size() <= 4096;
+}
+
+// Returns zero when the coarse search would exceed the map budget.
+int cold_search_stride(const OccupancyGrid& grid);
+
+struct ColdView {
+  Pose2 odom;
+  std::shared_ptr<const Scan> scan;
+};
+using ColdViews = std::vector<ColdView>;
+
+// Positions in the query are arbitrary odometry coordinates. The matcher
+// returns a pose in the map at the time of the last view.
+struct ColdQuery {
+  ColdViews views;
+  double margin{.08};
+};
+
+// Check the entire free portion of each beam before a single-frame cold fix.
+bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& scan);
+
+GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, double budget_ms);
+
+struct ColdStartStep {
+  // Disabled preserves the ordinary search (e.g. sparse scans, huge maps).
+  // Collecting still permits a strong single-frame fix. Searching owns the
+  // worker. Confirming supplies a prior, never a direct tracking lock.
+  enum Phase { kDisabled, kCollecting, kSearching, kConfirming };
+  Phase phase{kDisabled};
+  Pose2 prior{};
+};
+
+// Accessed only under the pipeline state lock. Worker snapshots share immutable
+// scans. A result is usable only while its last view belongs to this window.
+class ColdStartRecovery {
+ public:
+  ColdStartStep update(const Scan& scan, const Pose2& odom, const CoreConfig& cfg, double stamp,
+                       const std::shared_ptr<const MapField>& field, AsyncGlobalWorker& worker,
+                       double base_budget_ms, int& timeout_streak);
+  void reset();
+  // No budget means that a fresh multi-view query is waiting for this slot.
+  std::optional<double> single_frame_budget(double stamp, double budget_ms) const;
+
+ private:
+  void record_view(const Scan& scan, const Pose2& odom, double stamp);
+  void consume(const GlobalWorkerResult& reply, double base_budget_ms, int& timeout_streak);
+
+  ColdViews views_;
+  std::weak_ptr<const Scan> submitted_;
+  Pose2 previous_;
+  double previous_stamp_{-1e18};
+  double last_view_stamp_{-1e18};
+  bool ready_{false};
+  bool waiting_{false};
+  bool active_{false};
+  std::weak_ptr<const MapField> field_;
+  struct Seed {
+    Pose2 pose;
+    Pose2 odom;
+    std::weak_ptr<const Scan> view;
+    bool verified;
+  };
+  std::optional<Seed> seed_;
+};
+}  // namespace sloc::detail

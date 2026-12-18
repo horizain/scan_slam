@@ -374,16 +374,18 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
         }
       }
     };
-  // 仅用于全局兜底的缓存重建不应推迟局部回环。冻结和特征提取仍须无条件执行。
-  std::vector<const PendingSubmapBuild *> global_reloads;
+  // Plain cache misses are demand-loaded. A candidate beyond the local
+  // evaluation budget may still be needed for the global pass. Freeze and
+  // feature extraction jobs must complete even if no search uses the field.
+  std::vector<const PendingSubmapBuild *> reloads;
   for (const auto & pb : job.pending_submap_builds) {
     const auto cand = std::find_if(
       resolved_candidates.begin(), resolved_candidates.end(),
       [&](const LoopCandidateSnapshot & c) {return c.submap_id == pb.submap_id;});
-    if (cand != resolved_candidates.end() && !cand->local_window_eligible &&
+    if (cand != resolved_candidates.end() &&
       !pb.compress_on_build && !pb.build_bev_features && !pb.build_intensity_features)
     {
-      global_reloads.push_back(&pb);
+      reloads.push_back(&pb);
     } else {
       build_field(pb);
     }
@@ -407,11 +409,23 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     double best_quality = -1.0;
     LoopWorkerResult best_local;
     for (const auto & cand : resolved_candidates) {
-      if (!cand.local_window_eligible || !cand.field || !cand.field->valid()) {
-        continue;
-      }
       if (evaluated >= max_eval) {
         break;
+      }
+      if (!cand.local_window_eligible) {
+        continue;
+      }
+      if (!cand.field || !cand.field->valid()) {
+        const auto it = std::find_if(
+          reloads.begin(), reloads.end(),
+          [&](const auto * pb) {return pb->submap_id == cand.submap_id;});
+        if (it != reloads.end()) {
+          build_field(**it);
+          reloads.erase(it);
+        }
+        if (!cand.field || !cand.field->valid()) {
+          continue;
+        }
       }
       ++evaluated;
       local_evaluated_ids.push_back(cand.submap_id);
@@ -452,6 +466,8 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       res = std::move(saved);
     }
     if (best_local.found) {
+      // The winner may have been evaluated before a later cache miss.
+      best_local.built_fields = std::move(res.built_fields);
       res = std::move(best_local);
     }
   }
@@ -467,7 +483,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
   }
 
   if (!res.found && global_obs_ok && job.allow_global_fallback) {
-    for (const auto * pb : global_reloads) {
+    for (const auto * pb : reloads) {
       build_field(*pb);
     }
   }
@@ -746,6 +762,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
+  res.local_evaluated_ids = std::move(local_evaluated_ids);
   runAsyncGraphOpt(job, external_graph, &res);
 
   const auto t1 = std::chrono::steady_clock::now();
@@ -764,7 +781,7 @@ void AsyncLoopWorker::enqueue_submap_build(PendingSubmapBuild build_job)
   job_cv_.notify_one();
 }
 
-std::uint64_t AsyncLoopWorker::submit(LoopJob job)
+std::uint64_t AsyncLoopWorker::submit(LoopJob job, std::vector<PendingSubmapBuild> freezes)
 {
   std::uint64_t id = 0;
   {
@@ -783,6 +800,12 @@ std::uint64_t AsyncLoopWorker::submit(LoopJob job)
     id = next_id_++;
     job.request_id = id;
     job.epoch = epoch_;
+    // Do not make a loop wait behind the expensive freeze from its own
+    // scan. If older builds are queued, retain the normal fair alternation.
+    loop_before_builds_ = pending_builds_.empty();
+    for (auto & freeze : freezes) {
+      pending_builds_.push_back(std::move(freeze));
+    }
     pending_job_ = std::move(job);
     has_pending_ = true;
     busy_.store(true, std::memory_order_release);
@@ -859,7 +882,8 @@ void AsyncLoopWorker::worker_loop()
         reset_worker_graph = true;
         worker_graph_reset_pending_ = false;
       }
-      const bool take_loop = has_pending_ && (pending_builds_.empty() || prefer_loop_next);
+      const bool take_loop = has_pending_ &&
+        (pending_builds_.empty() || loop_before_builds_ || prefer_loop_next);
       if (!take_loop && !pending_builds_.empty()) {
         build_item = std::move(pending_builds_.front());
         pending_builds_.pop_front();

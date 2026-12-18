@@ -2146,6 +2146,54 @@ TEST(MapperCoreTest, RefinedLocalLoopStaysInsideOriginalSearchWindow)
   EXPECT_FALSE(accepted.used_global_fallback);
 }
 
+TEST(MapperCoreTest, EvaluatedCacheHitsSurviveRebuildUnderFieldLimit)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(2029);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  MapperConfig cfg;
+  cfg.enable_loop_closure = true;
+  cfg.async_loop_closure = true;
+  cfg.submap_num_scans = 6;
+  cfg.keyframe_dist_m = 0.15;
+
+  cfg.max_cached_loop_fields = 2;
+  MapperCore mapper(cfg);
+  Pose2 gt(4.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 30 && mapper.numFinishedSubmaps() < 3; ++i) {
+    if (i > 0) {
+      gt = gt * Pose2(0.22, 0.0, 0.0);
+      odom = odom * Pose2(0.22, 0.0, 0.0);
+    }
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, gt, scfg, rng), odom);
+  }
+  const auto builds = mapper.takePendingSubmapBuilds();
+  ASSERT_GE(builds.size(), 3u);
+  std::vector<std::weak_ptr<MapField>> fields;
+  for (int i = 0; i < 3; ++i) {
+    LoopWorkerResult result;
+    auto field = std::make_shared<MapField>();
+    ASSERT_TRUE(field->build(wh, 0.20));
+    fields.emplace_back(field);
+    if (i == 2) {
+      // Reuse the oldest field before rebuilding the missing candidate.
+      result.local_evaluated_ids = {builds[0].submap_id, builds[2].submap_id};
+    }
+    result.built_fields.emplace_back(builds[i].submap_id, std::move(field));
+    (void)mapper.applyAsyncLoopResults({result});
+  }
+  EXPECT_EQ(mapper.numCachedLoopFields(), 2u);
+  EXPECT_FALSE(fields[0].expired());
+  EXPECT_TRUE(fields[1].expired());
+  EXPECT_FALSE(fields[2].expired());
+}
+
 TEST(MapperCoreTest, LocalLoopSkipsUnusedGlobalReloadButStillFreezesSubmaps)
 {
   const auto world = sim::make_warehouse(0.05);
@@ -2186,7 +2234,31 @@ TEST(MapperCoreTest, LocalLoopSkipsUnusedGlobalReloadButStillFreezesSubmaps)
   ASSERT_TRUE(hit.found);
   EXPECT_EQ(hit.matched_submap_id, 1);
   EXPECT_TRUE(hit.built_fields.empty());
+  EXPECT_EQ(hit.local_evaluated_ids, (std::vector<int>{1}));
 
+  // This field is local, but outside the budget. Keep it available for
+  // fallback without rebuilding it on a successful local match.
+  job.max_local_candidates_eval = 1;
+  job.candidates.back().local_window_eligible = true;
+  const auto limited = run();
+  ASSERT_TRUE(limited.found);
+  EXPECT_TRUE(limited.built_fields.empty());
+  EXPECT_EQ(limited.local_evaluated_ids, (std::vector<int>{1}));
+  job.max_local_candidates_eval = 2;
+  const auto both = run();
+  ASSERT_TRUE(both.found);
+  EXPECT_EQ(both.local_evaluated_ids, (std::vector<int>{1, 2}));
+  ASSERT_EQ(both.built_fields.size(), 1u);
+  EXPECT_EQ(both.built_fields.front().first, 2);
+
+  job.max_local_candidates_eval = 1;
+  job.min_score = 1.1;
+  const auto miss = run();
+  EXPECT_EQ(miss.local_evaluated_ids, (std::vector<int>{1}));
+  ASSERT_EQ(miss.built_fields.size(), 1u);
+  EXPECT_EQ(miss.built_fields.front().first, 2);
+  job.min_score = LoopJob{}.min_score;
+  job.candidates.back().local_window_eligible = false;
   job.pending_submap_builds.front().compress_on_build = true;
   const auto freeze = run();
   ASSERT_TRUE(freeze.found);

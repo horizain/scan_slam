@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +32,25 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
 constexpr std::size_t kStride = 133;
+
+// Spread independent starts over the route, sample the repetitive section
+// more densely and split into four bounded, individually replayable batches.
+std::vector<std::size_t> sweep_batch(std::size_t batch) {
+  std::set<std::size_t> starts;
+  for (std::size_t i = 0; i + kStride <= 6671; i += kStride)
+    starts.insert(i);
+  for (std::size_t i = 13; i + kStride <= 6671; i += 59)
+    starts.insert(i);
+  for (std::size_t i = 3331; i < 4801; i += 41)
+    starts.insert(i);
+  for (std::size_t i = 3705; i < 4655; i += 12)
+    starts.insert(i);
+  std::vector<std::size_t> ids(starts.begin(), starts.end());
+  std::rotate(ids.begin(), std::lower_bound(ids.begin(), ids.end(), 4123), ids.end());
+  const auto size = (ids.size() + 3) / 4;
+  const auto begin = std::min(batch * size, ids.size());
+  return {ids.begin() + begin, ids.begin() + std::min(begin + size, ids.size())};
+}
 
 double ms(Time from, Time to) {
   return std::chrono::duration<double, std::milli>(to - from).count();
@@ -68,11 +88,12 @@ sloc::PipelineConfig config() {
 }
 
 bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_t first,
-            std::size_t end, bool keep_latest = false) {
+            std::size_t end, bool keep_latest = false, bool rebase = false) {
   sloc::LocalizerPipeline pipe(config());
   if (!pipe.load_map_yaml(map, false))
     return false;
   const double t0 = data.scans[first].stamp_s;
+  const auto start_from_odom = data.scans[first].odom_pose.inverse();
   std::size_t im = 0;
   while (first != 0 && im < data.imus.size() && data.imus[im].stamp_s < t0)
     ++im;
@@ -115,8 +136,11 @@ bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_
     if ((i - first) % kStride == 0 && i + kStride / 2 < end) {
       req = pipe.request_global(true, t) ? 1 : -1;
     }
-    pipe.push_odom(t, s.odom_pose);
-    const auto out = pipe.process_scan_with_odom(t, s.scan, true, s.odom_pose);
+    // Only relative motion is observable after an independent cold start.
+    // The original wheel coordinates stay in the CSV for the physical checks.
+    const auto odom = rebase ? start_from_odom * s.odom_pose : s.odom_pose;
+    pipe.push_odom(t, odom);
+    const auto out = pipe.process_scan_with_odom(t, s.scan, true, odom);
     const auto finish = Clock::now();
     const auto d = pipe.diagnostics_snapshot(&out);
     const auto& ref = data.mapper_results[i].pose;
@@ -140,8 +164,11 @@ bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_
 
 int main(int argc, char** argv) {
   const std::string mode = argc == 4 ? argv[3] : "";
-  if (mode != "full" && mode != "cold" && mode != "hard") {
-    std::cerr << "Usage: rk_relocalization_replay merged.slocraw map.yaml full|cold|hard\n";
+  const bool sweep =
+      mode.size() == 6 && mode.compare(0, 5, "sweep") == 0 && mode[5] >= '0' && mode[5] <= '3';
+  if (mode != "full" && mode != "cold" && mode != "hard" && mode != "shifted" && !sweep) {
+    std::cerr << "Usage: rk_relocalization_replay merged.slocraw map.yaml "
+                 "full|cold|hard|shifted|sweep[0-3]\n";
     return 1;
   }
   std::cerr << sloc::version_banner() << "\n";
@@ -171,10 +198,27 @@ int main(int argc, char** argv) {
       << "idx,t,req,state,ok,x,y,yaw,rx,ry,ryaw,d,a,score,inlier,start_lag_ms,scan_ms,"
          "end_lag_ms,next_ms,global_cpu_ms,busy,completed,drops,lost_timeout,npts,ox,oy,oyaw,gyro\n"
       << std::fixed << std::setprecision(6);
+  if (sweep) {
+    for (const auto first : sweep_batch(mode[5] - '0')) {
+      if (!replay(data, argv[2], first, first + kStride)) {
+        return 4;
+      }
+    }
+    return 0;
+  }
   if (mode == "hard")
     return replay(data, argv[2], 3325, 4921, true) ? 0 : 4;
   if (mode == "full")
     return replay(data, argv[2], 0, n) ? 0 : 4;
+  if (mode == "shifted") {
+    for (std::size_t first : {1330, 3857, 3927, 3990, 4005, 4069, 4123, 4192, 4233, 4256, 4274,
+                              4315, 4333, 4356, 4389, 4438, 4479}) {
+      if (!replay(data, argv[2], first, first + kStride, false, true)) {
+        return 4;
+      }
+    }
+    return 0;
+  }
   for (std::size_t first : {1330, 3458, 3591, 3857, 3990, 4123, 4389, 4655, 4788}) {
     if (!replay(data, argv[2], first, first + kStride))
       return 4;
