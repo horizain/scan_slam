@@ -693,6 +693,9 @@ void LocalizerPipeline::finalize_scan_telemetry_locked(
     }
   }
   if (out.state == LocState::TRACKING && out.accepted) {
+    if (out.diag.local_recovery && global_worker_) {
+      global_worker_->invalidate();
+    }
     retry_gate_.reset();
   }
   calib_monitor_.update(out.pose, odom_at_scan,
@@ -808,6 +811,9 @@ bool LocalizerPipeline::nomotion_update(double stamp_s, CoreOutput& out, double*
     *scan_ms_out = scan_ms;
   }
   if (out.state == LocState::TRACKING && out.accepted) {
+    if (out.diag.local_recovery && global_worker_) {
+      global_worker_->invalidate();
+    }
     retry_gate_.reset();
     if (last_reported_state_ == LocState::GLOBAL || last_reported_state_ == LocState::LOST ||
         last_reported_state_ == LocState::UNINIT) {

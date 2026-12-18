@@ -34,6 +34,8 @@ FIXTURE = {
 COLD = (1330, 3458, 3591, 3857, 3990, 4123, 4389, 4655, 4788)
 STRIDE = 133
 COUNT = 6671
+HARD = range(3325, 4921)
+CORRIDOR = (3990, 4123, 4256, 4389)
 REQUESTS = tuple(range(0, COUNT - STRIDE // 2, STRIDE))
 
 
@@ -61,11 +63,51 @@ def check_pose(row, before):
         raise ValueError(f"Position disagreement at {row['idx']}")
 
 
-def measure(rows, cold):
+def tracking(row):
+    return row['ok'] == 1 and row['state'] == 'T'
+
+
+def longest_gap(rows):
+    """Measure uninterrupted gaps across requests, including both ends of the trace."""
+    start = None
+    longest = 0
+    for row in rows:
+        if not tracking(row) and start is None:
+            start = row['t']
+        if start is not None:
+            longest = max(longest, row['t'] - start)
+            if tracking(row):
+                start = None
+    return longest
+
+
+def check_corridor(row, previous):
+    """Check both wheel drift and changes of map-to-odom between accepted poses."""
+    if (math.hypot(row['x'] - row['ox'], row['y'] - row['oy']) > 2 or
+            angle(row['yaw'] - row['oyaw']) > 0.25):
+        raise ValueError(f"Corridor offset at {row['idx']}")
+    if previous is None:
+        return
+    theta = previous['yaw'] - previous['oyaw']
+    c, s = math.cos(theta), math.sin(theta)
+    dx, dy = row['ox'] - previous['ox'], row['oy'] - previous['oy']
+    x = previous['x'] + c * dx - s * dy
+    y = previous['y'] + s * dx + c * dy
+    turn = row['yaw'] - previous['yaw']
+    if (math.hypot(row['x'] - x, row['y'] - y) > 1 or
+            angle(turn - row['oyaw'] + previous['oyaw']) > 0.2 or
+            angle(turn - row['gyro'] + previous['gyro']) > 0.2):
+        raise ValueError(f"Corridor discontinuity at {row['idx']}")
+
+
+def measure(rows, cold, hard=False):
     """Count every scheduled request, including denied and unresolved requests."""
     starts = COLD if cold else REQUESTS
     expected = ([i for j in starts for i in range(j, j + STRIDE)] if cold
                 else list(range(COUNT)))
+    if hard:
+        starts = range(HARD.start, HARD.stop, STRIDE)
+        expected = list(HARD)
     if [r['idx'] for r in rows] != expected:
         raise ValueError('Missing, duplicate or out-of-order frames')
     if [r['idx'] for r in rows if r['req']] != list(starts):
@@ -75,20 +117,39 @@ def measure(rows, cold):
             raise ValueError('Nonfinite output')
     windows = {r['idx']: i for i, r in enumerate(rows) if r['req']}
     latencies, aligned, missed = [], [], []
+    stable = []
+    previous = None
     for i, start in enumerate(starts):
         pos = windows[start]
         end = windows[starts[i + 1]] if i + 1 < len(starts) else len(rows)
         origin = rows[pos]
         before = rows[pos - 1] if pos and not cold else origin
-        locked = [r for r in rows[pos:end] if r['ok'] == 1 and r['state'] == 'T']
-        for row in locked:
+        locked = []
+        streak = 0
+        confirmed = None
+        for row in rows[pos:end]:
+            if not tracking(row):
+                streak = 0
+                continue
             check_pose(row, before)
+            if not cold and CORRIDOR[0] <= start <= CORRIDOR[-1] + STRIDE:
+                check_corridor(row, previous)
+            previous = row
+            locked.append(row)
+            streak += 1
+            if streak == 3 and confirmed is None:
+                confirmed = row
+        if not cold and start in CORRIDOR and (origin['req'] != 1 or confirmed is None):
+            raise ValueError(f'No sustained recovery at {start}')
         if origin['req'] != 1 or not locked:
             missed.append(start)
             continue
         lock = locked[0]
         latency = (lock['t'] - origin['t']) * 1000 + lock['end_lag_ms'] - origin['start_lag_ms']
         latencies.append(latency)
+        if confirmed is not None:
+            stable.append((confirmed['t'] - origin['t']) * 1000 +
+                          confirmed['end_lag_ms'] - origin['start_lag_ms'])
         if lock['d'] < 0.30 and lock['a'] < 0.20:
             aligned.append(latency)
     if not aligned:
@@ -101,6 +162,9 @@ def measure(rows, cold):
 
     return {
         'recovered': len(latencies),
+        'stable': len(stable),
+        'stable_p95_ms': q(stable)[94] if stable else None,
+        'longest_gap_s': None if cold else longest_gap(rows),
         'aligned': len(aligned),
         'missed': missed,
         'p95_ms': q(latencies)[94],
@@ -144,6 +208,44 @@ class TestReplayChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Reversed'):
             measure(rows, cold=True)
 
+    def test_corridor_requires_consecutive_frames_and_valid_request(self):
+        rows = [
+            {
+                'idx': i, 'req': int(i % STRIDE == 0), 'state': 'T', 'ok': 1, 't': i / 10,
+                'a': 0, 'd': 0, 'x': 0, 'y': 0, 'ox': 0, 'oy': 0, 'yaw': 0, 'gyro': 0,
+                'oyaw': 0, 'start_lag_ms': 0, 'end_lag_ms': 15, 'scan_ms': 15, 'next_ms': 100,
+            }
+            for i in HARD
+        ]
+        stats = measure(rows, cold=False, hard=True)
+        self.assertEqual(stats['stable'], 12)
+        self.assertAlmostEqual(stats['stable_p95_ms'], 215)
+        for start in CORRIDOR:
+            j = start - HARD.start
+            rows[j]['req'] = -1
+            with self.assertRaisesRegex(ValueError, str(start)):
+                measure(rows, cold=False, hard=True)
+            rows[j]['req'] = 1
+            for r in rows[j:j + STRIDE]:
+                r['ok'] = int(r['idx'] % 3 != 0)
+            with self.assertRaisesRegex(ValueError, str(start)):
+                measure(rows, cold=False, hard=True)
+            for r in rows[j:j + STRIDE]:
+                r['ok'] = 1
+        rows[j + 10]['x'] = 1.5
+        with self.assertRaisesRegex(ValueError, 'discontinuity'):
+            measure(rows, cold=False, hard=True)
+        rows[j + 10]['x'] = 3
+        with self.assertRaisesRegex(ValueError, 'offset'):
+            measure(rows, cold=False, hard=True)
+
+    def test_gap_includes_unresolved_tail_and_crosses_requests(self):
+        rows = [{'t': t, 'state': 'T', 'ok': int(t in (2, 7)), 'req': int(t == 5)}
+                for t in range(15)]
+        self.assertEqual(longest_gap(rows[:3]), 2)
+        self.assertEqual(longest_gap(rows[:8]), 4)
+        self.assertEqual(longest_gap(rows), 6)
+
 
 @unittest.skipUnless(os.getenv('SCAN_SLAM_RK_REPLAY_DIR'), 'External RK recording not configured')
 class TestRecording(unittest.TestCase):
@@ -158,18 +260,23 @@ class TestRecording(unittest.TestCase):
             self.assertEqual(sha.hexdigest(), expected, name)
         exe = os.getenv('SCAN_SLAM_RK_REPLAY_BIN', 'build/rk_relocalization_replay')
         with tempfile.TemporaryDirectory() as tmp:
-            for mode in ('cold', 'full'):
+            for mode in ('hard', 'cold', 'full'):
                 path = Path(tmp) / (mode + '.csv')
                 with path.open('w', encoding='utf-8') as stream:
                     subprocess.run([exe, root / 'merged.slocraw', root / 'map.yaml', mode],
                                    stdout=stream, check=True, timeout=900)
-                stats = measure(read_trace(path), cold=mode == 'cold')
+                stats = measure(read_trace(path), cold=mode == 'cold', hard=mode == 'hard')
                 print(mode, stats)
                 if mode == 'cold':
                     self.assertGreaterEqual(stats['recovered'], 4)
                     continue
+                self.assertLess(stats['longest_gap_s'], 58.55)
+                if mode == 'hard':
+                    self.assertEqual(stats['stable'], len(HARD) // STRIDE)
+                    self.assertLess(stats['p95_ms'], 8640)
+                    continue
                 self.assertGreaterEqual(stats['aligned'], 33)
-                self.assertGreaterEqual(stats['recovered'], 43)
+                self.assertGreaterEqual(stats['stable'], 46)
                 self.assertTrue({3591, 3857, 6118}.isdisjoint(stats['missed']))
                 self.assertLess(stats['p95_ms'], 10577)
                 self.assertLess(stats['aligned_p95_ms'], 6808)

@@ -155,7 +155,7 @@ public:
   void set_options(const CoreConfig & cfg);     // 热更新（fine mode 等）
 
   // 请求进入全局重定位：
-  // - 无 map/matcher 或已处于 GLOBAL 时返回 false
+  // - 无 map/matcher 或重复请求时返回 false。手动请求可接管一次自动恢复
   // - manual=true 允许跨区重定位；manual=false 为自动异常恢复（启用连续性保护）
   bool request_global(bool manual = true);
 
@@ -358,6 +358,19 @@ private:
   bool manual_global_{false};
   bool has_mahal_soft_cand_{false};
   Pose2 mahal_soft_cand_pose_{};
+
+  struct LocalRecovery
+  {
+    Pose2 pose;
+    Pose2 odom;
+    int count{0};
+    int warmup{0};
+    bool rejected{false};
+  };
+  LocalRecovery local_recovery_;
+  // Distance since observed tracking. Requests must not renew a stale anchor.
+  double unverified_travel_m_{-1.0};
+  bool try_local_recovery(const Scan & scan, CoreOutput & out);
 
   struct RecoveryView
   {

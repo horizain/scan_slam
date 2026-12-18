@@ -68,7 +68,7 @@ sloc::PipelineConfig config() {
 }
 
 bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_t first,
-            std::size_t end) {
+            std::size_t end, bool keep_latest = false) {
   sloc::LocalizerPipeline pipe(config());
   if (!pipe.load_map_yaml(map, false))
     return false;
@@ -107,6 +107,10 @@ bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_
     }
     std::this_thread::sleep_until(due);
     const auto begin = Clock::now();
+    if (keep_latest && i + 1 < end && begin >= due_at(data.scans[i + 1].stamp_s)) {
+      std::cerr << "Missed input frame " << i << '\n';
+      return false;
+    }
     int req = 0;
     if ((i - first) % kStride == 0 && i + kStride / 2 < end) {
       req = pipe.request_global(true, t) ? 1 : -1;
@@ -135,8 +139,9 @@ bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 4 || (std::string(argv[3]) != "full" && std::string(argv[3]) != "cold")) {
-    std::cerr << "Usage: rk_relocalization_replay merged.slocraw map.yaml full|cold\n";
+  const std::string mode = argc == 4 ? argv[3] : "";
+  if (mode != "full" && mode != "cold" && mode != "hard") {
+    std::cerr << "Usage: rk_relocalization_replay merged.slocraw map.yaml full|cold|hard\n";
     return 1;
   }
   std::cerr << sloc::version_banner() << "\n";
@@ -166,7 +171,9 @@ int main(int argc, char** argv) {
       << "idx,t,req,state,ok,x,y,yaw,rx,ry,ryaw,d,a,score,inlier,start_lag_ms,scan_ms,"
          "end_lag_ms,next_ms,global_cpu_ms,busy,completed,drops,lost_timeout,npts,ox,oy,oyaw,gyro\n"
       << std::fixed << std::setprecision(6);
-  if (std::string(argv[3]) == "full")
+  if (mode == "hard")
+    return replay(data, argv[2], 3325, 4921, true) ? 0 : 4;
+  if (mode == "full")
     return replay(data, argv[2], 0, n) ? 0 : 4;
   for (std::size_t first : {1330, 3458, 3591, 3857, 3990, 4123, 4389, 4655, 4788}) {
     if (!replay(data, argv[2], first, first + kStride))

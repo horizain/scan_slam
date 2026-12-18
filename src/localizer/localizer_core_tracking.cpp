@@ -282,6 +282,22 @@ bool LocalizerCore::try_ieskf_fast_path(
     ++ieskf_direct_frames_;
     return true;
   }
+  // A dense, occluded scan can explain the prior even when the raw ratio
+  // would send it to a different peak in the correlative search.
+  if (has_odom_ && cfg_.use_visibility_check && out_res.match.valid && out_res.converged &&
+    out_res.match.inlier_ratio >= 0.35 && scan.points.size() >= 160)
+  {
+    const auto & mr = out_res.match;
+    const auto obs = detail::evaluate_observation(
+      *field_, mr.pose, scan, mr.score, mr.inlier_ratio, opt.inlier_gate, true);
+    if (obs.wall_visibility >= cfg_.min_wall_visibility &&
+      obs.static_score >= std::max(cfg_.min_score, cfg_.ieskf_fallback_min_score) &&
+      obs.static_inlier >= std::max(cfg_.min_inlier_ratio, cfg_.ieskf_fallback_min_inlier))
+    {
+      ++ieskf_direct_frames_;
+      return true;
+    }
+  }
   ++ieskf_fallback_frames_;
   return false;
 }
