@@ -202,6 +202,10 @@ std::shared_ptr<Matcher> make_matcher(const std::string& name, const OccupancyGr
 class MapBevIndex {
  public:
   void build(const MapField& field, double anchor_step_m = 2.0);
+  // 超时丢弃部分索引，防止缺失的竞争峰被误判为唯一峰。
+  bool buildWithin(const MapField& field, double anchor_step_m, double max_time_ms);
+  static bool eligible(const Scan& scan, int beams_subsample, int top_k, double max_time_ms);
+  static constexpr double kBudgetFraction = 0.30;
   bool empty() const {
     return anchors_.empty();
   }

@@ -92,19 +92,19 @@ void ResourceGovernor::apply_pool_configs(int bg_cpu_max_pct) {
   rt.cpus = topo_.cores_for_role(WorkloadRole::kRealtime);
   rt.cpu_weight = 1000;
   rt.cpu_max_pct = 0;  // 关键实时链路绝不硬限流
-  cgroup_.configure_pool(WorkloadRole::kRealtime, rt);
+  pool_ready_[WorkloadRole::kRealtime] = cgroup_.configure_pool(WorkloadRole::kRealtime, rt);
 
   PoolLimits nav;
   nav.cpus = topo_.cores_for_role(WorkloadRole::kNavigation);
   nav.cpu_weight = 300;
   nav.cpu_max_pct = 0;
-  cgroup_.configure_pool(WorkloadRole::kNavigation, nav);
+  pool_ready_[WorkloadRole::kNavigation] = cgroup_.configure_pool(WorkloadRole::kNavigation, nav);
 
   PoolLimits bg;
   bg.cpus = topo_.cores_for_role(WorkloadRole::kBackground);
   bg.cpu_weight = 50;
   bg.cpu_max_pct = bg_cpu_max_pct;
-  cgroup_.configure_pool(WorkloadRole::kBackground, bg);
+  pool_ready_[WorkloadRole::kBackground] = cgroup_.configure_pool(WorkloadRole::kBackground, bg);
 }
 
 const ThreadRule* ResourceGovernor::match_rule(const std::string& proc_comm,
@@ -142,6 +142,7 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms) {
   }
 
   std::size_t managed = 0;
+  std::size_t in_pool = 0;
   std::unordered_set<int> alive_tids;
   for (const auto& proc : snap.processes) {
     for (const auto& th : proc.threads) {
@@ -152,11 +153,19 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms) {
       ++managed;
       alive_tids.insert(th.tid);
       // 仅对新发现或角色变更的线程执行一次绑核，绝不每周期重复迁核打穿缓存
+      const bool ready = pool_ready_[rule->role];
       auto it = pinned_tids_.find(th.tid);
-      if (it == pinned_tids_.end() || it->second != rule->role) {
+      if (it == pinned_tids_.end() || it->second.role != rule->role) {
         const auto cpus = topo_.cores_for_role(rule->role);
-        cgroup_.apply_thread(th.tid, rule->role, cpus, rule->nice_value);
-        pinned_tids_[th.tid] = rule->role;
+        const auto rep = cgroup_.apply_thread(th.tid, rule->role, cpus, rule->nice_value, ready);
+        it =
+            pinned_tids_.insert_or_assign(th.tid, ThreadBinding{rule->role, rep.cgroup_used}).first;
+      } else if (ready && !it->second.in_pool) {
+        // 仅重试入池，避免周期性重绑 CPU 和重设 nice。
+        it->second.in_pool = cgroup_.apply_thread(th.tid, rule->role, {}, 0).cgroup_used;
+      }
+      if (ready && it->second.in_pool) {
+        ++in_pool;
       }
     }
   }
@@ -289,7 +298,7 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms) {
   st.temp_valid = snap.temp_valid;
   st.bg_cpu_max_pct = dec.bg_cpu_max_pct;
   st.shed_level = dec.shed_level;
-  st.cgroup_active = cgroup_.cgroup_available();
+  st.cgroup_active = managed > 0 && in_pool == managed;
   st.managed_threads = managed;
   st.health = snap.health;
   st.core_audit = std::move(core_audit);

@@ -45,7 +45,7 @@ class CgroupController {
 
   // 将指定线程归入角色池（优先 cgroup v2，无权限时回退 sched_setaffinity + setpriority）
   ApplyReport apply_thread(int tid, WorkloadRole role, const std::vector<int>& fallback_cpus,
-                           int nice_val);
+                           int nice_val, bool pool_ready = true);
 
   bool cgroup_available() const {
     return cgroup_writable_;
@@ -57,8 +57,6 @@ class CgroupController {
  private:
   std::string pool_dir(WorkloadRole role) const;
   bool write_text(const std::string& path, const std::string& val) const;
-  void enable_subtree_controllers() const;
-  bool ensure_thread_domain(int tid) const;
 
   std::string root_;
   bool dry_run_{false};

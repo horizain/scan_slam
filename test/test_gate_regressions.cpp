@@ -14,6 +14,11 @@
 
 #include <gtest/gtest.h>
 
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -767,6 +772,164 @@ TEST(GateRegressionTest, CgroupControllerEnablesSubtreeAfterThreadedAndCleansPid
   std::string ctrl_val;
   std::getline(ifs_ctrl, ctrl_val);
   EXPECT_EQ(ctrl_val, "+cpuset");
+}
+
+TEST(GateRegressionTest, SparseScansMustKeepGlobalCompetitorsDuringRotation) {
+  for (int id : {17, 161}) {
+    SCOPED_TRACE(id);
+    const auto grid = id == 17 ? sloc::sim::make_warehouse() : sloc::sim::make_twin_rooms();
+    std::mt19937 poses(165);
+    const auto gt = sloc::sim::random_free_poses(grid, 350, poses, 0.6).at(id);
+    sloc::sim::ScanSimConfig sim;
+    sim.beams = 90;
+    sim.noise_std = 0.01;
+    sloc::PipelineConfig cfg;
+    cfg.enable_resource_governor = false;
+    // Explicitly remove wall-clock jitter from this geometry regression (including sanitizer runs).
+    cfg.global_worker.max_time_ms = 0.0;
+    LocalizerPipeline pipeline(cfg);
+    ASSERT_TRUE(pipeline.load_map(grid));
+    ASSERT_TRUE(pipeline.request_global(true, 1.0));
+    bool locked = false;
+    for (int i = 0; i < 25; ++i) {
+      const int step = std::max(0, i - 1);
+      const Pose2 odom(0, 0, -0.05 * step);
+      const Pose2 current = gt * odom;
+      std::mt19937 noise(5000 + id + step);
+      const auto scan = sloc::sim::make_scan(grid, current, sim, noise);
+      const double stamp = 1.0 + i * 0.1;
+      pipeline.push_odom(stamp, odom);
+      const auto result = pipeline.process_scan(stamp, scan);
+      if (result.accepted || result.state == LocState::TRACKING) {
+        EXPECT_LT(std::hypot(current.x - result.pose.x, current.y - result.pose.y), 0.30);
+        EXPECT_LT(std::abs(sloc::wrap_angle(current.theta - result.pose.theta)), 0.20);
+        locked = true;
+        break;
+      }
+      if (i == 0) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (pipeline.diagnostics_snapshot().worker_completed == 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_GT(pipeline.diagnostics_snapshot().worker_completed, 0u);
+      }
+    }
+    // Waiting for more evidence is acceptable in the warehouse. The twins are distinguishable.
+    if (id == 161) {
+      EXPECT_TRUE(locked);
+    }
+  }
+}
+
+TEST(GateRegressionTest, SingleLevelWindowReportsTimeoutAndStillSupportsUnlimitedSearch) {
+  const auto grid = sloc::sim::make_warehouse();
+  MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20, 65, 25, 1));
+  ASSERT_EQ(field.poolLevels(), 1);
+  std::mt19937 rng(808);
+  sloc::sim::ScanSimConfig sim;
+  sim.beams = 90;
+  const Pose2 gt(22, 16, 1.1);
+  const auto scan = sloc::sim::make_scan(grid, gt, sim, rng);
+  sloc::MatchOptions opt;
+  opt.window_lin = 0.25;
+  opt.window_ang = 0.2;
+  bool timed_out = false;
+  (void)sloc::windowed_correlative_bnb(field, gt, scan, opt, 0.0, 0.000001, &timed_out);
+  EXPECT_TRUE(timed_out);
+  const auto full = sloc::global_correlative(field, scan, 3, 0.05, 8, 0.000001);
+  EXPECT_TRUE(full.timed_out);
+  EXPECT_EQ(full.expanded_nodes, 0);
+  const auto result = sloc::windowed_correlative_bnb(field, gt, scan, opt, 0.0, 0.0, &timed_out);
+  EXPECT_FALSE(timed_out);
+  ASSERT_TRUE(result.valid);
+  EXPECT_LT(std::hypot(gt.x - result.pose.x, gt.y - result.pose.y), 0.15);
+}
+
+TEST(GateRegressionTest, TinyGlobalBudgetIsNotRaisedToTwentyFiveMilliseconds) {
+  const auto grid = sloc::sim::make_warehouse();
+  MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+  MapBevIndex index;
+  index.build(field);
+  std::mt19937 rng(808);
+  sloc::sim::ScanSimConfig sim;
+  sim.beams = 360;
+  const auto scan = sloc::sim::make_scan(grid, Pose2(22, 16, 1.1), sim, rng);
+  const auto result = sloc::global_relocalize_bev_first(field, index, scan, 3, 0.05, 8, 0.000001);
+  EXPECT_TRUE(result.timed_out);
+  EXPECT_FALSE(result.valid);
+}
+
+#if defined(__linux__)
+TEST(GateRegressionTest, FailedPoolAndThreadWritesLeaveParentAndSiblingsAlone) {
+  namespace fs = std::filesystem;
+  const auto tag = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path root = fs::temp_directory_path() / ("sloc_cg_fail_" + std::to_string(tag));
+  ASSERT_TRUE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root};
+  const auto read_line = [](const fs::path& file) {
+    std::ifstream in(file);
+    std::string line;
+    std::getline(in, line);
+    return line;
+  };
+  const auto subtree = root / "cgroup.subtree_control";
+  const auto procs = root / "cgroup.procs";
+  const auto type = root / "bg" / "cgroup.type";
+  const auto threads = root / "bg" / "cgroup.threads";
+  ASSERT_TRUE(fs::create_directories(type));  // EISDIR even when running as root.
+  sloc::gov::CgroupController cg(root.string(), false);
+  ASSERT_TRUE(cg.cgroup_available());
+  const std::string original = "cpu cpuset memory io pids";
+  std::ofstream(subtree) << original;
+  std::ofstream(procs) << "unchanged";
+  constexpr auto role = sloc::gov::WorkloadRole::kBackground;
+  EXPECT_FALSE(cg.configure_pool(role, {}));
+  EXPECT_EQ(read_line(subtree), original);
+
+  ASSERT_TRUE(fs::remove(type));
+  std::ofstream(type) << "domain";
+  ASSERT_TRUE(cg.configure_pool(role, {}));
+  ASSERT_TRUE(fs::create_directory(threads));
+  const auto report = cg.apply_thread(static_cast<int>(::getpid()), role, {}, 0);
+  EXPECT_FALSE(report.cgroup_used);
+  EXPECT_EQ(read_line(procs), "unchanged");
+  ASSERT_TRUE(fs::remove(threads));
+  std::ofstream(threads) << "untouched";
+  EXPECT_FALSE(cg.apply_thread(static_cast<int>(::getpid()), role, {}, 0, false).cgroup_used);
+  EXPECT_EQ(read_line(threads), "untouched");
+  EXPECT_TRUE(cg.apply_thread(static_cast<int>(::getpid()), role, {}, 0).cgroup_used);
+  EXPECT_EQ(read_line(threads), std::to_string(::getpid()));
+  EXPECT_EQ(read_line(procs), "unchanged");
+}
+#endif
+
+TEST(GateRegressionTest, BevEligibilityAndIndexBuildRespectBudgetAndFiniteSupport) {
+  sloc::Scan scan;
+  scan.points.assign(96u, sloc::Vec2(1.0, 0.0));
+  EXPECT_FALSE(MapBevIndex::eligible(scan, 3, 6, 60.0));
+  EXPECT_FALSE(MapBevIndex::eligible(scan, 3, 6, 66.0));
+  EXPECT_TRUE(MapBevIndex::eligible(scan, 3, 6, 67.0));
+  EXPECT_TRUE(MapBevIndex::eligible(scan, 3, 6, 0.0));
+  EXPECT_FALSE(MapBevIndex::eligible(scan, 3, 0, 250.0));
+  scan.points.back().x() = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(MapBevIndex::eligible(scan, 3, 6, 250.0));
+
+  MapField field;
+  ASSERT_TRUE(field.build(sloc::sim::make_warehouse(), 0.20));
+  MapBevIndex index;
+  ASSERT_TRUE(index.buildWithin(field, 2.0, 0.0));
+  EXPECT_FALSE(index.empty());
+  EXPECT_FALSE(index.buildWithin(field, 2.0, 0.000001));
+  EXPECT_TRUE(index.empty());
 }
 
 }  // namespace

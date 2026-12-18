@@ -80,15 +80,15 @@ if [[ $(id -u) -ne 0 ]]; then
   exit 1
 fi
 
-# Enable cpu, cpuset, memory subtree controllers at root (best-effort)
-for ctrl in cpu cpuset memory; do
+# Enable cpu and cpuset subtree controllers at root (best-effort)
+for ctrl in cpu cpuset; do
   if echo "${CONTROLLERS}" | grep -qw "${ctrl}"; then
     echo "+${ctrl}" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
   fi
 done
 
 mkdir -p "${CGROUP_ROOT}"
-for ctrl in cpu cpuset memory; do
+for ctrl in cpu cpuset; do
   echo "+${ctrl}" > "${CGROUP_ROOT}/cgroup.subtree_control" 2>/dev/null || true
 done
 
@@ -101,8 +101,8 @@ if [[ -n "${SERVICE_NAME}" ]]; then
   mkdir -p "${DROPIN_DIR}"
   cat <<'EOF' > "${DROPIN_DIR}/10-scan-slam-governor.conf"
 [Service]
-Delegate=cpu cpuset memory
+Delegate=cpu cpuset
 EOF
   systemctl daemon-reload 2>/dev/null || true
-  echo "[OK] Installed systemd Delegate=cpu cpuset memory drop-in for ${SERVICE_NAME}."
+  echo "[OK] Installed systemd Delegate=cpu cpuset drop-in for ${SERVICE_NAME}."
 fi
