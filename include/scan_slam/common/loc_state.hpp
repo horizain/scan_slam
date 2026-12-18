@@ -56,6 +56,7 @@ struct FrameDiagnostics
   bool gyro_bias_saturated{false};
   bool imu_scale_anomaly{false};
   bool global_timeout_lost{false};
+  bool local_recovery{false};
 };
 
 struct CoreOutput

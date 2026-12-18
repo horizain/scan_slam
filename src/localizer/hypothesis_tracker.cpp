@@ -651,6 +651,8 @@ bool LocalizerCore::try_promote_hypotheses(
   P4_(3, 3) = bias_var;
   state_ = LocState::TRACKING;
   manual_global_ = false;
+  unverified_travel_m_ = -1.0;
+  local_recovery_ = {};
   recovery_views_.clear();
   reject_streak_ = 0;
   global_fail_streak_ = 0;
@@ -966,6 +968,8 @@ void LocalizerCore::commit_global_tracking_lock(
   imu_consumed_ = true;
   state_ = LocState::TRACKING;
   manual_global_ = false;
+  unverified_travel_m_ = -1.0;
+  local_recovery_ = {};
   recovery_views_.clear();
   reject_streak_ = 0;
   global_fail_streak_ = 0;
@@ -1045,6 +1049,85 @@ void LocalizerCore::apply_global_timeout_if_needed(CoreOutput & out)
   }
 }
 
+bool LocalizerCore::try_local_recovery(const Scan & scan, CoreOutput & out)
+{
+  auto & track = local_recovery_;
+  // Give the global worker a head start. Automatic recovery must see a
+  // rejected global result before trying to continue the previous track.
+  constexpr double kMaxTravelM = 5.0;
+  if (!first_fix_ || !has_odom_ || !cfg_.use_visibility_check ||
+    unverified_travel_m_ < 0.0 || unverified_travel_m_ > kMaxTravelM ||
+    (!global_multi_fn_ && !builtin_global_enabled_) ||
+    has_external_anchor_ || !hypotheses_.empty() || scan.points.size() < 160)
+  {
+    track.count = 0;
+    return false;
+  }
+  if (!track.rejected && (!manual_global_ || track.warmup < 2)) {
+    if (manual_global_) {++track.warmup;}
+    return false;
+  }
+  auto opt = recovery_options(*matcher_, scan, cfg_.match_opt);
+  MatchResult mr;
+  ScanObservation obs;
+  const auto match = [&](double radius) {
+      mr = matcher_->match(*field_, last_pose_, scan, opt);
+      if (!mr.valid || !is_finite_pose(mr.pose) || !std::isfinite(mr.score) ||
+        !std::isfinite(mr.inlier_ratio) || !is_valid_spd_cov3(mr.covariance) ||
+        std::hypot(mr.pose.x - last_pose_.x, mr.pose.y - last_pose_.y) >
+        std::min(radius, cfg_.global_jump_min_dist) ||
+        std::abs(wrap_angle(mr.pose.theta - last_pose_.theta)) > 0.15)
+      {
+        return false;
+      }
+      obs = evaluate_observation(
+        *field_, mr.pose, scan, mr.score, mr.inlier_ratio,
+        cfg_.match_opt.inlier_gate, true);
+      return obs.wall_visibility >= cfg_.min_wall_visibility &&
+             obs.geom_inlier >= 0.35 && obs.static_inlier >= cfg_.min_inlier_ratio &&
+             obs.static_score >= cfg_.min_score;
+    };
+  if (!match(0.4)) {
+    // A second, bounded fit trims foreground returns before refining the walls.
+    opt.window_lin = 0.30;
+    opt.trim_dist = std::min(opt.trim_dist, 0.16);
+    opt.huber_delta = std::min(opt.huber_delta, 0.05);
+    if (!match(0.5)) {
+      track.count = 0;
+      return false;
+    }
+  }
+  // Compare against the first view, never a moving average that can slide
+  // along a wall. Replayed stationary scans cannot provide motion evidence.
+  const Pose2 motion = track.odom.inverse() * last_odom_;
+  const Pose2 predicted = track.pose * motion;
+  if (!track.count || std::hypot(predicted.x - mr.pose.x, predicted.y - mr.pose.y) > 0.12 ||
+    std::abs(wrap_angle(predicted.theta - mr.pose.theta)) > 0.06)
+  {
+    track.pose = mr.pose;
+    track.odom = last_odom_;
+    track.count = 1;
+    return false;
+  }
+  const int required = std::max({3, cfg_.recover_confirm_frames, cfg_.hyp_confirm_frames});
+  if (track.count < required) {++track.count;}
+  if (track.count < required ||
+    (std::hypot(motion.x, motion.y) < 0.05 && std::abs(motion.theta) < 0.05))
+  {
+    return false;
+  }
+  commit_global_tracking_lock(
+    mr.pose, mr.covariance, obs.static_score, obs.static_inlier, {}, out);
+  out.diag.local_recovery = true;
+  out.diag.raw_score = obs.geom_score;
+  out.diag.raw_inlier = obs.geom_inlier;
+  out.diag.wall_visibility = obs.wall_visibility;
+  out.diag.frontier_visibility = obs.frontier_visibility;
+  out.diag.short_ratio = obs.short_ratio;
+  out.diag.frontier_ratio = obs.frontier_ratio;
+  return true;
+}
+
 bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & out)
 {
   Pose2 delta{};
@@ -1056,10 +1139,20 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
     (cfg_.odom_jump_max_rot > 0.0 && std::abs(delta.theta) > cfg_.odom_jump_max_rot))
   {
     recovery_views_.clear();
+    local_recovery_ = {};
+    unverified_travel_m_ = -1.0;
+  } else if (unverified_travel_m_ >= 0.0) {
+    unverified_travel_m_ += std::hypot(delta.x, delta.y);
   }
   remember_recovery_view(active_scan);
   if (first_fix_) {
     last_pose_ = last_pose_ * delta;
+  }
+  const bool moved = std::hypot(delta.x, delta.y) > 1e-6 || std::abs(delta.theta) > 1e-6;
+  if (!moved) {
+    local_recovery_.count = 0;
+  } else if (try_local_recovery(active_scan, out)) {
+    return true;
   }
   if (!hypotheses_.empty()) {
     propagate_hypotheses(delta);
@@ -1159,6 +1252,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         const bool weak_jump = jump && has_odom_ && !has_external_anchor_ &&
           (uncertain || best.eff_score < 0.85 || best.inlier < 0.75);
         if (timed_out_ambiguous || unsupported || weak_jump || (!uncertain && below_min_floor)) {
+          local_recovery_.rejected = true;
           clear_hypotheses();
           if (has_odom_ && !first_fix_) {
             odom_at_last_scan_ = last_odom_;

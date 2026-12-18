@@ -2901,3 +2901,114 @@ public:
   EXPECT_NEAR(recovered.pose.x, 24.0, 1e-6);
   EXPECT_EQ(calls, 4);
 }
+
+TEST(LocalizerCoreTest, LocalContinuationRequiresMotionAndAnObservedAnchor)
+{
+  const auto & wf = shared_warehouse();
+  const sloc::Pose2 origin(10.0, 8.5, 0.4);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(7);
+  auto matcher = std::make_shared<ScriptedMatcher>();
+  matcher->offset_from_prior = true;
+  matcher->next_result.valid = true;
+  matcher->next_result.score = 0.55;
+  matcher->next_result.inlier_ratio = 0.45;
+  matcher->next_result.covariance = sloc::Cov3::Identity() * 0.001;
+  sloc::LocalizerCore core;
+  core.set_matcher(matcher);
+  core.set_map(wf.field);
+  core.set_global_multi_fn([](const sloc::Scan &) {return sloc::GlobalResult{};});
+  const auto step = [&](double distance) {
+      const auto p = origin * sloc::Pose2(distance, 0.0, 0.0);
+      core.on_odom(p);
+      return core.on_scan(sloc::sim::make_scan(wf.grid, p, scfg, rng));
+    };
+
+  core.on_odom(origin);
+  core.set_initial_pose(origin);
+  ASSERT_TRUE(core.request_global());
+  for (int i = 1; i <= 8; ++i) {
+    EXPECT_FALSE(step(0.04 * i).accepted);
+  }
+  core.on_odom(origin);
+  core.set_initial_pose(origin);
+  ASSERT_TRUE(step(0.0).accepted);
+  ASSERT_TRUE(core.request_global(false));
+  EXPECT_FALSE(core.request_global(false));
+  ASSERT_TRUE(core.request_global(true));
+  EXPECT_FALSE(core.request_global(true));
+  for (int i = 1; i <= 4; ++i) {
+    EXPECT_FALSE(step(0.04 * i).accepted);
+  }
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_FALSE(step(0.16).accepted);
+  }
+  EXPECT_FALSE(step(0.20).accepted);
+  EXPECT_FALSE(step(0.24).accepted);
+  matcher->prior_offset.x = 0.20;
+  EXPECT_FALSE(step(0.28).accepted);
+  matcher->prior_offset.x = 0.0;
+  EXPECT_FALSE(step(0.32).accepted);
+  EXPECT_FALSE(step(0.36).accepted);
+  const auto out = step(0.40);
+  ASSERT_TRUE(out.accepted);
+  EXPECT_TRUE(out.diag.local_recovery);
+  EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+  EXPECT_LT(out.diag.raw_inlier, out.inlier_ratio);
+  EXPECT_NEAR(out.pose.x, origin.x + 0.4 * std::cos(origin.theta), 1e-6);
+  EXPECT_FALSE(core.is_manual_global());
+
+  ASSERT_TRUE(step(0.44).accepted);
+  ASSERT_TRUE(core.request_global());
+  for (int i = 0; i < 9; ++i) {
+    EXPECT_FALSE(step(0.90 + i * 0.04).accepted);
+  }
+  core.on_odom(origin);
+  core.set_initial_pose(origin);
+  ASSERT_TRUE(step(0.0).accepted);
+  ASSERT_TRUE(core.request_global());
+  EXPECT_FALSE(step(0.04).accepted);
+  core.on_odom_unavailable();
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_FALSE(step(0.08 + i * 0.04).accepted);
+  }
+}
+
+TEST(LocalizerCoreTest, LocalContinuationDoesNotRenewExpiredOdometry)
+{
+  const auto & wf = shared_warehouse();
+  sloc::LocalizerCore core;
+  auto matcher = std::make_shared<ScriptedMatcher>();
+  matcher->offset_from_prior = true;
+  matcher->next_result.valid = true;
+  matcher->next_result.score = 0.6;
+  matcher->next_result.inlier_ratio = 0.45;
+  matcher->next_result.covariance = sloc::Cov3::Identity() * 0.001;
+  core.set_matcher(matcher);
+  core.set_map(wf.field);
+  core.set_global_multi_fn([](const sloc::Scan &) {return sloc::GlobalResult{};});
+  const sloc::Pose2 origin(10.0, 8.5, 0.4);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(9);
+  const auto scan = sloc::sim::make_scan(wf.grid, origin, scfg, rng);
+  core.on_odom(origin);
+  core.set_initial_pose(origin);
+  ASSERT_TRUE(core.on_scan(scan).accepted);
+  ASSERT_TRUE(core.request_global(false));
+  core.set_external_anchor(sloc::Pose2(20.0, 5.0, 0.0));
+  for (int i = 0; i < 32; ++i) {
+    core.on_odom(origin * sloc::Pose2(i % 2 ? 0.0 : 0.20, 0.0, 0.0));
+    EXPECT_FALSE(core.on_scan(scan).accepted);
+  }
+  core.clear_external_anchor();
+  ASSERT_TRUE(core.request_global(true));
+  for (int i = 1; i < 10; ++i) {
+    const auto p = origin * sloc::Pose2(i * 0.04, 0.0, 0.0);
+    core.on_odom(p);
+    EXPECT_FALSE(core.on_scan(sloc::sim::make_scan(wf.grid, p, scfg, rng)).accepted);
+  }
+}

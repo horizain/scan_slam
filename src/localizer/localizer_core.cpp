@@ -94,6 +94,8 @@ void LocalizerCore::set_intensity_layer(std::shared_ptr<const IntensityLayer2D> 
 
 void LocalizerCore::set_map(std::shared_ptr<const MapField> f) {
   field_ = std::move(f);
+  unverified_travel_m_ = -1.0;
+  local_recovery_ = {};
   recovery_views_.clear();
   session_submap_.reset();
   prev_session_submap_.reset();
@@ -122,11 +124,13 @@ void LocalizerCore::hot_swap_lifelong_map(std::shared_ptr<const SubmapAtlas> atl
     atlas_ = std::move(atlas);
   }
   if (field) {
+    local_recovery_ = {};
     field_ = std::move(field);
   }
 }
 
 void LocalizerCore::set_matcher(std::shared_ptr<const Matcher> m) {
+  local_recovery_ = {};
   matcher_ = std::move(m);
 }
 
@@ -153,6 +157,8 @@ void LocalizerCore::set_initial_pose(const Pose2& p, const Cov3& cov) {
   }
   last_pose_ = Pose2(p.x, p.y, wrap_angle(p.theta));
   first_fix_ = true;
+  unverified_travel_m_ = -1.0;
+  local_recovery_ = {};
   recovery_views_.clear();
   manual_global_ = false;
   reject_streak_ = 0;
@@ -191,11 +197,14 @@ bool LocalizerCore::request_global(bool manual) {
   if (!field_ || !matcher_) {
     return false;
   }
-  if (state_ == LocState::GLOBAL) {
+  // An operator may supersede automatic recovery once. Duplicate requests
+  // must not keep resetting a running manual search.
+  if (state_ == LocState::GLOBAL && (!manual || manual_global_)) {
     return false;
   }
   state_ = LocState::GLOBAL;
   manual_global_ = manual;
+  local_recovery_ = {};
   recovery_views_.clear();
   reject_streak_ = 0;
   degraded_streak_ = 0;
@@ -241,6 +250,8 @@ void LocalizerCore::on_odom(const Pose2& odom_pose) {
 
 void LocalizerCore::on_odom_unavailable() {
   has_odom_ = false;
+  unverified_travel_m_ = -1.0;
+  local_recovery_ = {};
   recovery_views_.clear();
 }
 
@@ -289,6 +300,7 @@ void LocalizerCore::set_external_anchor(const Pose2& pose, double radius_m, doub
   external_anchor_pose_ = Pose2(pose.x, pose.y, wrap_angle(pose.theta));
   external_anchor_radius_m_ = radius_m;
   external_anchor_bonus_ = std::clamp(score_bonus, 0.0, 0.30);
+  local_recovery_ = {};
   has_external_anchor_ = true;
 }
 
@@ -582,9 +594,11 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
   // 高几何置信度且非退化下的 kMahal 软门控：
   // 仅当其余四门全通过、几何贴合极佳且匹配非退化（排除对称走廊沿墙滑移），
   // 且连续两帧确认落入同一里程计外推局部吸引盆后，才软膨胀 P4_pred 放行，根治静止/高漂移误拒锁死
+  // Occlusion compensation may sustain a track but cannot justify a large innovation.
   const bool high_geom_conf =
       mr_finite && gate_wall && gate_inlier && gate_score && gate_cov &&
-      (track_score >= cfg_.mahal_soft_min_score) && (track_inlier >= cfg_.mahal_soft_min_inlier) &&
+      (obs.geom_score >= cfg_.mahal_soft_min_score) &&
+      (obs.geom_inlier >= cfg_.mahal_soft_min_inlier) &&
       (obs.wall_visibility >= 0.99) && (cov_cond <= cfg_.mahal_soft_max_cond);
   const double max_local_xy = std::min(0.75, std::max(0.50, 2.0 * active_opt.window_lin));
   const double max_local_th = std::min(0.60, std::max(0.35, 2.0 * active_opt.window_ang));
@@ -654,6 +668,11 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
                   (!gate_inlier && !gate_score));
   record_anomaly(is_anomaly);
 
+  if (odom_jump) {
+    unverified_travel_m_ = -1.0;
+  } else if (unverified_travel_m_ >= 0.0) {
+    unverified_travel_m_ += raw_dtrans;
+  }
   if (accept && used_ieskf) {
     const bool used_sess_only = (lifelong_session_frames_ > prev_lifelong_frames);
     CoreOutput res = apply_ieskf_posterior(pred, ieskf_res, out);
@@ -665,6 +684,7 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
     }
     severe_kidnap_streak_ = 0;
     if (res.state == LocState::TRACKING) {
+      unverified_travel_m_ = has_odom_ ? 0.0 : -1.0;
       degraded_streak_ = 0;
       severe_kidnap_streak_ = 0;
     } else if (res.state == LocState::DEGRADED) {
@@ -677,6 +697,9 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
 
   if (accept) {
     if (apply_ekf_posterior(pred, P4_pred, innov, R, ldlt, odom_jump, *active_scan, out)) {
+      if (out.state == LocState::TRACKING && !odom_jump) {
+        unverified_travel_m_ = has_odom_ ? 0.0 : -1.0;
+      }
       return out;
     }
     out.diag.ekf_solve_failed = true;
@@ -751,6 +774,7 @@ CoreOutput LocalizerCore::finalize_rejected_frame(const Pose2& pred, const Cov4&
       (cfg_.anomaly_window > 0 && cfg_.anomaly_bad_threshold > 0 &&
        anomaly_count() >= cfg_.anomaly_bad_threshold)) {
     state_ = LocState::GLOBAL;
+    local_recovery_ = {};
     recovery_views_.clear();
     out.diag.kidnap_triggered = true;
     manual_global_ = false;
