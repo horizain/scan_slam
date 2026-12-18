@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
@@ -260,6 +261,19 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       if (!mr.valid || mr.score < min_score || mr.inlier_ratio < min_inlier) {
         return false;
       }
+      // 精修器可越过粗搜窗口。两个相邻扫描可能收敛到同一个重复结构，
+      // 即使通过多帧一致性检查也不能作为局部回环放行。大漂移交给全局验证。
+      if (!is_global) {
+        const double dx = mr.pose.x - cand.prior_in_sm.x;
+        const double dy = mr.pose.y - cand.prior_in_sm.y;
+        const double da = mr.pose.theta - cand.prior_in_sm.theta;
+        if (!(std::abs(dx) <= job.match_opt.window_lin &&
+          std::abs(dy) <= job.match_opt.window_lin &&
+          std::isfinite(da) && std::abs(wrap_angle(da)) <= job.match_opt.window_ang))
+        {
+          return false;
+        }
+      }
       if (!isWellConditionedCov(mr.covariance, job.max_cov_eig)) {
         return false;
       }
@@ -313,51 +327,65 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
 
   // Pass 0: 后台异步完成冻结子图压缩、BEV 特征提取与 MapField 构建（严格只读消费原图，零数据竞争）
   std::vector<LoopCandidateSnapshot> resolved_candidates = job.candidates;
+  auto build_field = [&](const PendingSubmapBuild & pb) {
+      if (!pb.grid || pb.grid->empty()) {
+        return;
+      }
+      std::shared_ptr<const SubmapGrid> src_grid = pb.grid;
+      if (pb.compress_on_build) {
+        auto comp = pb.grid->createCompressedCopy();
+        BuiltSubmapFreezeData fd;
+        fd.submap_id = pb.submap_id;
+        fd.compressed_grid = comp;
+        fd.bev_descriptor = comp->computeBevDescriptor(comp->centerWorld());
+        fd.has_bev_descriptor = true;
+        if (pb.build_bev_features) {
+          fd.bev_keypoints = BevFeatureIndex(pb.bev_cfg).extract(*comp, pb.submap_id);
+        }
+        res.built_freezes.push_back(std::move(fd));
+        src_grid = std::move(comp);
+      }
+      auto occ = std::make_shared<OccupancyGrid>(
+        (pb.target_res > 0.0) ?
+            src_grid->toOccupancyGridForLoop(pb.target_res) :
+            src_grid->toOccupancyGrid());
+      auto field = std::make_shared<MapField>();
+      if (field->build(occ, pb.sigma_m, 65, 25, 5, true, 0u, false)) {
+        if (!src_grid->quantizedTsdfData().empty()) {
+          field->applySubpixelTsdf(
+            src_grid->quantizedTsdfData(),
+            src_grid->width(),
+            src_grid->height(),
+            src_grid->resolution(),
+            src_grid->tsdfTruncM());
+        }
+        for (auto & cand : resolved_candidates) {
+          if (cand.submap_id == pb.submap_id && (!cand.field || !cand.field->valid())) {
+            cand.field = field;
+          }
+        }
+        res.built_fields.emplace_back(pb.submap_id, std::move(field));
+        if (pb.build_intensity_features) {
+          auto feats = IntensityLoopIndex::extract(
+            pb.submap_id, *src_grid, pb.intensity_loop_cfg);
+          if (!feats.keypoints.empty()) {
+            res.built_intensity_features.push_back(std::move(feats));
+          }
+        }
+      }
+    };
+  // 仅用于全局兜底的缓存重建不应推迟局部回环。冻结和特征提取仍须无条件执行。
+  std::vector<const PendingSubmapBuild *> global_reloads;
   for (const auto & pb : job.pending_submap_builds) {
-    if (!pb.grid || pb.grid->empty()) {
-      continue;
-    }
-    std::shared_ptr<const SubmapGrid> src_grid = pb.grid;
-    if (pb.compress_on_build) {
-      auto comp = pb.grid->createCompressedCopy();
-      BuiltSubmapFreezeData fd;
-      fd.submap_id = pb.submap_id;
-      fd.compressed_grid = comp;
-      fd.bev_descriptor = comp->computeBevDescriptor(comp->centerWorld());
-      fd.has_bev_descriptor = true;
-      if (pb.build_bev_features) {
-        fd.bev_keypoints = BevFeatureIndex(pb.bev_cfg).extract(*comp, pb.submap_id);
-      }
-      res.built_freezes.push_back(std::move(fd));
-      src_grid = std::move(comp);
-    }
-    auto occ = std::make_shared<OccupancyGrid>(
-      (pb.target_res > 0.0) ?
-          src_grid->toOccupancyGridForLoop(pb.target_res) :
-          src_grid->toOccupancyGrid());
-    auto field = std::make_shared<MapField>();
-    if (field->build(occ, pb.sigma_m, 65, 25, 5, true, 0u, false)) {
-      if (!src_grid->quantizedTsdfData().empty()) {
-        field->applySubpixelTsdf(
-          src_grid->quantizedTsdfData(),
-          src_grid->width(),
-          src_grid->height(),
-          src_grid->resolution(),
-          src_grid->tsdfTruncM());
-      }
-      for (auto & cand : resolved_candidates) {
-        if (cand.submap_id == pb.submap_id && (!cand.field || !cand.field->valid())) {
-          cand.field = field;
-        }
-      }
-      res.built_fields.emplace_back(pb.submap_id, std::move(field));
-      if (pb.build_intensity_features) {
-        auto feats = IntensityLoopIndex::extract(
-          pb.submap_id, *src_grid, pb.intensity_loop_cfg);
-        if (!feats.keypoints.empty()) {
-          res.built_intensity_features.push_back(std::move(feats));
-        }
-      }
+    const auto cand = std::find_if(
+      resolved_candidates.begin(), resolved_candidates.end(),
+      [&](const LoopCandidateSnapshot & c) {return c.submap_id == pb.submap_id;});
+    if (cand != resolved_candidates.end() && !cand->local_window_eligible &&
+      !pb.compress_on_build && !pb.build_bev_features && !pb.build_intensity_features)
+    {
+      global_reloads.push_back(&pb);
+    } else {
+      build_field(pb);
     }
   }
 
@@ -435,6 +463,12 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       if (!global_obs_ok) {
         ++res.intensity_hints_blocked_by_obs;
       }
+    }
+  }
+
+  if (!res.found && global_obs_ok && job.allow_global_fallback) {
+    for (const auto * pb : global_reloads) {
+      build_field(*pb);
     }
   }
 

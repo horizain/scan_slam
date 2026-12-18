@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -2082,4 +2083,121 @@ TEST(MapperCoreTest, ResumePreservesOldMapAndUsesGraphIdsForLoopJobs)
   EXPECT_EQ(job.scan.sensor_ids.size(), job.scan.points.size());
   ASSERT_EQ(job.scan.origins.size(), job.scan.points.size());
   EXPECT_NEAR(job.scan.origins.front().x(), 0.15, 1e-6);
+}
+
+TEST(MapperCoreTest, RefinedLocalLoopStaysInsideOriginalSearchWindow)
+{
+  // 模拟两帧都收敛到重复墙面。粗匹配在窗口内，精修结果分数高但已越界。
+  struct FixedMatcher final : Matcher
+  {
+    explicit FixedMatcher(const Pose2 & value) : pose(value) {}
+    MatchResult match(
+      const MapField &, const Pose2 &, const Scan &, const MatchOptions &) const override
+    {
+      return {pose, 0.95, 0.01 * Cov3::Identity(), 0.95, true};
+    }
+    Pose2 pose;
+  };
+
+  const auto world = sim::make_warehouse(0.05);
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(world, 0.20, 65, 25, 1));
+  ASSERT_LE(field->poolLevels(), 1);
+  sim::ScanSimConfig cfg;
+  cfg.beams = 360;
+  cfg.range_max = 12.0;
+  cfg.noise_std = 0.0;
+  std::mt19937 rng(701);
+  const Pose2 hit(10.0, 5.0, kPi - 0.02);
+  LoopJob job;
+  job.kf_id = 500;
+  job.scan = sim::make_scan(world, hit, cfg, rng);
+  job.coarse_scan = job.scan;
+  job.match_opt.window_lin = 1.5;
+  job.match_opt.window_ang = 0.45;
+  LoopCandidateSnapshot cand;
+  cand.field = field;
+  cand.submap_id = 5;
+  cand.prior_in_sm = Pose2(hit.x + 1.17, hit.y - 1.73, hit.theta - 0.18);
+  job.candidates.push_back(cand);
+  const FixedMatcher coarse(Pose2(hit.x, hit.y - 0.3, hit.theta));
+  const FixedMatcher fine(hit);
+  auto run = [&]() {return AsyncLoopWorker::evaluateJob(job, coarse, fine);};
+  EXPECT_FALSE(run().found);
+  ++job.kf_id;
+  job.candidates[0].prior_in_sm.y += 0.01;
+  EXPECT_FALSE(run().found);
+  job.candidates[0].prior_in_sm = Pose2(hit.x - 1.51, hit.y, hit.theta);
+  EXPECT_FALSE(run().found);
+  job.candidates[0].prior_in_sm = Pose2(hit.x, hit.y, hit.theta + 0.46);
+  EXPECT_FALSE(run().found);
+
+  job.candidates[0].prior_in_sm.theta = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(run().found);
+  job.candidates[0].prior_in_sm = Pose2(hit.x, hit.y + 1.7, hit.theta);
+
+  // 越界候选不能抢占合法候选；按 x/y 各自的闭区间检查，航向跨 ±π 时取最短角差。
+  cand.submap_id = 6;
+  cand.prior_in_sm = Pose2(hit.x + 1.5, hit.y - 1.5, -kPi + 0.02);
+  job.candidates.push_back(cand);
+  const auto accepted = run();
+  ASSERT_TRUE(accepted.found);
+  EXPECT_EQ(accepted.matched_submap_id, 6);
+  EXPECT_FALSE(accepted.used_global_fallback);
+}
+
+TEST(MapperCoreTest, LocalLoopSkipsUnusedGlobalReloadButStillFreezesSubmaps)
+{
+  const auto world = sim::make_warehouse(0.05);
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(world, 0.20));
+  sim::ScanSimConfig cfg;
+  cfg.beams = 360;
+  cfg.range_max = 12.0;
+  cfg.noise_std = 0.0;
+  std::mt19937 rng(701);
+  const Pose2 pose(10.0, 5.0, 0.3);
+  LoopJob job;
+  job.kf_id = 500;
+  job.scan = sim::make_scan(world, pose, cfg, rng);
+  job.max_cov_eig = 2.0;
+  job.allow_global_fallback = true;
+
+  LoopCandidateSnapshot local;
+  local.field = field;
+  local.submap_id = 1;
+  local.prior_in_sm = pose;
+  job.candidates.push_back(local);
+  LoopCandidateSnapshot remote;
+  remote.submap_id = 2;
+  remote.local_window_eligible = false;
+  job.candidates.push_back(remote);
+  auto grid = std::make_shared<SubmapGrid>(2, pose, SubmapConfig{});
+  grid->insertScan(pose, job.scan);
+  PendingSubmapBuild reload;
+  reload.submap_id = 2;
+  reload.grid = grid;
+  job.pending_submap_builds.push_back(reload);
+
+  auto fine = std::make_shared<FieldGnMatcher>();
+  ComposedMatcher matcher(std::make_shared<CorrelativeMatcher>(), fine);
+  auto run = [&]() {return AsyncLoopWorker::evaluateJob(job, matcher, *fine);};
+  const auto hit = run();
+  ASSERT_TRUE(hit.found);
+  EXPECT_EQ(hit.matched_submap_id, 1);
+  EXPECT_TRUE(hit.built_fields.empty());
+
+  job.pending_submap_builds.front().compress_on_build = true;
+  const auto freeze = run();
+  ASSERT_TRUE(freeze.found);
+  ASSERT_EQ(freeze.built_freezes.size(), 1u);
+  EXPECT_EQ(freeze.built_freezes.front().submap_id, 2);
+  EXPECT_EQ(freeze.built_fields.size(), 1u);
+
+  job.pending_submap_builds.front().compress_on_build = false;
+  job.candidates.erase(job.candidates.begin());
+  const auto fallback = run();
+  ASSERT_EQ(fallback.built_fields.size(), 1u);
+  EXPECT_EQ(fallback.built_fields.front().first, 2);
+  EXPECT_TRUE(fallback.built_fields.front().second->valid());
 }
