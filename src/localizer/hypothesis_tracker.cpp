@@ -1298,13 +1298,15 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         }
         // A truncated cold search can return only the mirrored corridor.
         // Consecutive local fits in that basin cannot exclude a missing rival.
-        const bool dense_cold = !first_fix_ && has_odom_ && cfg_.use_visibility_check &&
-          !has_external_anchor_ && detail::supports_cold_scan(active_scan);
-        const bool check_heading = dense_cold && gres.source == "bnb";
+        // Sparse real scans can also return a high-scoring mirrored mode.
+        // The multi-view point budget only controls whether to run that search.
+        const bool cold_search = !first_fix_ && has_odom_ && cfg_.use_visibility_check &&
+          !has_external_anchor_ && active_scan.points.size() >= 16;
+        const bool check_heading = cold_search && gres.source == "bnb";
         const bool reversed = check_heading &&
           std::abs(wrap_angle(best.pose.theta - gres.pose.theta)) > 0.5 * kPi;
         const bool unsupported = (!first_fix_ || jump) && !has_external_anchor_ &&
-          ((dense_cold && gres.timed_out) || reversed ||
+          ((cold_search && gres.timed_out) || reversed ||
           !supports_new_basin(best.pose, active_scan));
         const bool weak_jump = jump && has_odom_ && !has_external_anchor_ &&
           (uncertain || best.eff_score < 0.85 || best.inlier < 0.75);

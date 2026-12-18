@@ -103,18 +103,16 @@ TEST_F(ColdStartTest, TwoIndistinguishableRoomsCannotProduceAUniqueLock) {
   EXPECT_GT(res.score, .5);
 }
 
-TEST(ColdSearchBounds, TruncatedWarehouseMatchCannotBecomeATrackingLock) {
-  // Reproduce the partial result of a CPU-starved 2,048-node search without
-  // relying on wall time, thread priority, or a particular sanitizer.
+void check_truncated_warehouse(int seed, const Pose2& wrong, double score) {
+  SCOPED_TRACE(seed);
   const auto grid = sim::make_warehouse(.05);
   auto field = std::make_shared<MapField>();
   ASSERT_TRUE(field->build(grid, .20));
   sim::ScanSimConfig sensor;
   sensor.beams = 360;
   sensor.noise_std = .01;
-  std::mt19937 rng(42);
+  std::mt19937 rng(seed);
   const Pose2 start(6., 5., .7);
-  const Pose2 wrong(33.12243419, 8.97443496, 2.27169752);
   Pose2 motion;
   LocalizerCore core(CoreConfig{});
   core.set_map(field);
@@ -129,7 +127,8 @@ TEST(ColdSearchBounds, TruncatedWarehouseMatchCannotBecomeATrackingLock) {
     reply.valid = true;
     reply.timed_out = partial;
     reply.pose = (partial ? wrong : start) * motion;
-    reply.score = partial ? .638 : .99;
+    reply.source = "bnb";
+    reply.score = partial ? score : .99;
     return reply;
   });
   for (int i = 0; i < 18; ++i) {
@@ -153,6 +152,15 @@ TEST(ColdSearchBounds, TruncatedWarehouseMatchCannotBecomeATrackingLock) {
     }
   }
   FAIL() << "Complete search could not replace the timed-out hypothesis";
+}
+
+TEST(ColdSearchBounds, TruncatedWarehouseMatchCannotBecomeATrackingLock) {
+  // Replay 360-beam searches stopped after the initial 2,048-node dive.
+  // Include both high-scoring mirror headings. A local fit at either one
+  // can survive multiple scans. Do not rely on wall time for the cutoff.
+  check_truncated_warehouse(42, {33.12243419, 8.97443496, 2.27169752}, .638);
+  check_truncated_warehouse(23, {34.02513691, 13.12919801, -2.44185294}, .806507);
+  check_truncated_warehouse(200, {35.02141685, 5.99208611, 2.27122387}, .810421);
 }
 
 TEST(ColdSearchBounds, DenseUnanchoredSearchWaitsForACompleteRetryEvenAtHighScore) {
