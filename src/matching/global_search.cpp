@@ -1633,16 +1633,27 @@ GlobalResult global_relocalize_bev_first(const MapField& field, const MapBevInde
         const bool physics_ok = (top.wall_vis >= 0.72) && (top.inlier >= 0.62);
 
         if (top.score >= bev_min_accept_score && physics_ok && unique_peak && !bev_expired()) {
-          GlobalResult bev_res;
-          bev_res.pose = top.pose;
-          bev_res.score = top.score;
-          bev_res.valid = true;
-          bev_res.source = "map_bev";
-          const int max_alt = std::max(0, n_hypotheses - 1);
-          for (std::size_t i = 1u; i < cands.size() && static_cast<int>(i - 1u) < max_alt; ++i) {
-            bev_res.alternates.push_back(cands[i].pose);
+          // 局部锚点缺席的峰无法参与上面的比较。用剩余预算在全图搜索竞争峰，
+          // 只有全图首选与锚点同属一个模式时才采用 BEV 精修位姿。保留异地假设供运动消歧。
+          const double left = has_time_budget ? max_time_ms - elapsed() : 0.0;
+          GlobalResult checked;
+          if (!has_time_budget || left > 0.0) {
+            checked = global_correlative(field, scan, beams_subsample, ang_step, n_hypotheses, left,
+                                         score_floor);
           }
-          return bev_res;
+          if (checked.timed_out || (has_time_budget && elapsed() >= max_time_ms)) {
+            checked.valid = false;
+            checked.timed_out = true;
+            return checked;
+          }
+          if (checked.valid &&
+              std::hypot(checked.pose.x - top.pose.x, checked.pose.y - top.pose.y) < kBnbNmsLinM &&
+              std::abs(wrap_angle(checked.pose.theta - top.pose.theta)) < kBnbNmsAngRad) {
+            checked.pose = top.pose;
+            checked.score = top.score;
+            checked.source = "map_bev";
+          }
+          return checked;
         }
       }
     }

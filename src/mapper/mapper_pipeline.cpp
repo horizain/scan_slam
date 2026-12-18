@@ -185,8 +185,12 @@ void MapperPipeline::push_odom(double stamp_s, const Pose2& odom_pose, double vx
     std::lock_guard<std::mutex> lk(sensor_mtx_);
     odom_sync_.push(stamp_s, odom_pose, vx, vy, wz);
     odom_ever_received_ = true;
-    has_imu = has_last_imu_;
-    imu_dy = pending_imu_dyaw_;
+    if (blackbox_) {
+      const auto gyro = gyro_history_.integrate(
+          latest_scan_stamp_s_.load(std::memory_order_acquire), stamp_s, false);
+      has_imu = gyro.dt > 0.0;
+      imu_dy = gyro.yaw;
+    }
   }
   if (blackbox_) {
     blackbox_->record_odom(stamp_s, odom_pose, imu_dy, has_imu, vx, vy, wz);
@@ -203,44 +207,15 @@ bool MapperPipeline::push_imu_gyro(double stamp_s, double wz) {
   if (blackbox_) {
     blackbox_->record_imu(stamp_s, wz);
   }
-  double rejected_dt = 0.0;
+  double dt = 0.0;
   bool dt_rejected = false;
   {
     std::lock_guard<std::mutex> lk(sensor_mtx_);
-    if (!has_last_imu_) {
-      imu_gyro_ring_.push_back({stamp_s, wz});
-      has_last_imu_ = true;
-      last_imu_stamp_s_ = stamp_s;
-      last_imu_wz_ = wz;
-      return true;
-    }
-    const double dt = stamp_s - last_imu_stamp_s_;
-    if (dt <= 0.0) {
-      // 乱序/重复 IMU 样本：丢弃而不回退 last_imu_stamp_s_，也不清空现有环缓冲
-      rejected_dt = dt;
-      dt_rejected = true;
-    } else if (dt > cfg_.max_imu_dt_s) {
-      imu_gyro_ring_.clear();
-      imu_gyro_ring_.push_back({stamp_s, wz});
-      last_imu_stamp_s_ = stamp_s;
-      last_imu_wz_ = wz;
-      rejected_dt = dt;
-      dt_rejected = true;
-    } else {
-      imu_gyro_ring_.push_back({stamp_s, wz});
-      while (imu_gyro_ring_.size() > 512u ||
-             (!imu_gyro_ring_.empty() && (stamp_s - imu_gyro_ring_.front().stamp_s) > 2.0)) {
-        imu_gyro_ring_.pop_front();
-      }
-      last_imu_stamp_s_ = stamp_s;
-      last_imu_wz_ = wz;
-      pending_imu_dyaw_ += wz * dt;
-      pending_imu_dt_ += dt;
-    }
+    dt_rejected = !gyro_history_.push(stamp_s, wz, cfg_.max_imu_dt_s, dt);
   }
   if (dt_rejected) {
     emit_fault(make_fault(stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
-                          FaultCode::kImuDtRejected, rejected_dt, cfg_.max_imu_dt_s,
+                          FaultCode::kImuDtRejected, dt, cfg_.max_imu_dt_s,
                           "IMU dt out of valid range"));
     return false;
   }
@@ -311,6 +286,7 @@ MapperUpdate MapperPipeline::process_scan_with_odom(double stamp_s, const Scan& 
       governor_->report_scan_dt_ms((stamp_s - last_scan_stamp_s_) * 1000.0);
     }
   }
+  const double previous_scan = last_scan_stamp_s_;
   last_scan_stamp_s_ = stamp_s;
   latest_scan_stamp_s_.store(stamp_s, std::memory_order_release);
 
@@ -327,19 +303,18 @@ MapperUpdate MapperPipeline::process_scan_with_odom(double stamp_s, const Scan& 
   std::vector<ImuGyroSample> imu_window;
   {
     std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
-    imu_dyaw = pending_imu_dyaw_;
-    imu_dt = pending_imu_dt_;
-    pending_imu_dyaw_ = 0.0;
-    pending_imu_dt_ = 0.0;
+    const auto delta = previous_scan > -1e17
+                           ? gyro_history_.integrate(previous_scan, stamp_s, false)
+                           : GyroHistory::Integral{};
+    imu_dyaw = delta.yaw;
+    imu_dt = delta.dt;
     if (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) {
-      // 保留有界历史供相邻扫描和连续时间滑窗共用，仅消费上面的预测积分。
-      if (cfg_.core.use_imu && !core_.imuScaleAnomalyDetected() && imu_gyro_ring_.size() >= 2u) {
-        imu_window.assign(imu_gyro_ring_.begin(), imu_gyro_ring_.end());
-      }
       have_twist = odom_sync_.estimate_twist(stamp_s, vx, vy, wz);
-      if (cfg_.core.use_imu && !core_.imuScaleAnomalyDetected() && has_last_imu_ &&
-          std::abs(stamp_s - last_imu_stamp_s_) <= cfg_.max_imu_dt_s) {
-        wz = last_imu_wz_ - core_.gyroBias();
+      if (cfg_.core.use_imu && !core_.imuScaleAnomalyDetected()) {
+        imu_window = gyro_history_.window(stamp_s);
+        if (gyro_history_.rateAt(stamp_s, cfg_.max_imu_dt_s, wz)) {
+          wz -= core_.gyroBias();
+        }
       }
     }
   }
@@ -840,12 +815,7 @@ void MapperPipeline::reset_session_state_locked() {
     std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
     odom_sync_.clear();
     odom_ever_received_ = false;
-    has_last_imu_ = false;
-    last_imu_stamp_s_ = 0.0;
-    last_imu_wz_ = 0.0;
-    pending_imu_dyaw_ = 0.0;
-    pending_imu_dt_ = 0.0;
-    imu_gyro_ring_.clear();
+    gyro_history_ = GyroHistory{};
   }
   last_scan_stamp_s_ = -1e18;
   last_sys_stat_stamp_s_ = -1e18;

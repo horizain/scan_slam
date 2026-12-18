@@ -107,7 +107,7 @@ double read_vm_rss_mb(const std::filesystem::path & status_path)
 bool read_thread_stat(
   const std::filesystem::path & stat_path,
   std::uint64_t & ticks_out,
-  char & state_out)
+  char & state_out, std::uint64_t * start_ticks = nullptr)
 {
   std::ifstream ifs(stat_path);
   if (!ifs.is_open()) {return false;}
@@ -133,6 +133,15 @@ bool read_thread_stat(
       char * endp = nullptr;
       stime = std::strtoull(tok.c_str(), &endp, 10);
       if (endp == tok.c_str()) {return false;}
+    }
+  }
+  // /proc/<pid>/task/<tid>/stat 的第 22 列 starttime 用于识别 TID 复用。
+  if (start_ticks != nullptr) {
+    for (int idx = 13; idx < 19 && iss; ++idx) {
+      iss >> tok;
+    }
+    if (!(iss >> *start_ticks)) {
+      *start_ticks = 0;
     }
   }
   ticks_out = utime + stime;
@@ -478,7 +487,7 @@ SystemSnapshot ProcMonitor::sample(
         ts.tid = tid;
         ts.proc_comm = pcomm;
         ts.thread_comm = tcomm.empty() ? pcomm : tcomm;
-        if (read_thread_stat(tentry.path() / "stat", ts.cpu_ticks, ts.state)) {
+        if (read_thread_stat(tentry.path() / "stat", ts.cpu_ticks, ts.state, &ts.start_ticks)) {
           next_ticks[tid] = ts.cpu_ticks;
           auto it = prev_thread_ticks_.find(tid);
           if (it != prev_thread_ticks_.end() && dt_s > 0.0 &&

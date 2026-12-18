@@ -155,17 +155,33 @@ GovernorStatus ResourceGovernor::tick(double now_s, double wakeup_jitter_ms) {
       // 仅对新发现或角色变更的线程执行一次绑核，绝不每周期重复迁核打穿缓存
       const bool ready = pool_ready_[rule->role];
       auto it = pinned_tids_.find(th.tid);
-      if (it == pinned_tids_.end() || it->second.role != rule->role) {
+      if (it == pinned_tids_.end() || it->second.role != rule->role ||
+          it->second.start_ticks != th.start_ticks) {
         const auto cpus = topo_.cores_for_role(rule->role);
         const auto rep = cgroup_.apply_thread(th.tid, rule->role, cpus, rule->nice_value, ready);
-        it =
-            pinned_tids_.insert_or_assign(th.tid, ThreadBinding{rule->role, rep.cgroup_used}).first;
+        pinned_tids_.insert_or_assign(th.tid,
+                                      ThreadBinding{rule->role, rep.cgroup_used, th.start_ticks});
       } else if (ready && !it->second.in_pool) {
         // 仅重试入池，避免周期性重绑 CPU 和重设 nice。
         it->second.in_pool = cgroup_.apply_thread(th.tid, rule->role, {}, 0).cgroup_used;
       }
-      if (ready && it->second.in_pool) {
-        ++in_pool;
+    }
+  }
+
+  // 低频治理周期每个池只读一次。外部迁组或读权限撤销时立即撤销成功状态，
+  // 下一周期仅重试失效的线程，避免无条件重复写入 cgroup.threads。
+  for (const auto& [role, ready] : pool_ready_) {
+    if (!ready) {
+      continue;
+    }
+    const auto members = cgroup_.pool_threads(role);
+    for (int tid : alive_tids) {
+      auto& binding = pinned_tids_.at(tid);
+      if (binding.role == role) {
+        binding.in_pool = members.contains(tid);
+        if (binding.in_pool) {
+          ++in_pool;
+        }
       }
     }
   }

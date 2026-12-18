@@ -5,6 +5,15 @@ ARCH="$(dpkg --print-architecture)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DEFAULT_VERSION="$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION")"
 VERSION="${1:-${DEFAULT_VERSION}}"
+# Keep the SemVer artifact name, but sort Debian prereleases before the final release.
+case "${VERSION%%+*}" in
+  *-*) DEB_VERSION="${VERSION%%-*}~${VERSION#*-}" ;;
+  *) DEB_VERSION="${VERSION}" ;;
+esac
+if [ "${2:-}" = "--print-deb-version" ]; then
+  printf '%s\n' "${DEB_VERSION}"
+  exit 0
+fi
 BUILD_DIR="${ROOT_DIR}/_build_deb"
 STAGE_DIR="${BUILD_DIR}/pkg_root"
 OUT_DEB="${ROOT_DIR}/scan-slam-core_${VERSION}_${ARCH}.deb"
@@ -28,7 +37,7 @@ install -Dm644 "${ROOT_DIR}/config/localizer_prod.yaml" \
 mkdir -p "${STAGE_DIR}/DEBIAN"
 cat << CTRL > "${STAGE_DIR}/DEBIAN/control"
 Package: scan-slam-core
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: libs
 Priority: optional
 Architecture: ${ARCH}

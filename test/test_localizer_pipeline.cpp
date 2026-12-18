@@ -864,7 +864,7 @@ TEST(LocalizerPipelineTest, ConsecutiveLifelongPatchesDoNotOverwritePriorUpdates
 
   sloc::PipelineConfig pcfg;
   pcfg.core.enable_lifelong_session_submap = true;
-  pcfg.core.lifelong_submap_max_scans = 12;
+  pcfg.core.lifelong_submap_max_scans = 8;
   pcfg.enable_resource_governor = false;
   sloc::LocalizerPipeline loc(pcfg);
   ASSERT_TRUE(loc.load_ssmap(ssmap_t0));
@@ -878,6 +878,12 @@ TEST(LocalizerPipelineTest, ConsecutiveLifelongPatchesDoNotOverwritePriorUpdates
   }
   ASSERT_TRUE(loc.wait_lifelong_idle(5000));
   const auto diag = loc.diagnostics_snapshot();
+  EXPECT_GT(diag.lifelong_submitted, 16u);
+  EXPECT_EQ(diag.lifelong_processed, diag.lifelong_submitted);
   EXPECT_GE(diag.lifelong_atlas_patches, 2u);
+  ASSERT_TRUE(loc.load_ssmap(ssmap_t0));
+  const auto reset = loc.diagnostics_snapshot();
+  EXPECT_EQ(reset.lifelong_submitted, 0u);
+  EXPECT_EQ(reset.lifelong_processed, 0u);
   std::remove(ssmap_t0.c_str());
 }

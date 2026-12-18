@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -89,6 +90,13 @@ struct GraphNodeDelta
   bool fixed{false};
 };
 
+// 同步间隔可跨多个平滑窗口。按旧节点/顺序边合并，只传输最后一次写回。
+struct GraphRevisions
+{
+  std::map<int, Pose2> nodes;
+  std::map<std::pair<int, int>, Pose2> sequential;
+};
+
 struct GraphSyncDelta
 {
   std::uint64_t graph_epoch{0};
@@ -97,6 +105,8 @@ struct GraphSyncDelta
   std::size_t base_edge_count{0};
   std::vector<GraphNodeDelta> added_nodes;
   std::vector<PoseEdge2D> added_edges;
+  GraphRevisions revisions;
+  bool applyTo(PoseGraph2D & graph) const;
 };
 
 struct PendingSubmapBuild

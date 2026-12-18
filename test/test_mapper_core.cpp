@@ -1611,6 +1611,55 @@ TEST(MapperCoreTest, ContinuousTimeSlidingWindowJointlyOptimizesScansImuAndWheel
   EXPECT_EQ(out_scan.points.size(), win[1].raw_scan.points.size());
 }
 
+TEST(MapperCoreTest, SmootherRevisionsReachIncrementalGraphAcrossSkippedFrames)
+{
+  const auto world = sim::make_warehouse(0.05);
+  std::mt19937 rng(2027);
+  sim::ScanSimConfig sim_cfg;
+  sim_cfg.beams = 180;
+  sim_cfg.range_max = 12.0;
+  sim_cfg.noise_std = 0.004;
+  MapperConfig cfg;
+  cfg.async_loop_closure = true;
+  cfg.enable_loop_closure = true;
+  cfg.submap_num_scans = 6;
+  cfg.loop_min_submap_gap = 1;
+  cfg.loop_search_radius_m = 25.0;
+  cfg.keyframe_dist_m = 0.15;
+  cfg.local_smoother.enabled = true;
+  MapperCore mapper(cfg);
+  sloc::PoseGraph2D replica;
+  int revised = 0;
+  const auto check = [](const Pose2 & actual, const Pose2 & expected) {
+      EXPECT_DOUBLE_EQ(actual.x, expected.x);
+      EXPECT_DOUBLE_EQ(actual.y, expected.y);
+      EXPECT_DOUBLE_EQ(actual.theta, expected.theta);
+    };
+  for (int i = 0; i < 40; ++i) {
+    const Pose2 gt(4.0 + 0.22 * i, 5.0, 0.0);
+    const auto u = mapper.processScan(
+      0.1 * i, sim::make_scan(world, gt, sim_cfg, rng), Pose2(0.22 * i, 0, 0));
+    LoopJob job;
+    if (!u.keyframe_inserted || i % 3 || !mapper.buildLoopJob(u.keyframe_id, job, false, true)) {
+      continue;
+    }
+    ASSERT_TRUE(job.graph_delta.applyTo(replica));
+    const auto & src = mapper.poseGraph();
+    ASSERT_EQ(replica.numNodes(), src.numNodes());
+    ASSERT_EQ(replica.numEdges(), src.numEdges());
+    for (std::size_t k = 0; k < src.numNodes(); ++k) {
+      check(replica.nodePose(static_cast<int>(k)), src.nodePose(static_cast<int>(k)));
+    }
+    for (std::size_t k = 0; k < src.numEdges(); ++k) {
+      check(replica.edges()[k].measurement, src.edges()[k].measurement);
+    }
+    if (!job.graph_delta.revisions.sequential.empty()) {
+      ++revised;
+    }
+  }
+  EXPECT_GT(revised, 1);
+}
+
 TEST(MapperCoreTest, IncrementalLoopGraphSyncAndLosslessCoalescing)
 {
   const auto wh = sim::make_warehouse(0.05);

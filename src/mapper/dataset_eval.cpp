@@ -580,6 +580,7 @@ RelationStats eval_relations(
 
 struct AteStats
 {
+  std::size_t total{0};
   std::size_t matched{0};
   double rmse_m{0.0};
   double mean_m{0.0};
@@ -603,6 +604,7 @@ AteStats eval_ate_se2(
       P_gt.emplace_back(g.pose.x, g.pose.y);
     }
   }
+  st.total = gts.size();
   st.matched = P_est.size();
   if (P_est.size() < 2u) {
     return st;
@@ -1194,6 +1196,7 @@ int main(int argc, char ** argv)
   if (has_ate) {
     json << ",\n"
          << "  \"ate\": {\n"
+         << "    \"total\": " << ate_st.total << ",\n"
          << "    \"matched\": " << ate_st.matched << ",\n"
          << "    \"rmse_m\": " << ate_st.rmse_m << ",\n"
          << "    \"mean_m\": " << ate_st.mean_m << ",\n"

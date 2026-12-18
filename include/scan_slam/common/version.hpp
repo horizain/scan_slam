@@ -51,7 +51,7 @@ const char * compiler_string();
 // 确定性构建时间（Git commit ISO-8601 时间或 SOURCE_DATE_EPOCH）
 const char * build_date_string();
 
-// 数据/协议格式版本汇总（如 "ssmap:3,slocds:1,sbb:3,sloi:1"）
+// 数据/协议格式版本汇总（如 "ssmap:4,slocds:1,sbb:3,sloi:1"）
 const char * schema_versions_string();
 
 // 供 strings | grep scan_slam_build 检索的完整嵌入标识串

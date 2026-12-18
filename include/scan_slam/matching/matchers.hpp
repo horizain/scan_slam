@@ -222,7 +222,7 @@ class MapBevIndex {
   std::vector<Anchor> anchors_;
 };
 
-// BEV Top-K 局部窗口 B&B 快速重定位（未达高置信门槛时无缝回退全图 global_correlative）
+// BEV Top-K 局部召回，高分峰通过全图竞争检查才可采用；其余情况回退全图搜索。
 GlobalResult global_relocalize_bev_first(const MapField& field, const MapBevIndex& bev_index,
                                          const Scan& scan, int beams_subsample = 3,
                                          double ang_step = 0.05, int n_hypotheses = 8,

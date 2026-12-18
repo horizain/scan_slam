@@ -172,6 +172,7 @@ class ResourceGovernor {
   struct ThreadBinding {
     WorkloadRole role;
     bool in_pool;
+    std::uint64_t start_ticks;
   };
   std::unordered_map<WorkloadRole, bool> pool_ready_;
   std::unordered_map<int, ThreadBinding> pinned_tids_;

@@ -428,6 +428,9 @@ void LocalizerPipeline::invalidate_lifelong_worker_locked()
 {
   std::lock_guard<std::mutex> lk(lifelong_mtx_);
   ++lifelong_epoch_;
+  lifelong_submitted_ = 0;
+  lifelong_processed_ = 0;
+  lifelong_queue_waits_ = 0;
   lifelong_queue_.clear();
   lifelong_latest_atlas_.reset();
   lifelong_latest_epoch_ = 0u;
@@ -453,7 +456,7 @@ void LocalizerPipeline::submit_lifelong_patch_locked(std::shared_ptr<const Subma
   job.rebuild_ndt = (cfg_.matcher_name == "ndt");
   job.ndt_voxel = cfg_.ndt_voxel;
   {
-    std::lock_guard<std::mutex> lk(lifelong_mtx_);
+    std::unique_lock<std::mutex> lk(lifelong_mtx_);
     if (!lifelong_worker_.joinable()) {
       lifelong_stop_ = false;
       lifelong_worker_ = std::thread(&LocalizerPipeline::lifelong_worker_loop, this);
@@ -465,11 +468,20 @@ void LocalizerPipeline::submit_lifelong_patch_locked(std::shared_ptr<const Subma
     }
     constexpr std::size_t kMaxLifelongQueueDepth = 16u;
     if (lifelong_queue_.size() >= kMaxLifelongQueueDepth) {
-      lifelong_queue_.pop_front();
+      // 补丁可能来自不同区域，不允许以最新帧覆盖。只有在整批积压时才施加背压。
+      // 消费线程不获取 state_mtx_，取走队列即唤醒，重建地图期间可继续接收补丁。
+      ++lifelong_queue_waits_;
+      lifelong_cv_.wait(lk, [this]() {
+          return lifelong_stop_ || lifelong_queue_.size() < kMaxLifelongQueueDepth;
+        });
+      if (lifelong_stop_) {
+        return;
+      }
     }
     lifelong_queue_.push_back(std::move(job));
+    ++lifelong_submitted_;
   }
-  lifelong_cv_.notify_one();
+  lifelong_cv_.notify_all();
 }
 
 void LocalizerPipeline::apply_ready_lifelong_patch_locked()
@@ -515,43 +527,50 @@ void LocalizerPipeline::lifelong_worker_loop()
 {
   const ScopedThreadName scoped_name("sloc_lifelong");
   for (;;) {
-    LifelongBuildJob job;
+    std::deque<LifelongBuildJob> batch;
     {
       std::unique_lock<std::mutex> lk(lifelong_mtx_);
       lifelong_cv_.wait(lk, [this]() {return lifelong_stop_ || !lifelong_queue_.empty();});
       if (lifelong_stop_) {
         return;
       }
-      job = std::move(lifelong_queue_.front());
-      lifelong_queue_.pop_front();
+      batch.swap(lifelong_queue_);
       lifelong_busy_ = true;
-      // 连续补丁严格基于同代际最新已融合图集链式叠加（不受主线程消费 ready_atlas_ 时机影响）
-      if (lifelong_latest_atlas_ && lifelong_latest_epoch_ == job.epoch) {
-        job.base_atlas = lifelong_latest_atlas_;
+      if (lifelong_latest_atlas_ && lifelong_latest_epoch_ == batch.front().epoch) {
+        batch.front().base_atlas = lifelong_latest_atlas_;
+      }
+    }
+    lifelong_cv_.notify_all();
+
+    // 同一代际内按提交顺序融合，每批只重建一次定位场。无变化的补丁不能覆盖先前的成果。
+    const auto & job = batch.back();
+    auto base = batch.front().base_atlas;
+    std::shared_ptr<SubmapAtlas> next_atlas;
+    for (const auto & item : batch) {
+      auto updated = base->withSessionSubmapPatch(
+        *item.patch, 0.55, SubmapGrid::LifelongMergeOptions{});
+      if (updated) {
+        next_atlas = std::move(updated);
+        base = next_atlas;
       }
     }
 
-    int updated_sm = 0;
-    bool tripped = false;
-    std::shared_ptr<SubmapAtlas> next_atlas;
     std::shared_ptr<MapField> next_field;
     std::shared_ptr<Matcher> next_matcher;
-    if (job.base_atlas && job.patch) {
-      next_atlas = job.base_atlas->withSessionSubmapPatch(
-        *job.patch, 0.55, SubmapGrid::LifelongMergeOptions{}, &updated_sm, &tripped);
-      if (next_atlas && updated_sm > 0) {
-        next_field = next_atlas->buildGlobalMapField(
-          job.likelihood_sigma, job.pool_levels, job.max_memory_mb);
-        if (next_field && job.rebuild_ndt) {
-          next_matcher = make_matcher("ndt", &next_field->grid(), job.ndt_voxel);
-        }
+    if (next_atlas) {
+      next_field = next_atlas->buildGlobalMapField(
+        job.likelihood_sigma, job.pool_levels, job.max_memory_mb);
+      if (next_field && job.rebuild_ndt) {
+        next_matcher = make_matcher("ndt", &next_field->grid(), job.ndt_voxel);
       }
     }
-
     {
       std::lock_guard<std::mutex> lk(lifelong_mtx_);
       lifelong_busy_ = false;
-      if (!lifelong_stop_ && next_atlas && updated_sm > 0 && job.epoch == lifelong_epoch_) {
+      if (!lifelong_stop_ && job.epoch == lifelong_epoch_) {
+        lifelong_processed_ += batch.size();
+      }
+      if (!lifelong_stop_ && next_atlas && job.epoch == lifelong_epoch_) {
         lifelong_latest_atlas_ = next_atlas;
         lifelong_latest_epoch_ = job.epoch;
         // 保留已融合的补丁供持久化与下一次重建；仅发布完整的一组定位数据。

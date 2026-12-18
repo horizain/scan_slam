@@ -36,6 +36,7 @@
 
 #include "scan_slam/common/blackbox_recorder.hpp"
 #include "scan_slam/common/control_ipc.hpp"
+#include "scan_slam/common/gyro_history.hpp"
 #include "scan_slam/common/imu_scale_guard.hpp"
 #include "scan_slam/common/learned_descriptor.hpp"
 #include "scan_slam/common/map_field.hpp"
@@ -45,6 +46,7 @@
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/common/ssmap_checksum.hpp"
 #include "scan_slam/common/ssmap_rle.hpp"
+#include "scan_slam/common/version.hpp"
 #include "scan_slam/governor/cgroup_controller.hpp"
 #include "scan_slam/governor/governor.hpp"
 #include "scan_slam/localizer/localizer_core.hpp"
@@ -519,6 +521,14 @@ TEST(GateRegressionTest, SaveAndLoadSessionPreservesRawOdomEdgeKind) {
   const std::string path = "/tmp/sloc_gate_edge_kind.ssmap";
   std::string err;
   ASSERT_TRUE(mapper.saveSession(path, err)) << err;
+  std::ifstream file(path, std::ios::binary);
+  file.seekg(8);
+  std::uint32_t written = 0;
+  ASSERT_TRUE(file.read(reinterpret_cast<char*>(&written), sizeof(written)));
+  EXPECT_EQ(
+      std::string(sloc::schema_versions_string()).find("ssmap:" + std::to_string(written) + ","),
+      0u);
+  file.close();
   MapperCore loaded(cfg);
   ASSERT_TRUE(loaded.loadSession(path, err)) << err;
   std::remove(path.c_str());
@@ -774,52 +784,60 @@ TEST(GateRegressionTest, CgroupControllerEnablesSubtreeAfterThreadedAndCleansPid
   EXPECT_EQ(ctrl_val, "+cpuset");
 }
 
-TEST(GateRegressionTest, SparseScansMustKeepGlobalCompetitorsDuringRotation) {
-  for (int id : {17, 161}) {
-    SCOPED_TRACE(id);
-    const auto grid = id == 17 ? sloc::sim::make_warehouse() : sloc::sim::make_twin_rooms();
-    std::mt19937 poses(165);
-    const auto gt = sloc::sim::random_free_poses(grid, 350, poses, 0.6).at(id);
-    sloc::sim::ScanSimConfig sim;
-    sim.beams = 90;
-    sim.noise_std = 0.01;
-    sloc::PipelineConfig cfg;
-    cfg.enable_resource_governor = false;
-    // Explicitly remove wall-clock jitter from this geometry regression (including sanitizer runs).
-    cfg.global_worker.max_time_ms = 0.0;
-    LocalizerPipeline pipeline(cfg);
-    ASSERT_TRUE(pipeline.load_map(grid));
-    ASSERT_TRUE(pipeline.request_global(true, 1.0));
-    bool locked = false;
-    for (int i = 0; i < 25; ++i) {
-      const int step = std::max(0, i - 1);
-      const Pose2 odom(0, 0, -0.05 * step);
-      const Pose2 current = gt * odom;
-      std::mt19937 noise(5000 + id + step);
-      const auto scan = sloc::sim::make_scan(grid, current, sim, noise);
-      const double stamp = 1.0 + i * 0.1;
-      pipeline.push_odom(stamp, odom);
-      const auto result = pipeline.process_scan(stamp, scan);
-      if (result.accepted || result.state == LocState::TRACKING) {
-        EXPECT_LT(std::hypot(current.x - result.pose.x, current.y - result.pose.y), 0.30);
-        EXPECT_LT(std::abs(sloc::wrap_angle(current.theta - result.pose.theta)), 0.20);
-        locked = true;
-        break;
-      }
-      if (i == 0) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (pipeline.diagnostics_snapshot().worker_completed == 0 &&
-               std::chrono::steady_clock::now() < deadline) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        ASSERT_GT(pipeline.diagnostics_snapshot().worker_completed, 0u);
-      }
+void check_rotation(const OccupancyGrid& grid, int id, int beams, bool require_lock) {
+  SCOPED_TRACE(id);
+  std::mt19937 poses(165);
+  const auto gt = sloc::sim::random_free_poses(grid, 350, poses, 0.6).at(id);
+  sloc::sim::ScanSimConfig sim;
+  sim.beams = beams;
+  sim.noise_std = 0.01;
+  sloc::PipelineConfig cfg;
+  cfg.enable_resource_governor = false;
+  // Explicitly remove wall-clock jitter from this geometry regression (including sanitizer runs).
+  cfg.global_worker.max_time_ms = 0.0;
+  LocalizerPipeline pipeline(cfg);
+  ASSERT_TRUE(pipeline.load_map(grid));
+  ASSERT_TRUE(pipeline.request_global(true, 1.0));
+  bool locked = false;
+  for (int i = 0; i < 25; ++i) {
+    const int step = std::max(0, i - 1);
+    const Pose2 odom(0, 0, -0.05 * step);
+    const Pose2 current = gt * odom;
+    std::mt19937 noise(5000 + id + step);
+    const auto scan = sloc::sim::make_scan(grid, current, sim, noise);
+    const double stamp = 1.0 + i * 0.1;
+    pipeline.push_odom(stamp, odom);
+    const auto result = pipeline.process_scan(stamp, scan);
+    if (result.accepted || result.state == LocState::TRACKING) {
+      EXPECT_LT(std::hypot(current.x - result.pose.x, current.y - result.pose.y), 0.30);
+      EXPECT_LT(std::abs(sloc::wrap_angle(current.theta - result.pose.theta)), 0.20);
+      locked = true;
+      break;
     }
-    // Waiting for more evidence is acceptable in the warehouse. The twins are distinguishable.
-    if (id == 161) {
-      EXPECT_TRUE(locked);
+    if (i == 0) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (pipeline.diagnostics_snapshot().worker_completed == 0 &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      ASSERT_GT(pipeline.diagnostics_snapshot().worker_completed, 0u);
     }
   }
+  if (require_lock) {
+    EXPECT_TRUE(locked);
+  }
+}
+
+TEST(GateRegressionTest, SparseScansMustKeepGlobalCompetitorsDuringRotation) {
+  check_rotation(sloc::sim::make_warehouse(), 17, 90, false);
+  check_rotation(sloc::sim::make_twin_rooms(), 161, 90, true);
+}
+
+TEST(GateRegressionTest, DenseBevMustCheckCompetitorsOutsideLocalAnchors) {
+  // The twins and hall used to accept a false peak on the second (identical) scan.
+  check_rotation(sloc::sim::make_warehouse(), 0, 360, false);
+  check_rotation(sloc::sim::make_twin_rooms(), 14, 360, false);
+  check_rotation(sloc::sim::make_open_hall(), 20, 360, true);
 }
 
 TEST(GateRegressionTest, SingleLevelWindowReportsTimeoutAndStillSupportsUnlimitedSearch) {
@@ -930,6 +948,77 @@ TEST(GateRegressionTest, BevEligibilityAndIndexBuildRespectBudgetAndFiniteSuppor
   EXPECT_FALSE(index.empty());
   EXPECT_FALSE(index.buildWithin(field, 2.0, 0.000001));
   EXPECT_TRUE(index.empty());
+}
+
+TEST(GateRegressionTest, GyroHistorySplitsIntervalsAndDoesNotBridgeGaps) {
+  sloc::GyroHistory history;
+  double dt = 0.0;
+  ASSERT_TRUE(history.push(10.0, 1.0, 0.2, dt));
+  ASSERT_TRUE(history.push(10.1, 1.0, 0.2, dt));
+  const auto prefix = history.integrate(10.0, 10.15, true);
+  EXPECT_NEAR(prefix.yaw, 0.15, 1e-9);
+  ASSERT_TRUE(history.push(10.2, 3.0, 0.2, dt));
+  EXPECT_DOUBLE_EQ(history.integrate(10.0, 10.15, true).yaw, prefix.yaw);
+  EXPECT_NEAR(history.integrate(10.15, 10.2, true).yaw, 0.125, 1e-9);
+  ASSERT_FALSE(history.push(11.0, 5.0, 0.2, dt));
+  EXPECT_DOUBLE_EQ(history.integrate(10.2, 11.0, false).dt, 0.0);
+  EXPECT_EQ(history.window(10.1).size(), 3u);
+  EXPECT_EQ(history.window(11.0).size(), 1u);
+}
+
+TEST(GateRegressionTest, TwistIgnoresFutureGyroAndKeepsEarlierSamples) {
+  sloc::PipelineConfig cfg;
+  cfg.core.use_imu_yaw = true;
+  cfg.enable_resource_governor = false;
+  LocalizerPipeline pipe(cfg);
+  pipe.push_odom(10.0, {}, 1.0, 0.0, 0.1);
+  pipe.push_odom(10.1, Pose2(0.1, 0.0, 0.01), 1.0, 0.0, 0.1);
+  double vx = 0, vy = 0, wz = 0;
+  ASSERT_TRUE(pipe.push_imu_gyro(10.04, 0.6));
+  ASSERT_TRUE(pipe.push_imu_gyro(10.09, 2.0));
+  pipe.estimate_twist(10.0, 0.05, vx, vy, wz);
+  EXPECT_NEAR(wz, 0.1, 1e-6);
+  pipe.estimate_twist(10.04, 0.05, vx, vy, wz);
+  EXPECT_DOUBLE_EQ(wz, 0.6);
+  pipe.estimate_twist(10.10, 0.05, vx, vy, wz);
+  EXPECT_DOUBLE_EQ(wz, 2.0);
+}
+
+TEST(GateRegressionTest, MapperIntegratesOnlyGyroThroughScanTime) {
+  const auto world = sloc::sim::make_warehouse();
+  std::mt19937 rng(77);
+  const auto first = sloc::sim::make_scan(world, Pose2(4, 3, 0.1), {}, rng);
+  Scan weak;
+  for (int i = 0; i < 60; ++i) {
+    weak.points.emplace_back(20.0 + 0.02 * i, 10.0);
+  }
+  for (bool early : {true, false}) {
+    MapperPipelineConfig cfg;
+    cfg.auto_record.enabled = false;
+    cfg.enable_resource_governor = false;
+    cfg.core.use_imu = true;
+    MapperPipeline mapper(cfg);
+    ASSERT_TRUE(mapper.process_scan(10.0, first).keyframe_inserted);
+    for (double t : {10.0, 10.05, 10.10}) {
+      ASSERT_TRUE(mapper.push_imu_gyro(t, 0.0));
+    }
+    auto push_turn = [&]() {
+      ASSERT_TRUE(mapper.push_imu_gyro(10.15, 2.0));
+      ASSERT_TRUE(mapper.push_imu_gyro(10.20, 2.0));
+    };
+    if (early) {
+      push_turn();
+    }
+    const auto a = mapper.process_scan(10.10, weak);
+    if (!early) {
+      push_turn();
+    }
+    const auto b = mapper.process_scan(10.20, weak);
+    ASSERT_FALSE(a.match_accepted);
+    ASSERT_FALSE(b.match_accepted);
+    EXPECT_NEAR(a.pose.theta, 0.0, 1e-6);
+    EXPECT_NEAR(b.pose.theta, 0.2, 1e-6);
+  }
 }
 
 }  // namespace
