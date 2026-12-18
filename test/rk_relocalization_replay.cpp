@@ -19,11 +19,13 @@
 #include <cstddef>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/common/version.hpp"
 #include "scan_slam/localizer/localizer_pipeline.hpp"
@@ -85,6 +87,65 @@ sloc::PipelineConfig config() {
   cfg.global_worker.max_time_ms = 250;
   cfg.map_max_memory_mb = 512;
   return cfg;
+}
+
+// Decouple alias rejection from the scheduler. An incomplete set of peaks can
+// expose one of these corridor poses without its close competitor. Only the
+// test supplies the peak. The matcher and the scans are the production ones.
+bool check_aliases(const sloc::SlocRawDataset& data, const std::string& map) {
+  sloc::OccupancyGrid grid;
+  std::string error;
+  auto field = std::make_shared<sloc::MapField>();
+  if (!sloc::load_map_yaml(map, grid, error) || !field->build(grid, .2)) {
+    std::cerr << "Cannot prepare alias check " << error << '\n';
+    return false;
+  }
+  const auto check = [&](std::size_t first, std::size_t target, sloc::Pose2 peak, bool positive,
+                         bool truncated = false) {
+    sloc::LocalizerCore core(config().core);
+    core.set_map(field);
+    core.set_matcher(sloc::make_matcher("composed"));
+    if (!core.request_global(true))
+      return false;
+    std::size_t i = first;
+    bool supplied = false;
+    core.set_global_multi_fn([&](const sloc::Scan&) {
+      sloc::GlobalResult result;
+      if (i == target) {
+        supplied = true;
+        result.valid = true;
+        result.pose = peak;
+        result.timed_out = truncated;
+        result.score = .9;
+        result.source = "bnb";
+      }
+      return result;
+    });
+    const auto origin = data.scans.at(first).odom_pose.inverse();
+    for (; i <= target + 3; ++i) {
+      const auto& frame = data.scans.at(i);
+      core.on_odom(origin * frame.odom_pose);
+      const auto out = core.on_scan(frame.scan);
+      const bool tracking = out.state == sloc::LocState::TRACKING;
+      if (!positive && (out.accepted || tracking)) {
+        std::cerr << "Accepted incompatible peak from " << target << " at " << i << '\n';
+        return false;
+      }
+      if (positive && i == target &&
+          (!out.accepted || !tracking || (out.pose.trans() - peak.trans()).norm() > .2 ||
+           std::abs(sloc::wrap_angle(out.pose.theta - peak.theta)) > .1)) {
+        std::cerr << "Rejected positive control at " << target << '\n';
+        return false;
+      }
+    }
+    return supplied;
+  };
+  return check(1330, 1335, {-9.05444, 10.9614, 1.95745}, true) &&
+         check(3897, 3900, {-16.4612, 1.90011, .511078}, false, true) &&
+         check(3897, 3900, {-16.4612, 1.90011, .511078}, false) &&
+         check(4479, 4559, {-16.2236, 1.22929, 2.43516}, false) &&
+         check(4479, 4560, {-16.194, 1.29402, 2.52038}, false) &&
+         check(4479, 4561, {-14.9092, 2.16595, 2.62014}, false);
 }
 
 bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_t first,
@@ -166,9 +227,10 @@ int main(int argc, char** argv) {
   const std::string mode = argc == 4 ? argv[3] : "";
   const bool sweep =
       mode.size() == 6 && mode.compare(0, 5, "sweep") == 0 && mode[5] >= '0' && mode[5] <= '3';
-  if (mode != "full" && mode != "cold" && mode != "hard" && mode != "shifted" && !sweep) {
+  if (mode != "full" && mode != "cold" && mode != "hard" && mode != "shifted" &&
+      mode != "aliases" && !sweep) {
     std::cerr << "Usage: rk_relocalization_replay merged.slocraw map.yaml "
-                 "full|cold|hard|shifted|sweep[0-3]\n";
+                 "full|cold|hard|shifted|aliases|sweep[0-3]\n";
     return 1;
   }
   std::cerr << sloc::version_banner() << "\n";
@@ -194,6 +256,8 @@ int main(int argc, char** argv) {
         !(std::abs(s.stamp_s - data.mapper_results[i].stamp_s) < 0.0001))
       return 3;
   }
+  if (mode == "aliases")
+    return check_aliases(data, argv[2]) ? 0 : 5;
   std::cout
       << "idx,t,req,state,ok,x,y,yaw,rx,ry,ryaw,d,a,score,inlier,start_lag_ms,scan_ms,"
          "end_lag_ms,next_ms,global_cpu_ms,busy,completed,drops,lost_timeout,npts,ox,oy,oyaw,gyro\n"

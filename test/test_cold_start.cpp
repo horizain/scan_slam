@@ -155,6 +155,43 @@ TEST(ColdSearchBounds, TruncatedWarehouseMatchCannotBecomeATrackingLock) {
   FAIL() << "Complete search could not replace the timed-out hypothesis";
 }
 
+TEST(ColdSearchBounds, DenseUnanchoredSearchWaitsForACompleteRetryEvenAtHighScore) {
+  const auto grid = sim::make_warehouse(.05);
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(grid, .20));
+  sim::ScanSimConfig sensor;
+  sensor.beams = 1680;
+  sensor.noise_std = .01;
+  std::mt19937 rng(42);
+  const Pose2 truth(6., 5., .7);
+  const auto scan = sim::make_scan(grid, truth, sensor, rng);
+  ASSERT_TRUE(supports_cold_scan(scan));
+  LocalizerCore core(CoreConfig{});
+  core.set_map(field);
+  core.set_matcher(make_matcher("composed"));
+  core.on_odom({});
+  ASSERT_TRUE(core.request_global(true));
+  bool partial = true;
+  core.set_global_multi_fn([&](const Scan&) {
+    GlobalResult result;
+    result.valid = true;
+    result.timed_out = partial;
+    result.pose = truth;
+    result.score = .99;
+    return result;
+  });
+  for (int i = 0; i < 8; ++i) {
+    const auto out = core.on_scan(scan);
+    EXPECT_FALSE(out.accepted) << i;
+    EXPECT_NE(out.state, LocState::TRACKING) << i;
+  }
+  partial = false;
+  const auto retry = core.on_scan(scan);
+  EXPECT_TRUE(retry.accepted);
+  EXPECT_EQ(retry.state, LocState::TRACKING);
+  EXPECT_LT((retry.pose.trans() - truth.trans()).norm(), .20);
+}
+
 TEST(ColdSearchBounds, CoarseMapAndViewBudget) {
   OccupancyGrid grid;
   grid.width = 2000;
@@ -205,6 +242,37 @@ TEST_F(ColdStartTest, RejectsRaysBehindAnInterveningWallEvenIfEndpointsMatch) {
   MapField walls;
   ASSERT_TRUE(walls.build(obstructed, .20));
   EXPECT_FALSE(cold_pose_visible(walls, view.odom, *view.scan));
+}
+
+TEST_F(ColdStartTest, LongClearRaysCannotHideManyShortWallCrossings) {
+  OccupancyGrid grid;
+  grid.width = 480;
+  grid.height = 280;
+  grid.resolution = .05;
+  grid.cells.resize(grid.width * grid.height);
+  const auto wall = [&](int x) {
+    for (int y = 0; y < grid.height; ++y) {
+      grid.cells[y * grid.width + x] = 100;
+    }
+  };
+  wall(120);
+  wall(400);
+  const Pose2 pose(8., 7., 0.);
+  Scan scan;
+  for (int i = 0; i < 48; ++i) {
+    const double y = (i - 23.5) * .20;
+    for (double x : {-1.975, 12.025}) {
+      scan.points.insert(scan.points.end(), 6, Vec2(x, y));
+    }
+  }
+  MapField f;
+  ASSERT_TRUE(f.build(grid, .2));
+  ASSERT_TRUE(cold_pose_visible(f, pose, scan));
+  // All endpoints still hit walls. Only about a tenth of the total path
+  // is obstructed, but half the independent returns are now impossible.
+  wall(140);
+  ASSERT_TRUE(f.build(grid, .2));
+  EXPECT_FALSE(cold_pose_visible(f, pose, scan));
 }
 
 TEST_F(ColdStartTest, UnobservedFloorNeedsStrongUnobstructedEndpoints) {

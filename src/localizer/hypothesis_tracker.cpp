@@ -1131,6 +1131,10 @@ bool LocalizerCore::confirm_recovery(const Pose2 & prior, const Scan & scan, Cor
   {
     return false;
   }
+  if (!first_fix_ && !detail::cold_pose_visible(*field_, mr.pose, scan)) {
+    track.count = 0;
+    return false;
+  }
   commit_global_tracking_lock(
     mr.pose, mr.covariance, obs.static_score, obs.static_inlier, {}, out);
   out.diag.local_recovery = true;
@@ -1283,10 +1287,12 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         {
           return true;
         }
-        // An incomplete search cannot disprove a continuous odometry track.
-        // Ask for a fresh search rather than integrating only the surviving peak.
+        // A truncated cold search can return only the mirrored corridor.
+        // Consecutive local fits in that basin cannot exclude a missing rival.
+        const bool incomplete_cold = !first_fix_ && has_odom_ && cfg_.use_visibility_check &&
+          gres.timed_out && detail::supports_cold_scan(active_scan);
         const bool unsupported = (!first_fix_ || jump) && !has_external_anchor_ &&
-          !supports_new_basin(best.pose, active_scan);
+          (incomplete_cold || !supports_new_basin(best.pose, active_scan));
         const bool weak_jump = jump && has_odom_ && !has_external_anchor_ &&
           (uncertain || best.eff_score < 0.85 || best.inlier < 0.75);
         if (timed_out_ambiguous || unsupported || weak_jump || (!uncertain && below_min_floor)) {

@@ -39,6 +39,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Cell = std::pair<int, int>;
+// A single-view fix must satisfy the same obstruction bound as a multi-view fit.
+constexpr double kMaxBlockedFraction = .13;
 struct Ray {
   Vec2 end;
   Vec2 origin;
@@ -384,7 +386,7 @@ double verify(const MapField& field, const Evidence& e, const Pose2& p, double i
     hits += tr.hit * std::max(0., 1. - tr.unknown / std::min(1., r) - tr.blocked / r);
   }
   hits /= e.surface.points.size();
-  if (hits < .30 || unknown > .04 * total || blocked > .13 * total) {
+  if (hits < .30 || unknown > .04 * total || blocked > kMaxBlockedFraction * total) {
     return -1.;
   }
   // Long views into side branches constrain corridor aliases. Range leverage
@@ -430,7 +432,7 @@ bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& sca
   add_view({}, scan, voxels, nullptr);
   const Eigen::Rotation2Dd rot(pose.theta);
   double total = 0., blocked = 0., unknown = 0.;
-  std::size_t i = 0, count = 0, visible = 0;
+  std::size_t i = 0, count = 0, visible = 0, occluded = 0;
   const std::size_t step = std::max<std::size_t>(1, (voxels.size() + 255) / 256);
   for (const auto& entry : voxels) {
     if (i++ % step != 0) {
@@ -441,12 +443,17 @@ bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& sca
     ++count;
     if (tr.hit > .45 && tr.blocked < .4) {
       ++visible;
+    } else if (tr.blocked > .5) {
+      ++occluded;
     }
     total += ray.range;
     blocked += tr.blocked;
     unknown += tr.unknown;
   }
-  if (!(total > 0.) || blocked > .20 * total) {
+  // Long rays down a hallway can dominate path length while a large
+  // share of short rays go through a partition. Require two independent
+  // visible endpoints per clearly occluded endpoint as well.
+  if (!(total > 0.) || blocked > kMaxBlockedFraction * total || visible < 2 * occluded) {
     return false;
   }
   // A mapped wall can be visible across unobserved floor. In this case

@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -608,6 +609,7 @@ class MapperCore {
     double dth{0.0};
     double bg_var_pred{0.0};
     Pose2 eff_odom_delta{};
+    Pose2 pred_delta{};
     Pose2 prev_pose{};
     Pose2 prior_world{};
     Pose2 world_to_sm{};
@@ -616,6 +618,30 @@ class MapperCore {
     MatchOptions mopt{};
     Eigen::Matrix4d P4_pred{Eigen::Matrix4d::Zero()};
   };
+
+  // Hold only the unwritten tail after a loop request. Cache sensor increments,
+  // not world poses, so each prediction uses the corrected preceding estimate.
+  struct PendingScan {
+    Scan scan;
+    Pose2 odom_delta;
+    bool has_odom;
+    bool has_imu;
+    double imu_dyaw;
+    double imu_dt;
+  };
+  struct PendingLoop {
+    int kf_id;
+    int submap_id;
+    Pose2 pose;
+    double bias;
+    double bias_variance;
+    ImuScaleGuard scale_guard;
+    std::vector<PendingScan> scans;
+  };
+  std::optional<PendingLoop> pending_loop_;
+  void predictFrontendPrior(FrontendPriorStep& prior, const Pose2& prev_pose, bool has_odom,
+                            std::uint32_t& fault_flags) const;
+  void reconcileFrontendTail(const Pose2& tail_corr, int optimized_kf);
 
   struct FrontendMatchStep {
     MatchResult mr{};
@@ -630,7 +656,7 @@ class MapperCore {
   FrontendPriorStep buildFrontendPrior(const Pose2& odom_delta, bool has_odom,
                                        std::uint32_t& fault_flags);
   FrontendMatchStep runFrontendScanMatch(const Scan& scan, FrontendPriorStep& prior, bool has_odom,
-                                         std::uint32_t& fault_flags);
+                                         std::uint32_t& fault_flags, bool record_stats = true);
   double updateWarmupGyroBias(double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
                               double bg_var_pred, double r_theta, std::uint32_t& fault_flags);
   void fuseFrontendPosterior(const FrontendPriorStep& prior, const FrontendMatchStep& match,

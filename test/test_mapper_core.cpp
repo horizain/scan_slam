@@ -2146,6 +2146,112 @@ TEST(MapperCoreTest, RefinedLocalLoopStaysInsideOriginalSearchWindow)
   EXPECT_FALSE(accepted.used_global_fallback);
 }
 
+namespace
+{
+void checkDelayedLoop(int delay, bool ieskf)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(515);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+  MapperConfig cfg;
+  cfg.use_imu = true;
+  cfg.enable_frontend_ieskf = ieskf;
+  cfg.gyro_bias_init_var = 0.005;
+  cfg.async_loop_closure = true;
+  cfg.loop_check_every_n_keyframes = 1;
+  cfg.submap_num_scans = 8;
+  cfg.keyframe_dist_m = 0.18;
+  cfg.require_local_loop_consistency = false;
+  MapperCore early(cfg);
+  MapperCore late(cfg);
+  MapperCore expired(cfg);
+
+  Pose2 gt(5.0, 5.0, 0.0);
+  MapperUpdate update;
+  int frame = 0;
+  for (; frame < 30; ++frame) {
+    if (frame > 0) {
+      gt = gt * Pose2(0.25, 0.0, 0.0);
+    }
+    const auto scan = sim::make_scan(wh, gt, scfg, rng);
+    for (auto * core : {&early, &late, &expired}) {
+      core->onImuGyro(0.001, 0.1);
+      update = core->processScan(0.1 * frame, scan, gt);
+    }
+    if (update.loop_check_due && early.numFinishedSubmaps() > 0u) {
+      break;
+    }
+  }
+  ASSERT_TRUE(update.loop_check_due);
+  const int id = update.keyframe_id;
+  ASSERT_GT(id, 0);
+  LoopWorkerResult result;
+  result.found = true;
+  result.kf_id = id;
+  for (int k = 0; k <= id; ++k) {
+    result.optimized_poses.push_back(early.keyframePose(k));
+  }
+  // The live submap anchor is unchanged, but the graph tail moves laterally.
+  const Pose2 correction(0.01, 0.055, 0.004);
+  result.optimized_poses.back() = correction * result.optimized_poses.back();
+  result.edge = {0, id, early.keyframePose(0).inverse() * result.optimized_poses.back(),
+    Eigen::Matrix3d::Identity() * 20.0, true};
+  ASSERT_EQ(early.applyAsyncLoopResults({result}), 1);
+  for (int i = 1; i <= delay; ++i) {
+    gt = gt * Pose2(0.018, 0.0, 0.002);
+    const auto scan = sim::make_scan(wh, gt, scfg, rng);
+    for (auto * core : {&early, &late, &expired}) {
+      core->onImuGyro(0.024, 0.1);
+      const auto u = core->processScan(0.1 * (frame + i), scan, gt);
+      ASSERT_TRUE(u.map_write_allowed);
+      ASSERT_FALSE(u.keyframe_inserted);
+    }
+  }
+  const auto late_before = late.currentPose();
+  const auto direct = late.ieskfDirectFrames();
+  const auto fallback = late.ieskfFallbackFrames();
+  const auto rigid = (result.optimized_poses.back() * late.keyframePose(id).inverse()) * late_before;
+  ASSERT_GT((rigid.trans() - early.currentPose().trans()).norm(), 1e-4);
+  ASSERT_EQ(late.applyAsyncLoopResults({result}), 1);
+  EXPECT_EQ(late.ieskfDirectFrames(), direct);
+  EXPECT_EQ(late.ieskfFallbackFrames(), fallback);
+  EXPECT_EQ(late.numKeyframes(), early.numKeyframes());
+  EXPECT_NEAR((late.currentPose().trans() - early.currentPose().trans()).norm(), 0.0, 1e-10);
+  EXPECT_NEAR(late.currentPose().theta, early.currentPose().theta, 1e-10);
+  EXPECT_NEAR(late.gyroBias(), early.gyroBias(), 1e-10);
+
+  // An empty frame or a fifth unwritten scan expires the entire tail.
+  const auto extra = delay == 1 ? Scan{} : sim::make_scan(wh, gt, scfg, rng);
+  const double next_stamp = 0.1 * (frame + delay + 1);
+  const auto u = expired.processScanWithDelta(next_stamp, extra, Pose2{});
+  ASSERT_FALSE(u.keyframe_inserted);
+  const auto fallback_pose =
+    (result.optimized_poses.back() * expired.keyframePose(id).inverse()) * expired.currentPose();
+  ASSERT_EQ(expired.applyAsyncLoopResults({result}), 1);
+  EXPECT_NEAR((expired.currentPose().trans() - fallback_pose.trans()).norm(), 0.0, 1e-10);
+  EXPECT_NEAR(expired.currentPose().theta, fallback_pose.theta, 1e-10);
+
+  const Pose2 delta(0.28, 0.0, 0.0);
+  const auto next_scan = sim::make_scan(wh, gt * delta, scfg, rng);
+  for (auto * core : {&early, &late}) {
+    core->onImuGyro(0.002, 0.1);
+    ASSERT_TRUE(core->processScanWithDelta(next_stamp, next_scan, delta).keyframe_inserted);
+  }
+  EXPECT_NEAR((late.currentPose().trans() - early.currentPose().trans()).norm(), 0.0, 1e-10);
+  EXPECT_NEAR(late.gyroBias(), early.gyroBias(), 1e-10);
+}
+}  // namespace
+
+TEST(MapperCoreTest, LateLoopReconcilesOnlyTheUnwrittenTailWithoutDoubleCountingImu)
+{
+  checkDelayedLoop(1, true);
+  checkDelayedLoop(4, true);
+  checkDelayedLoop(4, false);
+}
+
 TEST(MapperCoreTest, EvaluatedCacheHitsSurviveRebuildUnderFieldLimit)
 {
   const auto wh = sim::make_warehouse(0.05);

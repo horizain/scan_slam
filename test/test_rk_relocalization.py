@@ -354,6 +354,8 @@ class TestRecording(unittest.TestCase):
                     sha.update(block)
             self.assertEqual(sha.hexdigest(), expected, name)
         exe = os.getenv('SCAN_SLAM_RK_REPLAY_BIN', 'build/rk_relocalization_replay')
+        subprocess.run([exe, root / 'merged.slocraw', root / 'map.yaml', 'aliases'],
+                       check=True, timeout=60)
         with tempfile.TemporaryDirectory() as tmp:
             for mode in ('hard', 'cold', 'shifted', 'full'):
                 path = Path(tmp) / (mode + '.csv')

@@ -810,7 +810,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
 
   // 2. 插入新闭环边并直接应用后台稀疏 LM 求解结果（前端 O(N) 刚体尾段传播，零求解阻塞）
   int added = 0;
-  const std::vector<Pose2>* latest_poses = nullptr;
+  const LoopWorkerResult* latest = nullptr;
   bool any_deferred_opt = false;
   for (const auto& r : results) {
     if (!r.found) {
@@ -856,7 +856,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
         }
       }
       if (!r.optimized_poses.empty() && r.optimized_poses.size() <= graph_.numNodes()) {
-        latest_poses = &r.optimized_poses;
+        latest = &r;
       } else if (r.deferred_opt) {
         any_deferred_opt = true;
       }
@@ -866,13 +866,14 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
     return 0;
   }
 
-  if (latest_poses != nullptr) {
-    const std::size_t n_opt = latest_poses->size();
+  if (latest != nullptr) {
+    const auto& latest_poses = latest->optimized_poses;
+    const std::size_t n_opt = latest_poses.size();
     const Pose2 old_anchor = graph_.nodePose(static_cast<int>(n_opt - 1u));
-    const Pose2 new_anchor = (*latest_poses)[n_opt - 1u];
+    const Pose2 new_anchor = latest_poses[n_opt - 1u];
     const Pose2 tail_corr = new_anchor * old_anchor.inverse();
     for (std::size_t i = 0; i < n_opt; ++i) {
-      graph_.setNodePose(static_cast<int>(i), (*latest_poses)[i]);
+      graph_.setNodePose(static_cast<int>(i), latest_poses[i]);
     }
     const std::size_t n_total = graph_.numNodes();
     for (std::size_t k = n_opt; k < n_total; ++k) {
@@ -883,6 +884,10 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
       last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
       local_smoother_.rebaseFromGraph(graph_);
       resetPoseCovarianceKeepBias();
+      if (n_opt == n_total && latest->kf_id == keyframes_.back().id &&
+          latest->edge.to_id == latest->kf_id) {
+        reconcileFrontendTail(tail_corr, latest->kf_id);
+      }
     }
     online_calib_.break_continuity();
     // 异步后端单次仅把当前 r.edge 纳入 worker_graph 优化，批次中其余边或 PCM 历史边需待下次全图优化
