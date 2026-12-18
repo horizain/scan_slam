@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Opt-in 1x replay. Mapper poses are a comparison trace, never a localization input.
+// Opt-in 1x replay. Recorded mapper poses never provide a localization hint.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -20,12 +20,14 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "scan_slam/common/map_io.hpp"
+#include "scan_slam/common/sim_world.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/common/version.hpp"
 #include "scan_slam/localizer/localizer_pipeline.hpp"
@@ -87,6 +89,63 @@ sloc::PipelineConfig config() {
   cfg.global_worker.max_time_ms = 250;
   cfg.map_max_memory_mb = 512;
   return cfg;
+}
+
+// Recreate a timing-sensitive fix independently of the worker clock. Use the
+// recorded path only to generate ideal scans and relative wheel increments.
+// Neither the search nor the verifier gets an absolute pose hint.
+bool check_delayed_fix(const sloc::SlocRawDataset& data,
+                       const std::shared_ptr<sloc::MapField>& field) {
+  constexpr std::size_t start = 4389;
+  constexpr std::size_t query = 4417;
+  sloc::sim::ScanSimConfig sensor;
+  sensor.beams = 1680;
+  sensor.noise_std = .01;
+  const auto truth = [&](std::size_t i) { return data.mapper_results.at(i).pose; };
+  std::vector<sloc::Scan> scans;
+  for (std::size_t i = start; i <= query + 11; ++i) {
+    std::mt19937 noise(666 + i);
+    scans.push_back(sloc::sim::make_scan(field->grid(), truth(i), sensor, noise));
+  }
+  const auto& scan = scans.at(query - start);
+  const int stride = std::max(3, static_cast<int>((scan.points.size() + 255) / 256));
+  auto seed = sloc::global_correlative(*field, scan, stride,
+                                       sloc::compute_adaptive_ang_step(*field, scan), 8, 0.);
+  if (!seed.valid || seed.timed_out)
+    return false;
+  seed.source = "bnb";
+  for (const std::size_t delivery : {4424, 4425, 4426}) {
+    auto reply = seed;
+    const auto delta = truth(query).inverse() * truth(delivery);
+    reply.pose = reply.pose * delta;
+    for (auto& other : reply.alternates)
+      other = other * delta;
+    sloc::LocalizerCore core(config().core);
+    core.set_map(field);
+    core.set_matcher(sloc::make_matcher("composed"));
+    if (!core.request_global(true))
+      return false;
+    std::size_t i = start;
+    core.set_global_multi_fn(
+        [&](const sloc::Scan&) { return i == delivery ? reply : sloc::GlobalResult{}; });
+    const auto origin = truth(start).inverse();
+    for (; i <= delivery + 2; ++i) {
+      core.on_odom(origin * truth(i));
+      const auto out = core.on_scan(scans.at(i - start));
+      if (i < delivery) {
+        if (out.accepted || out.state == sloc::LocState::TRACKING)
+          return false;
+        continue;
+      }
+      const auto error = truth(i).inverse() * out.pose;
+      if (!out.accepted || out.state != sloc::LocState::TRACKING ||
+          !(error.trans().norm() < .30 && std::abs(sloc::wrap_angle(error.theta)) < .20)) {
+        std::cerr << "Delayed cold fix failed at " << i << " for delivery " << delivery << '\n';
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 // Decouple alias rejection from the scheduler. Replay the original peak sets
@@ -161,7 +220,7 @@ bool check_aliases(const sloc::SlocRawDataset& data, const std::string& map) {
          check(3897, 3900, {-16.4612, 1.90011, .511078}, false) &&
          check(4479, 4559, {-16.2236, 1.22929, 2.43516}, false) &&
          check(4479, 4560, {-16.194, 1.29402, 2.52038}, false) &&
-         check(4479, 4561, {-14.9092, 2.16595, 2.62014}, false);
+         check(4479, 4561, {-14.9092, 2.16595, 2.62014}, false) && check_delayed_fix(data, field);
 }
 
 bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_t first,

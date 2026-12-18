@@ -431,36 +431,59 @@ bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& sca
   std::map<Cell, Ray> voxels;
   add_view({}, scan, voxels, nullptr);
   const Eigen::Rotation2Dd rot(pose.theta);
-  double total = 0., blocked = 0., unknown = 0.;
-  std::size_t i = 0, count = 0, visible = 0, occluded = 0;
   const std::size_t step = std::max<std::size_t>(1, (voxels.size() + 255) / 256);
-  for (const auto& entry : voxels) {
-    if (i++ % step != 0) {
-      continue;
+  struct Visibility {
+    double total = 0., blocked = 0., unknown = 0.;
+    std::size_t count = 0, visible = 0, occluded = 0;
+
+    bool clear(double min_support) const {
+      return count >= 40 && visible >= min_support * count && blocked <= .05 * total &&
+             unknown <= .4 * total;
     }
-    const auto& ray = entry.second;
-    const auto tr = trace(field, pose.trans() + rot * ray.origin, pose.trans() + rot * ray.end);
-    ++count;
-    if (tr.hit > .45 && tr.blocked < .4) {
-      ++visible;
-    } else if (tr.blocked > .5) {
-      ++occluded;
+  };
+  const auto inspect = [&](const Vec2& offset) {
+    Visibility v;
+    std::size_t i = 0;
+    for (const auto& entry : voxels) {
+      if (i++ % step != 0) {
+        continue;
+      }
+      const auto& ray = entry.second;
+      const auto tr = trace(field, offset + rot * ray.origin, offset + rot * ray.end);
+      ++v.count;
+      if (tr.hit > .45 && tr.blocked < .4) {
+        ++v.visible;
+      } else if (tr.blocked > .5) {
+        ++v.occluded;
+      }
+      v.total += ray.range;
+      v.blocked += tr.blocked;
+      v.unknown += tr.unknown;
     }
-    total += ray.range;
-    blocked += tr.blocked;
-    unknown += tr.unknown;
-  }
+    return v;
+  };
+  const auto v = inspect(pose.trans());
   // Long rays down a hallway can dominate path length while a large
   // share of short rays go through a partition. Require two independent
   // visible endpoints per clearly occluded endpoint as well.
-  if (!(total > 0.) || blocked > kMaxBlockedFraction * total || visible < 2 * occluded) {
+  if (!(v.total > 0.) || v.blocked > kMaxBlockedFraction * v.total || v.visible < 2 * v.occluded) {
     return false;
   }
-  // A mapped wall can be visible across unobserved floor. In this case
-  // require strong direct endpoint support over independent voxels and
-  // very little obstruction. A real intervening wall still vetoes a fix.
-  const bool clear_returns = count >= 40 && visible >= .8 * count && blocked <= .05 * total;
-  return unknown <= .06 * total || (clear_returns && unknown <= .4 * total);
+  if (v.unknown <= .06 * v.total || v.clear(.8)) {
+    return true;
+  }
+  // A sub-cell change in the fitted pose can make a bundle of rays graze
+  // the corner of an occupied cell. For strong returns across unmapped floor
+  // recheck the entire scan together, never move individual rays to avoid a
+  // wall. Both axes must independently satisfy the original obstruction cap.
+  if (v.count < 40 || v.visible < .9 * v.count || v.unknown > .4 * v.total) {
+    return false;
+  }
+  const auto clear_axis = [&](const Vec2& shift) {
+    return inspect(pose.trans() + shift).clear(.9) || inspect(pose.trans() - shift).clear(.9);
+  };
+  const double delta = std::min(.01, grid.resolution / 8.);
+  return clear_axis(Vec2(delta, 0.)) && clear_axis(Vec2(0., delta));
 }
 
 GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, double budget_ms,

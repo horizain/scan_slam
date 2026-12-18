@@ -414,7 +414,7 @@ endfunction()
 
 if(BUILD_TESTING)
   add_executable(rk_relocalization_replay test/rk_relocalization_replay.cpp)
-  target_link_libraries(rk_relocalization_replay PRIVATE scan_slam_core)
+  target_link_libraries(rk_relocalization_replay PRIVATE scan_slam_core scan_slam_sim_lib)
   target_compile_options(rk_relocalization_replay PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 
   if(SLOC_BUILD_ROS)

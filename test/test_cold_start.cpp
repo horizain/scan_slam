@@ -322,6 +322,44 @@ TEST_F(ColdStartTest, LongClearRaysCannotHideManyShortWallCrossings) {
   EXPECT_FALSE(cold_pose_visible(f, pose, scan));
 }
 
+TEST(ColdSearchBounds, GrazingACellCornerIsDifferentFromCrossingAThinPartition) {
+  OccupancyGrid grid;
+  grid.width = 560;
+  grid.height = 400;
+  grid.resolution = .05;
+  grid.cells.resize(grid.width * grid.height);
+  for (int y = 0; y < grid.height; ++y) {
+    grid.cells[y * grid.width + 20] = 100;
+    grid.cells[y * grid.width + 520] = 100;
+    for (int x = 50; x < 70; ++x) {
+      grid.cells[y * grid.width + x] = -1;
+    }
+  }
+  Scan scan;
+  for (int i = -23; i <= 23; ++i) {
+    scan.points.insert(scan.points.end(), 12, Vec2(-2.975, i * .2 + .025));
+  }
+  scan.points.insert(scan.points.end(), 12, Vec2(22.025, 14.025));
+  const Pose2 fit(4., 4., 0.);
+  const Pose2 truth(4.00625, 3.99375, 0.);
+  // All endpoints hit mapped walls. A shift of less than 1 cm makes
+  // the long beam clip the corner of a 5 cm cell, obscuring about 7.5%
+  // of total ray length at the fitted pose.
+  grid.cells[190 * grid.width + 252] = 100;
+  MapField map;
+  ASSERT_TRUE(map.build(grid, .2));
+  ASSERT_TRUE(cold_pose_visible(map, truth, scan));
+  EXPECT_TRUE(cold_pose_visible(map, fit, scan));
+  // Extend just this cell into a one-cell-thick partition. A majority
+  // of good endpoints must not conceal a genuine wall crossing.
+  for (int y = 180; y <= 200; ++y) {
+    grid.cells[y * grid.width + 252] = 100;
+  }
+  ASSERT_TRUE(map.build(grid, .2));
+  EXPECT_FALSE(cold_pose_visible(map, fit, scan));
+  EXPECT_FALSE(cold_pose_visible(map, truth, scan));
+}
+
 TEST_F(ColdStartTest, UnobservedFloorNeedsStrongUnobstructedEndpoints) {
   const auto& view = query.views.back();
   auto partial = room(false);
