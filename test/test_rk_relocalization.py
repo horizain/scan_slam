@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+# Copyright 2026 ruijianding
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Guard real 1x replays using independent gyro and wheel heading checks."""
+
+import csv
+import hashlib
+import math
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import tempfile
+import unittest
+
+
+FIXTURE = {
+    'merged.slocraw': '476aa1457fe81cfe68fbd8c31e223b8c7fa51093a428cca355fdd425e1334521',
+    'map.yaml': '94453bbc4e2ef1413e2a90489738aa4d32ab71161d960ff7a435c880887f9861',
+    'map.pgm': 'c4f3ff49f514cb2f1e69098418f8c2d0e197a3dd5052d9ea8b8c1723a2cfecc3',
+}
+COLD = (1330, 3458, 3591, 3857, 3990, 4123, 4389, 4655, 4788)
+STRIDE = 133
+COUNT = 6671
+REQUESTS = tuple(range(0, COUNT - STRIDE // 2, STRIDE))
+
+
+def angle(delta):
+    return abs(math.remainder(delta, math.tau))
+
+
+def read_trace(path):
+    with path.open(newline='', encoding='utf-8') as stream:
+        return [{k: v if k == 'state' else float(v) for k, v in row.items()}
+                for row in csv.DictReader(stream)]
+
+
+def check_pose(row, before):
+    """Reject contradictions only when both traces disagree with the reported pose."""
+    turned = row['yaw'] - before['yaw']
+    if (before['a'] < 0.2 and angle(turned - row['gyro'] + before['gyro']) > 2.8 and
+            angle(turned - row['oyaw'] + before['oyaw']) > 2.8):
+        raise ValueError(f"Reversed against wheel and gyro at {row['idx']}")
+    if row['a'] > 1 and angle(row['yaw'] - row['oyaw']) > 1:
+        raise ValueError(f"Heading disagreement at {row['idx']}")
+    # Mapping and wheel frames start together in this specific recording.
+    # Recorded mapper output alone can differ from the optimized map by 2.8 m.
+    if row['d'] > 5 and math.hypot(row['x'] - row['ox'], row['y'] - row['oy']) > 5:
+        raise ValueError(f"Position disagreement at {row['idx']}")
+
+
+def measure(rows, cold):
+    """Count every scheduled request, including denied and unresolved requests."""
+    starts = COLD if cold else REQUESTS
+    expected = ([i for j in starts for i in range(j, j + STRIDE)] if cold
+                else list(range(COUNT)))
+    if [r['idx'] for r in rows] != expected:
+        raise ValueError('Missing, duplicate or out-of-order frames')
+    if [r['idx'] for r in rows if r['req']] != list(starts):
+        raise ValueError('Unexpected request schedule')
+    for r in rows:
+        if not all(math.isfinite(v) for k, v in r.items() if k != 'state'):
+            raise ValueError('Nonfinite output')
+    windows = {r['idx']: i for i, r in enumerate(rows) if r['req']}
+    latencies, aligned, missed = [], [], []
+    for i, start in enumerate(starts):
+        pos = windows[start]
+        end = windows[starts[i + 1]] if i + 1 < len(starts) else len(rows)
+        origin = rows[pos]
+        before = rows[pos - 1] if pos and not cold else origin
+        locked = [r for r in rows[pos:end] if r['ok'] == 1 and r['state'] == 'T']
+        for row in locked:
+            check_pose(row, before)
+        if origin['req'] != 1 or not locked:
+            missed.append(start)
+            continue
+        lock = locked[0]
+        latency = (lock['t'] - origin['t']) * 1000 + lock['end_lag_ms'] - origin['start_lag_ms']
+        latencies.append(latency)
+        if lock['d'] < 0.30 and lock['a'] < 0.20:
+            aligned.append(latency)
+    if not aligned:
+        raise ValueError('No reference-aligned locks')
+
+    def q(data):
+        if len(data) == 1:
+            return data * 99
+        return statistics.quantiles(data, n=100, method='inclusive')
+
+    return {
+        'recovered': len(latencies),
+        'aligned': len(aligned),
+        'missed': missed,
+        'p95_ms': q(latencies)[94],
+        'aligned_p95_ms': q(aligned)[94],
+        'p99_scan_ms': q([r['scan_ms'] for r in rows])[98],
+        'late': sum(0 < r['next_ms'] < r['end_lag_ms'] for r in rows),
+    }
+
+
+class TestReplayChecks(unittest.TestCase):
+
+    def test_physical_contradictions(self):
+        ref = {
+            'idx': 0, 'a': 0, 'd': 0, 'x': 0, 'y': 0,
+            'ox': 0, 'oy': 0, 'yaw': 0, 'oyaw': 0, 'gyro': 0,
+        }
+        check_pose(dict(ref, d=2.8, yaw=3.1, oyaw=3.1, gyro=3.1), ref)
+        with self.assertRaisesRegex(ValueError, 'Reversed'):
+            check_pose(dict(ref, a=3.1, yaw=3.1), ref)
+        with self.assertRaisesRegex(ValueError, 'Position'):
+            check_pose(dict(ref, x=11, d=11), ref)
+        with self.assertRaisesRegex(ValueError, 'Missing'):
+            measure([], cold=True)
+
+    def test_unresolved_requests_remain_in_denominator(self):
+        rows = [
+            {
+                'idx': i, 'req': int(i in COLD), 'state': 'G', 'ok': 0, 't': i / 10,
+                'a': 0, 'd': 0, 'yaw': 0, 'gyro': 0, 'oyaw': 0, 'start_lag_ms': 0,
+                'end_lag_ms': 15, 'scan_ms': 15, 'next_ms': 100,
+            }
+            for start in COLD for i in range(start, start + STRIDE)
+        ]
+        with self.assertRaisesRegex(ValueError, 'No reference'):
+            measure(rows, cold=True)
+        rows[0].update(req=-1, state='T', ok=1)
+        for start in (STRIDE, 2 * STRIDE):
+            rows[start + 1].update(state='T', ok=1)
+        self.assertEqual(measure(rows, cold=True)['recovered'], 2)
+        rows[STRIDE + 2].update(state='T', ok=1, a=3.13, yaw=3.13)
+        with self.assertRaisesRegex(ValueError, 'Reversed'):
+            measure(rows, cold=True)
+
+
+@unittest.skipUnless(os.getenv('SCAN_SLAM_RK_REPLAY_DIR'), 'External RK recording not configured')
+class TestRecording(unittest.TestCase):
+
+    def test_relocalization(self):
+        root = Path(os.environ['SCAN_SLAM_RK_REPLAY_DIR'])
+        for name, expected in FIXTURE.items():
+            sha = hashlib.sha256()
+            with (root / name).open('rb') as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    sha.update(block)
+            self.assertEqual(sha.hexdigest(), expected, name)
+        exe = os.getenv('SCAN_SLAM_RK_REPLAY_BIN', 'build/rk_relocalization_replay')
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ('cold', 'full'):
+                path = Path(tmp) / (mode + '.csv')
+                with path.open('w', encoding='utf-8') as stream:
+                    subprocess.run([exe, root / 'merged.slocraw', root / 'map.yaml', mode],
+                                   stdout=stream, check=True, timeout=900)
+                stats = measure(read_trace(path), cold=mode == 'cold')
+                print(mode, stats)
+                if mode == 'cold':
+                    self.assertGreaterEqual(stats['recovered'], 4)
+                    continue
+                self.assertGreaterEqual(stats['aligned'], 33)
+                self.assertGreaterEqual(stats['recovered'], 43)
+                self.assertTrue({3591, 3857, 6118}.isdisjoint(stats['missed']))
+                self.assertLess(stats['p95_ms'], 10577)
+                self.assertLess(stats['aligned_p95_ms'], 6808)
+                self.assertLess(stats['p99_scan_ms'], 192.57)
+                self.assertLess(stats['late'], 782)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -404,6 +404,10 @@ function(sloc_add_gtest target_name src_file)
 endfunction()
 
 if(BUILD_TESTING)
+  add_executable(rk_relocalization_replay test/rk_relocalization_replay.cpp)
+  target_link_libraries(rk_relocalization_replay PRIVATE scan_slam_core)
+  target_compile_options(rk_relocalization_replay PRIVATE ${SCAN_SLAM_WARN_FLAGS})
+
   if(SLOC_BUILD_ROS)
     find_package(ament_lint_auto REQUIRED)
     # Exclude uncrustify (fragile on C++20 continuation indentation);
@@ -414,6 +418,14 @@ if(BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
   else()
     find_package(GTest REQUIRED)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+      add_test(NAME test_rk_relocalization
+        COMMAND ${CMAKE_COMMAND} -E env
+          "SCAN_SLAM_RK_REPLAY_BIN=$<TARGET_FILE:rk_relocalization_replay>"
+          "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_rk_relocalization.py")
+      set_tests_properties(test_rk_relocalization PROPERTIES TIMEOUT 1850)
+    endif()
   endif()
 
   sloc_add_gtest(test_odom_sync_buffer test/test_odom_sync_buffer.cpp scan_slam_core)

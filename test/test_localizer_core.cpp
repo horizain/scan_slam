@@ -1966,7 +1966,7 @@ public:
     EXPECT_EQ(out.state, sloc::LocState::TRACKING);
   }
 
-  // 3) timed_out=true 但高内点（0.81 >= 0.65）时，允许直接进入 TRACKING
+  // 3) timed_out=true 即使高内点也要在后续帧重新确认
   {
     sm->inlier = 0.81;
     sloc::LocalizerCore core(cfg);
@@ -1983,8 +1983,12 @@ public:
         return g;
       });
     const auto out = core.on_scan(dummy);
-    EXPECT_TRUE(out.accepted);
-    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+    EXPECT_FALSE(out.accepted);
+    EXPECT_EQ(out.state, sloc::LocState::GLOBAL);
+    ASSERT_EQ(core.hypothesis_count(), 1u);
+    const auto confirmed = core.on_scan(dummy);
+    EXPECT_TRUE(confirmed.accepted);
+    EXPECT_EQ(confirmed.state, sloc::LocState::TRACKING);
   }
 }
 
@@ -2805,4 +2809,95 @@ TEST(LocalizerCoreTest, AtlasBevHypForcesMultiHypothesisConfirmationInsteadOfDir
   EXPECT_FALSE(out.accepted);
   EXPECT_EQ(out.state, sloc::LocState::GLOBAL);
   EXPECT_FALSE(core.hypothesis_poses().empty());
+}
+
+TEST(LocalizerCoreTest, ManualSearchWithOdomPreservesHealthyHeading)
+{
+  for (bool manual : {false, true}) {
+    auto matcher = std::make_shared<GlobalGuardStubMatcher>();
+    matcher->score = 0.91;
+    matcher->inlier = 0.93;
+    sloc::CoreConfig cfg;
+    cfg.use_map_prior = false;
+    sloc::LocalizerCore core(cfg);
+    core.set_matcher(matcher);
+    core.set_map(shared_warehouse().field);
+    core.on_odom({});
+    core.set_initial_pose(sloc::Pose2(5.0, 5.0, 0.0));
+    ASSERT_TRUE(core.request_global(manual));
+    core.set_global_multi_fn([](const sloc::Scan &) {
+        sloc::GlobalResult g;
+        g.valid = true;
+        g.timed_out = true;
+        g.pose = sloc::Pose2(24.0, 5.0, 3.14);
+        g.score = 0.95;
+        return g;
+      });
+    core.on_odom(sloc::Pose2(0.08, 0.0, 0.01));
+    const auto out = core.on_scan(make_dummy_scan());
+    ASSERT_TRUE(out.accepted);
+    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+    EXPECT_NEAR(out.pose.x, 5.08, 1e-6);
+    EXPECT_NEAR(out.pose.theta, 0.01, 1e-6);
+    EXPECT_FALSE(core.is_manual_global());
+    EXPECT_EQ(core.hypothesis_count(), 0u);
+  }
+}
+
+TEST(LocalizerCoreTest, FarIncompleteAndWeakModesRetryButKidnapCanRecover)
+{
+  class TwoRooms : public sloc::Matcher
+  {
+public:
+    bool strong{false};
+    sloc::MatchResult match(
+      const sloc::MapField &, const sloc::Pose2 & prior,
+      const sloc::Scan &, const sloc::MatchOptions &) const override
+    {
+      sloc::MatchResult r;
+      r.valid = prior.x > 10.0;
+      r.pose = prior;
+      r.inlier_ratio = strong ? 0.91 : 0.68;
+      r.score = strong ? 0.94 : 0.77;
+      r.covariance = sloc::Cov3::Identity() * 0.02;
+      return r;
+    }
+  };
+  auto matcher = std::make_shared<TwoRooms>();
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.global_timeout_scans = 2;
+  sloc::LocalizerCore core(cfg);
+  core.set_matcher(matcher);
+  core.set_map(shared_warehouse().field);
+  core.on_odom({});
+  core.set_initial_pose(sloc::Pose2(5.0, 5.0, 0.0));
+  ASSERT_TRUE(core.request_global(true));
+  int calls = 0;
+  core.set_global_multi_fn([&](const sloc::Scan &) {
+      sloc::GlobalResult g;
+      g.valid = true;
+      g.timed_out = (++calls == 1);
+      g.pose = sloc::Pose2(24.0, 5.0, 3.14);
+      g.score = 0.95;
+      return g;
+    });
+  sloc::Scan scan;
+  scan.points.assign(24, sloc::Vec2(1.0, 0.0));
+  matcher->strong = true;
+  EXPECT_FALSE(core.on_scan(scan).accepted);
+  matcher->strong = false;
+  const auto lost = core.on_scan(scan);
+  EXPECT_FALSE(lost.accepted);
+  EXPECT_TRUE(lost.diag.global_timeout_lost);
+  EXPECT_EQ(core.on_scan(scan).state, sloc::LocState::LOST);
+  EXPECT_EQ(core.hypothesis_count(), 0u);
+  matcher->strong = true;
+  EXPECT_FALSE(core.on_scan(scan).accepted);
+  EXPECT_FALSE(core.on_scan(scan).accepted);
+  const auto recovered = core.on_scan(scan);
+  EXPECT_TRUE(recovered.accepted);
+  EXPECT_NEAR(recovered.pose.x, 24.0, 1e-6);
+  EXPECT_EQ(calls, 4);
 }

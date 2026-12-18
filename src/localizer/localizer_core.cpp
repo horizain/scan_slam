@@ -94,6 +94,7 @@ void LocalizerCore::set_intensity_layer(std::shared_ptr<const IntensityLayer2D> 
 
 void LocalizerCore::set_map(std::shared_ptr<const MapField> f) {
   field_ = std::move(f);
+  recovery_views_.clear();
   session_submap_.reset();
   prev_session_submap_.reset();
   completed_session_patch_.reset();
@@ -152,6 +153,7 @@ void LocalizerCore::set_initial_pose(const Pose2& p, const Cov3& cov) {
   }
   last_pose_ = Pose2(p.x, p.y, wrap_angle(p.theta));
   first_fix_ = true;
+  recovery_views_.clear();
   manual_global_ = false;
   reject_streak_ = 0;
   degraded_streak_ = 0;
@@ -194,6 +196,7 @@ bool LocalizerCore::request_global(bool manual) {
   }
   state_ = LocState::GLOBAL;
   manual_global_ = manual;
+  recovery_views_.clear();
   reject_streak_ = 0;
   degraded_streak_ = 0;
   severe_kidnap_streak_ = 0;
@@ -238,6 +241,7 @@ void LocalizerCore::on_odom(const Pose2& odom_pose) {
 
 void LocalizerCore::on_odom_unavailable() {
   has_odom_ = false;
+  recovery_views_.clear();
 }
 
 void LocalizerCore::on_imu_yaw(double integrated_yaw) {
@@ -747,6 +751,7 @@ CoreOutput LocalizerCore::finalize_rejected_frame(const Pose2& pred, const Cov4&
       (cfg_.anomaly_window > 0 && cfg_.anomaly_bad_threshold > 0 &&
        anomaly_count() >= cfg_.anomaly_bad_threshold)) {
     state_ = LocState::GLOBAL;
+    recovery_views_.clear();
     out.diag.kidnap_triggered = true;
     manual_global_ = false;
     reject_streak_ = 0;
