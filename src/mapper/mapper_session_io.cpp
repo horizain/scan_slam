@@ -33,13 +33,13 @@
 #include "scan_slam/common/ssmap_checksum.hpp"
 #include "scan_slam/common/ssmap_rle.hpp"
 #include "scan_slam/map/ssmap_session_commit.hpp"
+#include "scan_slam/version_info.hpp"
 
 namespace sloc {
 
 namespace {
 
 constexpr char kSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
-constexpr std::uint32_t kSsmapVersion = 4u;
 
 template <typename T>
 bool write_pod(std::ostream& os, const T& v, std::uint32_t& crc) {
@@ -184,7 +184,7 @@ bool MapperCore::saveSession(const std::string& ssmap_path, std::string& err) {
   ofs.write(kSsmapMagic, sizeof(kSsmapMagic));
   crc = ssmap_fnv1a(crc, kSsmapMagic, sizeof(kSsmapMagic));
 
-  const std::uint32_t ver = kSsmapVersion;
+  const std::uint32_t ver = detail::kSsmapVersion;
   const double res = cfg_.submap.resolution;
   const std::int32_t next_sm_id = next_submap_id_;
   const std::uint32_t n_nodes = static_cast<std::uint32_t>(graph_.numNodes());
@@ -344,11 +344,11 @@ bool MapperCore::loadSessionSingleFile(const std::string& ssmap_path, std::strin
   constexpr std::uint32_t kMaxEdges = 5000000u;
   constexpr std::uint32_t kMaxSubmaps = 100000u;
   constexpr std::int32_t kMaxGridDim = 65536;
-  if (!read_pod(ifs, ver, crc) || ver < 1u || ver > kSsmapVersion || !read_pod(ifs, res, crc) ||
-      !std::isfinite(res) || res <= 0.0 || !read_pod(ifs, next_sm_id, crc) ||
-      !read_pod(ifs, n_nodes, crc) || n_nodes == 0u || n_nodes > kMaxNodes ||
-      !read_pod(ifs, n_edges, crc) || n_edges > kMaxEdges || !read_pod(ifs, n_sms, crc) ||
-      n_sms == 0u || n_sms > kMaxSubmaps) {
+  if (!read_pod(ifs, ver, crc) || ver < 1u || ver > detail::kSsmapVersion ||
+      !read_pod(ifs, res, crc) || !std::isfinite(res) || res <= 0.0 ||
+      !read_pod(ifs, next_sm_id, crc) || !read_pod(ifs, n_nodes, crc) || n_nodes == 0u ||
+      n_nodes > kMaxNodes || !read_pod(ifs, n_edges, crc) || n_edges > kMaxEdges ||
+      !read_pod(ifs, n_sms, crc) || n_sms == 0u || n_sms > kMaxSubmaps) {
     err = "MapperCore::loadSession: invalid header fields";
     return false;
   }

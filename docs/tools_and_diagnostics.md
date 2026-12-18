@@ -174,6 +174,9 @@ python3 tools/eval_lidar_intensity.py --slocds /tmp/run.slocds --json-out /tmp/i
 python3 tools/eval_lidar_intensity.py --demo-synthetic
 
 # 3. 公开数据集（Intel / MIT CSAIL / ACES / FR079）离线建图回归评估
+# --ci-gate 要求实际匹配的参考关系或轨迹点达到 --min-coverage（默认 0.95）。
+# 使用 --input 时同时提供 --relations 和 --max-rel-trans，或 --gt-tum 和 --max-ate-rmse。
+# 截断输入时请选用同一时间段的参考数据。没有有效真值、ATE 少于两点或指标非有限均失败。
 python3 tools/eval_public_datasets.py \
   --eval-bin ./build/scan_mapper_dataset_eval \
   --datasets intel,mit_csail \
@@ -193,7 +196,7 @@ python3 tools/run_acceptance_drill.py \
 
 ## 六、Linux cgroup v2 授权与代码提交前 Lint
 
-线程池只移动同一资源域内的线程。启动方需先让进程位于 `GovernorConfig::cgroup_root` 对应的线程域，默认路径为 `/sys/fs/cgroup/robot_governor`。委派目录权限或添加 systemd 的 `Delegate=` 并不会自动移动进程。已有的 memory 或 io 子树委派可能阻止切换至 threaded，建议使用独立的 CPU 线程域。治理器不会关闭已有控制器或迁移整个进程。配置或入池失败时仍尝试设置线程亲和性和 nice。仅当存在受管线程且全部成功入池时，`cgroup_active` 才为真。
+线程池只移动同一资源域内的线程。启动方需先让进程位于 `GovernorConfig::cgroup_root` 对应的线程域，默认路径为 `/sys/fs/cgroup/robot_governor`。委派目录权限或添加 systemd 的 `Delegate=` 并不会自动移动进程。已有的 memory 或 io 子树委派可能阻止切换至 threaded，建议使用独立的 CPU 线程域。治理器不会关闭已有控制器或迁移整个进程。配置或入池失败时仍尝试设置线程亲和性和 nice。每次治理采样都读取各池的 `cgroup.threads`。只有存在受管线程且全部归属正确时，`cgroup_active` 才为真。迁出线程在下一周期重试，TID 复用通过启动时间识别。
 
 ```bash
 # 检查并配置 cgroup v2 CPU 与 cpuset 委派（解锁 ResourceGovernor 硬限流）

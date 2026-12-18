@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "scan_slam/governor/cpu_topology.hpp"
@@ -46,6 +47,8 @@ class CgroupController {
   // 将指定线程归入角色池（优先 cgroup v2，无权限时回退 sched_setaffinity + setpriority）
   ApplyReport apply_thread(int tid, WorkloadRole role, const std::vector<int>& fallback_cpus,
                            int nice_val, bool pool_ready = true);
+
+  std::unordered_set<int> pool_threads(WorkloadRole role) const;
 
   bool cgroup_available() const {
     return cgroup_writable_;

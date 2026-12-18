@@ -17,6 +17,8 @@
 
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -51,6 +53,19 @@ def _extract_function_body(text: str, signature_prefix: str) -> str:
 
 class GateContractsTest(unittest.TestCase):
     """Enforce cross-cutting C++/ROS/Linux contracts that compilers and unit mocks miss."""
+
+    @unittest.skipUnless(shutil.which('dpkg'), 'Debian package manager required')
+    def test_debian_prerelease_upgrade_order(self):
+        """Verify actual dpkg ordering without building or installing a package."""
+        def version(semver):
+            return subprocess.check_output(
+                ['sh', str(REPO_ROOT / 'packaging/build_deb.sh'), semver, '--print-deb-version'],
+                text=True).strip()
+
+        versions = [version(v) for v in ('1.0.0-rc.1', '1.0.0-rc.2', '1.0.0')]
+        self.assertEqual(versions[-1], '1.0.0')
+        for older, newer in zip(versions, versions[1:]):
+            subprocess.run(['dpkg', '--compare-versions', older, 'lt', newer], check=True)
 
     def test_localizer_declared_params_are_read_at_configure(self):
         params_cpp = (

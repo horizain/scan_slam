@@ -227,6 +227,7 @@ void MapperCore::invalidateLoopGraphSync() {
   synced_graph_epoch_ = 0u;
   synced_node_count_ = 0u;
   synced_edge_count_ = 0u;
+  pending_graph_revisions_ = {};
 }
 
 MapperCore::MapperCore(MapperCore&&) noexcept = default;
@@ -1261,27 +1262,20 @@ void MapperCore::commitKeyframeAndSubmaps(double stamp_s, const Scan& scan, cons
         local_smoother_.optimize(primary_sm.grid.get(), world_to_sm, primary_sm.id);
     if (sm_res.applied && !local_smoother_.window().empty()) {
       const auto& win = local_smoother_.window();
-      bool synced_region_shifted = false;
-      for (std::size_t wi = 0; wi < win.size(); ++wi) {
-        const int wid = win[wi].kf_id;
-        const Pose2 old_p = graph_.nodePose(wid);
-        const Pose2 new_p = win[wi].pose;
-        if (static_cast<std::size_t>(wid) < synced_node_count_) {
-          const double dp = std::hypot(new_p.x - old_p.x, new_p.y - old_p.y);
-          const double da = std::abs(wrap_angle(new_p.theta - old_p.theta));
-          if (dp > 1.0e-2 || da > 1.0e-2) {
-            synced_region_shifted = true;
-          }
+      for (const auto& node : win) {
+        if (static_cast<std::size_t>(node.kf_id) < synced_node_count_) {
+          pending_graph_revisions_.nodes[node.kf_id] = node.pose;
         }
-        graph_.setNodePose(wid, new_p);
+        graph_.setNodePose(node.kf_id, node.pose);
       }
       for (std::size_t wi = 1; wi < win.size(); ++wi) {
-        const Pose2 rel_smoothed = win[wi - 1u].pose.inverse() * win[wi].pose;
-        (void)graph_.updateSequentialEdgeMeasurement(win[wi - 1u].kf_id, win[wi].kf_id,
-                                                     rel_smoothed);
-      }
-      if (synced_region_shifted) {
-        invalidateLoopGraphSync();
+        const auto& prev = win[wi - 1u];
+        const auto& curr = win[wi];
+        const Pose2 rel = prev.pose.inverse() * curr.pose;
+        if (graph_.updateSequentialEdgeMeasurement(prev.kf_id, curr.kf_id, rel) &&
+            static_cast<std::size_t>(curr.kf_id) < synced_node_count_) {
+          pending_graph_revisions_.sequential[{prev.kf_id, curr.kf_id}] = rel;
+        }
       }
       current_pose_ = win.back().pose;
     }

@@ -455,6 +455,10 @@ bool MapperCore::buildLoopJob(int kf_id, LoopJob& out, bool allow_global_fallbac
       for (std::size_t i = start_edge; i < n_edges; ++i) {
         out.graph_delta.added_edges.push_back(all_edges[i]);
       }
+      if (!need_full) {
+        out.graph_delta.revisions = std::move(pending_graph_revisions_);
+      }
+      pending_graph_revisions_ = {};
       has_synced_graph_ = true;
       synced_graph_epoch_ = graph_epoch_;
       synced_node_count_ = n_nodes;

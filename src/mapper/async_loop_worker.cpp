@@ -29,6 +29,34 @@
 namespace sloc
 {
 
+bool GraphSyncDelta::applyTo(PoseGraph2D & graph) const
+{
+  if (full_reset) {
+    graph.clear();
+  }
+  if (graph.numNodes() != base_node_count || graph.numEdges() != base_edge_count) {
+    return false;
+  }
+  for (const auto & [id, pose] : revisions.nodes) {
+    if (static_cast<std::size_t>(id) >= base_node_count) {
+      return false;
+    }
+    graph.setNodePose(id, pose);
+  }
+  for (const auto & [ids, measurement] : revisions.sequential) {
+    if (!graph.updateSequentialEdgeMeasurement(ids.first, ids.second, measurement)) {
+      return false;
+    }
+  }
+  for (const auto & nd : added_nodes) {
+    (void)graph.addNode(nd.pose, nd.fixed);
+  }
+  for (const auto & ed : added_edges) {
+    graph.addEdge(ed);
+  }
+  return true;
+}
+
 AsyncLoopWorker::AsyncLoopWorker(LoopWorkerConfig cfg)
 : cfg_(std::move(cfg))
 {
@@ -819,23 +847,12 @@ void AsyncLoopWorker::worker_loop()
       worker_graph_valid = false;
     }
     for (const auto & delta : graph_deltas) {
-      if (delta.full_reset) {
-        worker_graph.clear();
+      const bool same_epoch = worker_graph_valid && delta.graph_epoch == worker_graph_epoch;
+      worker_graph_valid = (delta.full_reset || same_epoch) && delta.applyTo(worker_graph);
+      if (worker_graph_valid) {
         worker_graph_epoch = delta.graph_epoch;
-        worker_graph_valid = true;
-      } else if (!worker_graph_valid ||
-        delta.graph_epoch != worker_graph_epoch ||
-        worker_graph.numNodes() != delta.base_node_count ||
-        worker_graph.numEdges() != delta.base_edge_count) {
+      } else {
         worker_graph.clear();
-        worker_graph_valid = false;
-        continue;
-      }
-      for (const auto & nd : delta.added_nodes) {
-        (void)worker_graph.addNode(nd.pose, nd.fixed);
-      }
-      for (const auto & ed : delta.added_edges) {
-        worker_graph.addEdge(ed);
       }
     }
 

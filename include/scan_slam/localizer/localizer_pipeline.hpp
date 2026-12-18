@@ -37,6 +37,7 @@
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/governor/governor.hpp"
 #include "scan_slam/common/map_io.hpp"
+#include "scan_slam/common/gyro_history.hpp"
 #include "scan_slam/common/odom_sync_buffer.hpp"
 #include "scan_slam/common/scan_filter.hpp"
 #include "scan_slam/common/se2.hpp"
@@ -117,6 +118,9 @@ struct PipelineDiagnostics
   std::uint64_t submap_ieskf_frames{0};
   std::uint64_t lifelong_session_frames{0};
   std::uint64_t lifelong_atlas_patches{0};
+  std::uint64_t lifelong_submitted{0};
+  std::uint64_t lifelong_processed{0};
+  std::uint64_t lifelong_queue_waits{0};
   std::size_t atlas_submap_count{0};
 };
 
@@ -292,9 +296,7 @@ private:
   OdomSyncBuffer odom_sync_{200};
   double imu_yaw_{0.0};
   double last_imu_wz_{0.0};
-  double last_imu_stamp_s_{0.0};
-  double pending_imu_dt_{0.0};
-  bool has_pending_imu_{false};
+  GyroHistory gyro_history_;
   bool imu_started_{false};
 
   std::shared_ptr<MapField> field_;
@@ -389,6 +391,9 @@ private:
   bool lifelong_stop_{false};
   bool lifelong_busy_{false};
   std::uint64_t lifelong_epoch_{0};
+  std::uint64_t lifelong_submitted_{0};
+  std::uint64_t lifelong_processed_{0};
+  std::uint64_t lifelong_queue_waits_{0};
   std::deque<LifelongBuildJob> lifelong_queue_;
   std::uint64_t lifelong_latest_epoch_{0};
   std::shared_ptr<const SubmapAtlas> lifelong_latest_atlas_;

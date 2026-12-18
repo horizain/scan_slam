@@ -37,6 +37,7 @@
 
 #include "scan_slam/common/control_ipc.hpp"
 #include "scan_slam/common/fault_event.hpp"
+#include "scan_slam/common/gyro_history.hpp"
 #include "scan_slam/common/odom_sync_buffer.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
@@ -234,12 +235,7 @@ private:
   mutable std::mutex sensor_mtx_;
 
   OdomSyncBuffer odom_sync_{200};
-  bool has_last_imu_{false};
-  double last_imu_stamp_s_{0.0};
-  double last_imu_wz_{0.0};
-  double pending_imu_dyaw_{0.0};
-  double pending_imu_dt_{0.0};
-  std::deque<ImuGyroSample> imu_gyro_ring_;
+  GyroHistory gyro_history_;
 
   bool has_last_scan_odom_{false};
   double last_scan_odom_stamp_s_{0.0};

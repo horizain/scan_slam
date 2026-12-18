@@ -277,45 +277,24 @@ bool LocalizerPipeline::push_imu_gyro(double stamp_s, double wz, double max_dt_s
   if (blackbox_) {
     blackbox_->record_imu(stamp_s, wz);
   }
-  double rejected_dt = 0.0;
+  double dt = 0.0;
   bool dt_rejected = false;
   {
     std::lock_guard<std::mutex> slk(sensor_mtx_);
-    if (!imu_started_) {
-      imu_started_ = true;
-      last_imu_stamp_s_ = stamp_s;
-      last_imu_wz_ = wz;
-      return true;
+    dt_rejected = !gyro_history_.push(stamp_s, wz, max_dt_s, dt);
+    if (!dt_rejected) {
+      imu_yaw_ += 0.5 * (last_imu_wz_ + wz) * dt;
+    } else if (rejected_dt_out != nullptr) {
+      *rejected_dt_out = dt;
     }
-    const double dt = stamp_s - last_imu_stamp_s_;
-    if (!std::isfinite(dt) || dt <= 0.0) {
-      // 迟到/乱序包直接丢弃，不得回拨 last_imu_stamp_s_ 导致后续双倍积分或误拒
-      if (rejected_dt_out != nullptr) {
-        *rejected_dt_out = dt;
-      }
-      rejected_dt = dt;
-      dt_rejected = true;
-    } else if (max_dt_s > 0.0 && dt > max_dt_s) {
-      last_imu_stamp_s_ = stamp_s;
+    if (!dt_rejected || dt > 0.0) {
       last_imu_wz_ = wz;
-      if (rejected_dt_out != nullptr) {
-        *rejected_dt_out = dt;
-      }
-      rejected_dt = dt;
-      dt_rejected = true;
-    } else {
-      const double prev_wz = last_imu_wz_;
-      last_imu_stamp_s_ = stamp_s;
-      last_imu_wz_ = wz;
-      imu_yaw_ += 0.5 * (prev_wz + wz) * dt;
-      pending_imu_dt_ += dt;
-      has_pending_imu_ = true;
+      imu_started_ = true;
     }
   }
   if (dt_rejected) {
     emit_fault(make_fault(stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
-                          FaultCode::kImuDtRejected, rejected_dt, max_dt_s,
-                          "IMU dt out of valid range"));
+                          FaultCode::kImuDtRejected, dt, max_dt_s, "IMU dt out of valid range"));
     return false;
   }
   return true;
@@ -337,8 +316,8 @@ void LocalizerPipeline::estimate_twist(double stamp_s, double max_imu_dt_s, doub
   std::lock_guard<std::mutex> slk(sensor_mtx_);
   const double query_s = stamp_s > 0.0 ? stamp_s : odom_sync_.latest_stamp();
   odom_sync_.estimate_twist(query_s, vx, vy, wz);
-  if (use_imu && imu_started_ && (query_s - last_imu_stamp_s_) < max_imu_dt_s) {
-    wz = last_imu_wz_;
+  if (use_imu) {
+    gyro_history_.rateAt(query_s, max_imu_dt_s, wz);
   }
 }
 
@@ -507,6 +486,7 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(double stamp_s, const Scan&
         governor_->report_scan_dt_ms((stamp_s - last_scan_stamp_s_) * 1000.0);
       }
     }
+    const double previous_scan = last_scan_stamp_s_;
     last_scan_stamp_s_ = stamp_s;
     latest_scan_stamp_s_.store(stamp_s, std::memory_order_release);
     if (scan.points.empty()) {
@@ -522,10 +502,11 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(double stamp_s, const Scan&
     }
     {
       std::lock_guard<std::mutex> slk(sensor_mtx_);
-      if (has_pending_imu_) {
-        core_->on_imu_yaw(imu_yaw_, pending_imu_dt_);
-        pending_imu_dt_ = 0.0;
-        has_pending_imu_ = false;
+      const auto delta = previous_scan > -1e17
+                             ? gyro_history_.integrate(previous_scan, stamp_s, true)
+                             : GyroHistory::Integral{};
+      if (delta.dt > 1e-6) {
+        core_->on_imu_gyro(delta.yaw / delta.dt, delta.dt);
       }
     }
     if (zone_map_) {
@@ -1138,6 +1119,12 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(const CoreOutput* ou
   diag.submap_ieskf_frames = core_->submap_ieskf_frames();
   diag.lifelong_session_frames = core_->lifelong_session_frames();
   diag.lifelong_atlas_patches = atlas_ ? atlas_->lifelongPatchCount() : 0u;
+  {
+    std::lock_guard<std::mutex> qlk(lifelong_mtx_);
+    diag.lifelong_submitted = lifelong_submitted_;
+    diag.lifelong_processed = lifelong_processed_;
+    diag.lifelong_queue_waits = lifelong_queue_waits_;
+  }
   diag.atlas_submap_count = atlas_ ? atlas_->numSubmaps() : 0u;
   if (global_worker_) {
     diag.worker_busy = global_worker_->is_busy();

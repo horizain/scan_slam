@@ -25,6 +25,7 @@
 #include "scan_slam/common/ssmap_checksum.hpp"
 #include "scan_slam/common/ssmap_rle.hpp"
 #include "scan_slam/map/global_map_stitcher.hpp"
+#include "scan_slam/version_info.hpp"
 
 namespace sloc {
 
@@ -32,7 +33,6 @@ namespace {
 
 constexpr char kAtlasSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
 constexpr std::uint32_t kAtlasSsmapMinVer = 1u;
-constexpr std::uint32_t kAtlasSsmapMaxVer = 4u;
 
 template <typename T>
 bool atlas_read_pod(std::istream& is, T& v, std::uint32_t& crc) {
@@ -87,7 +87,7 @@ std::shared_ptr<SubmapAtlas> SubmapAtlas::loadFromSsmap(const std::string& ssmap
   std::uint32_t n_nodes = 0u;
   std::uint32_t n_edges = 0u;
   std::uint32_t n_sms = 0u;
-  if (!atlas_read_pod(ifs, ver, crc) || ver < kAtlasSsmapMinVer || ver > kAtlasSsmapMaxVer ||
+  if (!atlas_read_pod(ifs, ver, crc) || ver < kAtlasSsmapMinVer || ver > detail::kSsmapVersion ||
       !atlas_read_pod(ifs, res, crc) || !std::isfinite(res) || res <= 0.0 ||
       !atlas_read_pod(ifs, next_sm_id, crc) || !atlas_read_pod(ifs, n_nodes, crc) ||
       n_nodes == 0u || n_nodes > 1000000u || !atlas_read_pod(ifs, n_edges, crc) ||

@@ -106,6 +106,36 @@ def _write_synthetic_clf_fixture(tmp_dir):
 class TestEvalPublicDatasets(unittest.TestCase):
     """Verify offline C++ evaluator and Python GOAT comparator end-to-end."""
 
+    def test_gate_requires_real_measurements(self):
+        """Reject absent, unaligned, insufficient and non-finite ground truth metrics."""
+        limits = {'max_rel_trans_mean_m': 0.08}
+        for rels in (None, {}, {'total': 1, 'evaluated': 0, 'trans_mean_m': 0.0},
+                     {'total': 100, 'evaluated': 1, 'trans_mean_m': 0.0},
+                     {'total': 1, 'evaluated': 1, 'trans_mean_m': float('nan')},
+                     {'total': 1, 'evaluated': 1, 'trans_mean_m': float('inf')}):
+            with self.subTest(rels=rels):
+                self.assertTrue(epd.evaluate_ci_gate({'relations': rels}, limits))
+        for ate in (None, {'total': 1, 'matched': 1, 'rmse_m': 0.0},
+                    {'total': 4, 'matched': 2, 'rmse_m': 0.0}):
+            with self.subTest(ate=ate):
+                self.assertTrue(epd.evaluate_ci_gate({'ate': ate}, {'max_ate_rmse_m': 0.1}))
+
+    def test_cli_rejects_missing_and_unmatched_gt(self):
+        """A requested bound must never pass on missing or zero-overlap references."""
+        evaluator = os.environ.get('SCAN_SLAM_DATASET_EVAL_BIN')
+        if not evaluator:
+            self.skipTest('SCAN_SLAM_DATASET_EVAL_BIN not set')
+        with tempfile.TemporaryDirectory() as tmp:
+            clf, rel, gt = _write_synthetic_clf_fixture(tmp)
+            rel.write_text('1 2 1 0 0 0 0 0\n')
+            gt.write_text('1 0 0 0 0 0 0 1\n')
+            common = ['--eval-bin', evaluator, '--input', str(clf), '--ci-gate']
+            for flag, name, path in [('--max-rel-trans', '--relations', rel),
+                                     ('--max-ate-rmse', '--gt-tum', gt)]:
+                args = common + [flag, '0.01']
+                self.assertEqual(epd.main(args), 4)
+                self.assertEqual(epd.main(args + [name, str(path)]), 4)
+
     def test_synthetic_clf_relations_and_ate_ci_gate(self):
         """Run full CLI pipeline on synthetic Carmen .clf + .relations + TUM GT."""
         eval_bin = os.environ.get('SCAN_SLAM_DATASET_EVAL_BIN', '')

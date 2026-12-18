@@ -42,6 +42,58 @@ void write_text_file(const fs::path & p, const std::string & content)
   ofs << content;
 }
 
+TEST(ResourceGovernorTest, DetectsExternalMigrationAndReusedTid)
+{
+  const auto root = fs::temp_directory_path() /
+    ("sloc_members_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root};
+  // 使用超出 Linux PID 范围的合成 TID，避免触碰宿主线程。
+  const std::string tid = "2147483646";
+  const auto proc = root / "proc" / std::to_string(::getpid());
+  const auto task = proc / "task" / tid;
+  const auto threads = root / "pool/bg/cgroup.threads";
+  write_text_file(proc / "comm", "fake_worker");
+  write_text_file(task / "comm", "fake_worker");
+  auto set_start = [&](int start) {
+      std::string stat = tid + " (fake_worker) S";
+      for (int col = 4; col < 22; ++col) {
+        stat += " 0";
+      }
+      write_text_file(task / "stat", stat + " " + std::to_string(start));
+    };
+  set_start(123);
+  write_text_file(root / "pool/bg/cgroup.type", "domain");
+  write_text_file(root / "pool/cgroup.subtree_control", "cpu");
+  sloc::gov::GovernorConfig cfg;
+  cfg.proc_root = (root / "proc").string();
+  cfg.cgroup_root = (root / "pool").string();
+  cfg.enable_external_monitor = false;
+  cfg.enable_core_audit = false;
+  cfg.rules = {{"fake_worker", sloc::gov::WorkloadRole::kBackground, 0, 0.0}};
+  sloc::gov::ResourceGovernor governor(cfg);
+  ASSERT_TRUE(governor.tick(1.0).cgroup_active);
+  write_text_file(threads, "");
+  EXPECT_FALSE(governor.tick(2.0).cgroup_active);
+  EXPECT_TRUE(governor.tick(3.0).cgroup_active);
+  set_start(456);
+  write_text_file(threads, "");
+  EXPECT_TRUE(governor.tick(4.0).cgroup_active);
+  std::string actual_tid;
+  std::ifstream(threads) >> actual_tid;
+  EXPECT_EQ(actual_tid, tid);
+  ASSERT_TRUE(fs::remove(threads));
+  ASSERT_TRUE(fs::create_directory(threads));
+  EXPECT_FALSE(governor.tick(5.0).cgroup_active);
+  EXPECT_FALSE(governor.tick(6.0).cgroup_active);
+}
+
 TEST(ResourceGovernorTest, DetectsHeterogeneousRk3399Topology)
 {
   const fs::path root = fs::temp_directory_path() / "sloc_gov_topo_rk3399";

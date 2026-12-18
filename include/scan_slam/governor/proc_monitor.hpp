@@ -34,6 +34,7 @@ struct ThreadSample
   std::uint64_t cpu_ticks{0};
   double cpu_pct{0.0};
   char state{'?'};
+  std::uint64_t start_ticks{0};
 };
 
 struct ProcessSample

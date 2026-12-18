@@ -719,6 +719,7 @@ class MapperCore {
   mutable std::uint64_t synced_graph_epoch_{0};
   mutable std::size_t synced_node_count_{0};
   mutable std::size_t synced_edge_count_{0};
+  mutable GraphRevisions pending_graph_revisions_;
   mutable std::unique_ptr<SecondarySubmapWriter> secondary_writer_;
 
   std::shared_ptr<Matcher> loop_fine_matcher_;

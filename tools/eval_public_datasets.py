@@ -18,6 +18,7 @@
 import argparse
 import gzip
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -162,31 +163,32 @@ def run_single_eval(
     return json.loads(proc.stdout)
 
 
-def evaluate_ci_gate(result, gate_cfg):
-    """Check a single dataset evaluation result against optional CI gate thresholds."""
+def evaluate_ci_gate(result, gate_cfg, min_coverage=0.95):
+    """Require enough finite ground truth measurements for each requested limit."""
     failures = []
-    if not gate_cfg:
-        return failures
-    rels = result.get('relations')
-    if rels:
-        if 'max_rel_trans_mean_m' in gate_cfg:
-            if rels['trans_mean_m'] > gate_cfg['max_rel_trans_mean_m']:
-                failures.append(
-                    f"rel_trans_mean_m {rels['trans_mean_m']:.4f} > "
-                    f"{gate_cfg['max_rel_trans_mean_m']:.4f}"
-                )
-        if 'max_rel_rot_mean_deg' in gate_cfg:
-            if rels['rot_mean_deg'] > gate_cfg['max_rel_rot_mean_deg']:
-                failures.append(
-                    f"rel_rot_mean_deg {rels['rot_mean_deg']:.3f} > "
-                    f"{gate_cfg['max_rel_rot_mean_deg']:.3f}"
-                )
-    ate = result.get('ate')
-    if ate and 'max_ate_rmse_m' in gate_cfg:
-        if ate['rmse_m'] > gate_cfg['max_ate_rmse_m']:
-            failures.append(
-                f"ate_rmse_m {ate['rmse_m']:.4f} > {gate_cfg['max_ate_rmse_m']:.4f}"
-            )
+    for section, count_key, minimum, limits in (
+        ('relations', 'evaluated', 1, [('max_rel_trans_mean_m', 'trans_mean_m'),
+                                       ('max_rel_rot_mean_deg', 'rot_mean_deg')]),
+        ('ate', 'matched', 2, [('max_ate_rmse_m', 'rmse_m')]),
+    ):
+        required = [(key, field) for key, field in limits if key in gate_cfg]
+        if not required:
+            continue
+        stats = result.get(section)
+        if not isinstance(stats, dict):
+            failures.append(f'{section}: missing ground truth measurements')
+            continue
+        count, total = stats.get(count_key), stats.get('total')
+        if (not isinstance(count, int) or not isinstance(total, int)
+                or not minimum <= count <= total or count < min_coverage * total):
+            failures.append(f'{section}: insufficient matches ({count}/{total})')
+            continue
+        for key, field in required:
+            value, limit = stats.get(field), gate_cfg[key]
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                failures.append(f'{section}: invalid {field}')
+            elif value > limit:
+                failures.append(f'{section}: {field} {value:.4f} > {limit}')
     return failures
 
 
@@ -206,7 +208,7 @@ def format_markdown_report(entries):
         if rels and rels.get('evaluated', 0) > 0:
             t_str = f"{rels['trans_mean_m']:.4f} ± {rels['trans_std_m']:.4f} m"
             r_str = f"{rels['rot_mean_deg']:.2f} ± {rels['rot_std_deg']:.2f}°"
-        elif ate and ate.get('matched', 0) > 0:
+        elif ate and ate.get('matched', 0) >= 2:
             t_str = f"ATE RMSE {ate['rmse_m']:.4f} m"
             r_str = '—'
         else:
@@ -262,7 +264,18 @@ def main(argv=None):
     parser.add_argument('--max-ate-rmse', type=float, default=0.0)
     parser.add_argument('--max-rel-trans', type=float, default=0.0)
     parser.add_argument('--max-frames', type=int, default=0)
+    parser.add_argument('--min-coverage', type=float, default=0.95,
+                        help='Required fraction of reference pairs or GT poses matched')
     args = parser.parse_args(argv)
+    if not 0.0 < args.min_coverage <= 1.0:
+        parser.error('--min-coverage must be in (0, 1]')
+    if not all(math.isfinite(x) and x >= 0 for x in (args.max_ate_rmse, args.max_rel_trans)):
+        parser.error('error limits must be finite and nonnegative')
+    limits = {}
+    if args.max_ate_rmse > 0.0:
+        limits['max_ate_rmse_m'] = args.max_ate_rmse
+    if args.max_rel_trans > 0.0:
+        limits['max_rel_trans_mean_m'] = args.max_rel_trans
 
     eval_bin = resolve_eval_binary(args.eval_bin)
     entries = []
@@ -279,12 +292,9 @@ def main(argv=None):
             no_odom=args.no_odom,
             max_frames=args.max_frames,
         )
-        gate_cfg = {}
-        if args.max_ate_rmse > 0.0:
-            gate_cfg['max_ate_rmse_m'] = args.max_ate_rmse
-        if args.max_rel_trans > 0.0:
-            gate_cfg['max_rel_trans_mean_m'] = args.max_rel_trans
-        fails = evaluate_ci_gate(res, gate_cfg)
+        fails = evaluate_ci_gate(res, limits, args.min_coverage)
+        if args.ci_gate and not limits:
+            fails.append('custom input needs --max-rel-trans or --max-ate-rmse')
         all_failures.extend(f'custom: {f}' for f in fails)
         entries.append({'id': 'custom', 'name': Path(args.input).name, 'result': res})
     else:
@@ -308,7 +318,10 @@ def main(argv=None):
                 no_odom=args.no_odom,
                 max_frames=args.max_frames,
             )
-            fails = evaluate_ci_gate(res, meta.get('ci_gate', {}))
+            gate_cfg = dict(meta.get('ci_gate', {}))
+            for metric, limit in limits.items():
+                gate_cfg[metric] = min(limit, gate_cfg.get(metric, limit))
+            fails = evaluate_ci_gate(res, gate_cfg, args.min_coverage)
             all_failures.extend(f'{key}: {f}' for f in fails)
             entries.append({
                 'id': key,
@@ -317,6 +330,8 @@ def main(argv=None):
                 'result': res,
             })
 
+    if not entries:
+        parser.error('provide at least one dataset')
     md = format_markdown_report(entries)
     print(md)
     if args.report_md:

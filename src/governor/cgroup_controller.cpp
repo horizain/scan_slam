@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -132,6 +133,21 @@ bool CgroupController::configure_pool(WorkloadRole role, const PoolLimits& limit
     }
   }
   return ok;
+}
+
+std::unordered_set<int> CgroupController::pool_threads(WorkloadRole role) const {
+  std::unordered_set<int> members;
+  if (cgroup_writable_ && !dry_run_) {
+    std::ifstream file(pool_dir(role) + "/cgroup.threads");
+    int tid = 0;
+    while (file >> tid) {
+      members.insert(tid);
+    }
+    if (!file.eof() || file.bad()) {
+      members.clear();
+    }
+  }
+  return members;
 }
 
 ApplyReport CgroupController::apply_thread(int tid, WorkloadRole role,

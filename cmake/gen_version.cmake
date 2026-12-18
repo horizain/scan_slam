@@ -189,7 +189,8 @@ if(SLOC_REQUIRE_CLEAN_GIT)
 endif()
 
 set(SLOC_COMPILER_STR "${SLOC_COMPILER_ID}-${SLOC_COMPILER_VERSION}")
-set(SLOC_SCHEMA_STR "ssmap:3,slocds:1,sbb:3,sloi:1")
+set(SLOC_SSMAP_VERSION 4)
+set(SLOC_SCHEMA_STR "ssmap:${SLOC_SSMAP_VERSION},slocds:1,sbb:3,sloi:1")
 set(SLOC_FEATURES_STR "ros=${_ros_flag},zlib=${_zlib_flag}")
 
 string(CONCAT SLOC_BUILD_BANNER
@@ -219,6 +220,7 @@ string(CONCAT _new_text
   "inline constexpr const char * kBuildTargetArch = \"${SLOC_TARGET_ARCH}\";\n"
   "inline constexpr const char * kBuildCompiler = \"${SLOC_COMPILER_STR}\";\n"
   "inline constexpr const char * kBuildDate = \"${SLOC_BUILD_DATE}\";\n"
+  "inline constexpr unsigned kSsmapVersion = ${SLOC_SSMAP_VERSION}u;\n"
   "inline constexpr const char * kBuildSchemaVersions = \"${SLOC_SCHEMA_STR}\";\n"
   "inline constexpr const char kBuildVersionBanner[] =\n"
   "  \"${SLOC_BUILD_BANNER}\";\n"
