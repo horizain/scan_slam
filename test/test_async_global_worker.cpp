@@ -44,6 +44,18 @@ TEST(AsyncGlobalWorkerTest, TimedOutValidCandidateAdvancesRetryBudget)
   EXPECT_EQ(sloc::detail::timeout_streak_after_result(0, g), 1);
 }
 
+TEST(AsyncGlobalWorkerTest, TinyBudgetCannotStarveACompleteColdSearch)
+{
+  using sloc::detail::retry_budget_ms;
+  EXPECT_DOUBLE_EQ(retry_budget_ms(5., 0, true), 5.);
+  EXPECT_DOUBLE_EQ(retry_budget_ms(5., 3, true), 40.);
+  EXPECT_DOUBLE_EQ(retry_budget_ms(5., 4, true), 500.);
+  EXPECT_DOUBLE_EQ(retry_budget_ms(5., 4), 80.);
+  EXPECT_DOUBLE_EQ(retry_budget_ms(250., 4, true), 4000.);
+  EXPECT_DOUBLE_EQ(retry_budget_ms(0., 4, true), 0.);
+  EXPECT_DOUBLE_EQ(retry_budget_ms(-1., 4, true), -1.);
+}
+
 TEST(AsyncGlobalWorkerTest, SolvesRelocalizationWithCpuPinningAndNicePriority)
 {
   const auto grid = sloc::sim::make_warehouse(0.05);

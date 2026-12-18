@@ -73,7 +73,8 @@ void ColdStartRecovery::consume(const GlobalWorkerResult& reply, double base_bud
     }
   } else if (view != views_.end() && reply.result.timed_out) {
     const int next = timeout_streak_after_result(timeout_streak, reply.result);
-    if (retry_budget_ms(base_budget_ms, next) > retry_budget_ms(base_budget_ms, timeout_streak)) {
+    if (retry_budget_ms(base_budget_ms, next, true) >
+        retry_budget_ms(base_budget_ms, timeout_streak, true)) {
       submitted_.reset();
     }
     timeout_streak = next;
@@ -105,7 +106,7 @@ std::optional<double> ColdStartRecovery::single_frame_budget(double stamp, doubl
   // entire turn. Bound only interleaved retries. A stationary robot retains
   // the full search budget, as do ordinary tracking and explicit hypotheses.
   if (stamp - last_view_stamp_ <= kViewIdleSeconds && budget_ms > 0.) {
-    return std::min(500., budget_ms);
+    return std::min(kColdRetryMs, budget_ms);
   }
   return budget_ms;
 }
@@ -166,8 +167,9 @@ ColdStartStep ColdStartRecovery::update(const Scan& scan, const Pose2& odom, con
   }
   if (ready_ && submitted_.lock() != views_.back().scan) {
     auto query = std::make_shared<const ColdQuery>(ColdQuery{views_, cfg.hyp_ambiguity_margin});
-    const auto id = worker.submit(stamp, field, {}, retry_budget_ms(base_budget_ms, timeout_streak),
-                                  {}, std::move(query));
+    const auto id =
+        worker.submit(stamp, field, {}, retry_budget_ms(base_budget_ms, timeout_streak, true), {},
+                      std::move(query));
     if (!id) {
       waiting_ = true;
       return {ColdStartStep::kCollecting};

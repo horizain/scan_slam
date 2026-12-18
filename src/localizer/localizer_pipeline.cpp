@@ -1031,7 +1031,10 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
 }
 
 double LocalizerPipeline::effective_global_budget_ms_locked() const {
-  return detail::retry_budget_ms(cfg_.global_worker.max_time_ms, global_timeout_streak_);
+  const bool require_complete = cfg_.global_async && !core_->first_fix_ && core_->has_odom_ &&
+                                core_->cfg_.use_visibility_check && !core_->has_external_anchor_;
+  return detail::retry_budget_ms(cfg_.global_worker.max_time_ms, global_timeout_streak_,
+                                 require_complete);
 }
 
 void LocalizerPipeline::sync_effective_config_locked() {
