@@ -17,7 +17,7 @@
 | `tools/eval_public_datasets.py` | 公开数据集（Intel / MIT CSAIL / ACES / FR079）离线建图评估与 CI 门禁 | 公开/本地数据集 | Markdown / JSON 评测报告 |
 | `tools/eval_lidar_intensity.py` | 2D 激光反射强度信噪比离线盲测（决定是否开启 `use_intensity_*`） | 含 `INTENSITY` 的 `.slocds` | 盲测报告 JSON |
 | `tools/run_acceptance_drill.py` | 生产出厂验收与连续耐力压测演练 | `scan_*_benchmark` 可执行文件 | 验收报告 JSON |
-| `tools/setup_cgroup_v2.sh` | 在 Linux / RK3399 上配置 cgroup v2 CPU/内存委派以启用硬限流 | `--check` / `--user` / `--service` | systemd drop-in / 权限检查 |
+| `tools/setup_cgroup_v2.sh` | 在 Linux / RK3399 上配置 cgroup v2 CPU 与 cpuset 委派以启用硬限流 | `--check` / `--user` / `--service` | systemd drop-in / 权限检查 |
 | `tools/check_lint.sh` | 推送前本地一键格式化（`clang-format`）与静态 Lint 检查 | 仓库源码 | 零 ROS / ament lint 结果 |
 
 ---
@@ -193,11 +193,13 @@ python3 tools/run_acceptance_drill.py \
 
 ## 六、Linux cgroup v2 授权与代码提交前 Lint
 
+线程池只移动同一资源域内的线程。启动方需先让进程位于 `GovernorConfig::cgroup_root` 对应的线程域，默认路径为 `/sys/fs/cgroup/robot_governor`。委派目录权限或添加 systemd 的 `Delegate=` 并不会自动移动进程。已有的 memory 或 io 子树委派可能阻止切换至 threaded，建议使用独立的 CPU 线程域。治理器不会关闭已有控制器或迁移整个进程。配置或入池失败时仍尝试设置线程亲和性和 nice。仅当存在受管线程且全部成功入池时，`cgroup_active` 才为真。
+
 ```bash
-# 检查并配置 cgroup v2 CPU/内存委派（解锁 ResourceGovernor 硬限流）
+# 检查并配置 cgroup v2 CPU 与 cpuset 委派（解锁 ResourceGovernor 硬限流）
 ./tools/setup_cgroup_v2.sh --check
 sudo ./tools/setup_cgroup_v2.sh --user "$USER"
-# 或为 systemd 服务安装 Delegate=cpu cpuset memory drop-in：
+# 或为 systemd 服务安装 Delegate=cpu cpuset drop-in：
 sudo ./tools/setup_cgroup_v2.sh --service scan_slam.service
 
 # 提交 PR 前本地静态检查与自动格式化

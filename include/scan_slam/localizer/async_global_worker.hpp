@@ -131,7 +131,7 @@ class AsyncGlobalWorker {
   GlobalWorkerResult latest_result_{};
   std::uint64_t next_id_{1};
   std::uint64_t epoch_{0};
-  const MapField* cached_bev_field_{nullptr};
+  std::weak_ptr<const MapField> cached_bev_field_;
   MapBevIndex cached_bev_index_{};
 
   std::atomic<bool> busy_{false};

@@ -169,7 +169,12 @@ class ResourceGovernor {
   AnomalyCallback anomaly_cb_;
   ProcessSnapshotCallback proc_snap_cb_;
   int last_bg_pct_{-1};
-  std::unordered_map<int, WorkloadRole> pinned_tids_;
+  struct ThreadBinding {
+    WorkloadRole role;
+    bool in_pool;
+  };
+  std::unordered_map<WorkloadRole, bool> pool_ready_;
+  std::unordered_map<int, ThreadBinding> pinned_tids_;
   double last_ext_capture_s_{-1e18};
   std::atomic<std::uint64_t> external_captures_{0};
   std::atomic<double> pending_scan_dt_ms_{0.0};

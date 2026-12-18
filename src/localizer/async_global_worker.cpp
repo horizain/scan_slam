@@ -302,7 +302,7 @@ void AsyncGlobalWorker::worker_loop() {
       if (!has_pending_) {
         lk.unlock();
         if (reset_bev_cache) {
-          cached_bev_field_ = nullptr;
+          cached_bev_field_.reset();
           cached_bev_index_ = MapBevIndex{};
         }
         if (reapply_iso) {
@@ -331,43 +331,54 @@ void AsyncGlobalWorker::worker_loop() {
           (std::isfinite(job.max_time_ms_override) && job.max_time_ms_override >= 0.0)
               ? job.max_time_ms_override
               : local_cfg.max_time_ms;
-      const bool allow_bev =
-          local_cfg.enable_bev_recall && (eff_max_time_ms <= 0.0 || eff_max_time_ms >= 60.0);
+      const bool limited = std::isfinite(eff_max_time_ms) && eff_max_time_ms > 0.0;
+      const auto remaining_ms = [&]() {
+        const double elapsed =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        return limited ? eff_max_time_ms - elapsed : 0.0;
+      };
       GlobalResult atlas_soft_fallback;
-      double bnb_max_time_ms = eff_max_time_ms;
-      if (allow_bev && local_cfg.enable_atlas_bev_single_scan && job.atlas && !job.atlas->empty()) {
-        const double atlas_budget =
-            (eff_max_time_ms > 0.0) ? std::min(80.0, 0.35 * eff_max_time_ms) : 80.0;
+      if (local_cfg.enable_bev_recall && local_cfg.enable_atlas_bev_single_scan && job.atlas &&
+          !job.atlas->empty() && (!limited || remaining_ms() >= 60.0)) {
+        const double atlas_budget = limited ? std::min(80.0, 0.35 * remaining_ms()) : 80.0;
         GlobalResult atlas_res = try_atlas_bev_relocalize(*job.atlas, *job.field, job.scan,
                                                           atlas_budget, local_cfg.bev_top_k);
         if (atlas_res.valid && atlas_res.source == "atlas_bev_hyp") {
-          // 仅命中弱候选时不短路全图 B&B，留作兜底交由下游多假设队列确认
           atlas_soft_fallback = std::move(atlas_res);
         } else if (atlas_res.valid) {
           gres = std::move(atlas_res);
         }
-        if (!gres.valid && eff_max_time_ms > 0.0) {
-          const double elapsed_atlas_ms =
-              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-                  .count();
-          bnb_max_time_ms = std::max(20.0, eff_max_time_ms - elapsed_atlas_ms);
-        }
       }
       if (reset_bev_cache) {
-        cached_bev_field_ = nullptr;
+        cached_bev_field_.reset();
         cached_bev_index_ = MapBevIndex{};
       }
-      if (!gres.valid && allow_bev) {
-        if (cached_bev_field_ != job.field.get()) {
-          cached_bev_index_.build(*job.field, 2.0);
-          cached_bev_field_ = job.field.get();
+      if (!gres.valid) {
+        const double before_build = remaining_ms();
+        bool use_bev = local_cfg.enable_bev_recall && (!limited || before_build > 0.0) &&
+                       MapBevIndex::eligible(job.scan, local_cfg.beams_subsample,
+                                             local_cfg.bev_top_k, before_build);
+        if (use_bev && cached_bev_field_.lock() != job.field) {
+          cached_bev_field_.reset();
+          use_bev = cached_bev_index_.buildWithin(*job.field, 2.0,
+                                                  before_build * MapBevIndex::kBudgetFraction);
+          if (use_bev) {
+            cached_bev_field_ = job.field;
+          }
         }
-        gres = global_relocalize_bev_first(
-            *job.field, cached_bev_index_, job.scan, local_cfg.beams_subsample, ang_step,
-            local_cfg.n_hypotheses, bnb_max_time_ms, local_cfg.bev_top_k);
-      } else if (!gres.valid) {
-        gres = global_correlative(*job.field, job.scan, local_cfg.beams_subsample, ang_step,
-                                  local_cfg.n_hypotheses, bnb_max_time_ms);
+        // 所有阶段共用同一墙钟预算。零代表不限时，不能把已耗尽的预算传成零。
+        const double remaining = remaining_ms();
+        if (limited && remaining <= 0.0) {
+          gres.timed_out = true;
+        } else if (use_bev) {
+          gres = global_relocalize_bev_first(
+              *job.field, cached_bev_index_, job.scan, local_cfg.beams_subsample, ang_step,
+              local_cfg.n_hypotheses, remaining, local_cfg.bev_top_k);
+        } else {
+          gres = global_correlative(*job.field, job.scan, local_cfg.beams_subsample, ang_step,
+                                    local_cfg.n_hypotheses, remaining);
+        }
       }
       if (atlas_soft_fallback.valid) {
         if (!gres.valid || (gres.timed_out && gres.score < atlas_soft_fallback.score)) {
@@ -376,6 +387,9 @@ void AsyncGlobalWorker::worker_loop() {
         } else {
           gres.expanded_nodes += atlas_soft_fallback.expanded_nodes;
         }
+      }
+      if (limited && remaining_ms() <= 0.0) {
+        gres.timed_out = true;
       }
     }
     const auto t1 = std::chrono::steady_clock::now();

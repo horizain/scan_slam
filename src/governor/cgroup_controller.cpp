@@ -17,14 +17,25 @@
 #if defined(__linux__)
 #include <sched.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace sloc::gov {
+
+namespace {
+
+std::atomic<std::uint64_t> g_probe_seq{0};
+
+}  // namespace
 
 CgroupController::CgroupController(std::string cgroup_root, bool dry_run)
     : root_(std::move(cgroup_root)), dry_run_(dry_run) {
@@ -36,23 +47,20 @@ CgroupController::CgroupController(std::string cgroup_root, bool dry_run)
   std::error_code ec;
   fs::create_directories(root_, ec);
   if (!ec && fs::exists(root_, ec)) {
-    // cgroup2 kernfs 不允许创建任意普通文件，改用子目录创建/删除探测目录写权限
-    const fs::path probe_dir = fs::path(root_) / ".sloc_cg_probe";
+    // cgroup2 kernfs 不允许创建任意普通文件，改用带 PID+原子序号后缀的子目录探测写权限，
+    // 避免多进程及同进程多线程组件并发构造竞争
+    const std::uint64_t seq = g_probe_seq.fetch_add(1, std::memory_order_relaxed);
+#if defined(__linux__)
+    const std::string probe_name = ".sloc_cg_probe_" +
+                                   std::to_string(static_cast<std::int64_t>(::getpid())) + "_" +
+                                   std::to_string(seq);
+#else
+    const std::string probe_name = ".sloc_cg_probe_" + std::to_string(seq);
+#endif
+    const fs::path probe_dir = fs::path(root_) / probe_name;
     std::error_code probe_ec;
     if (fs::create_directory(probe_dir, probe_ec) && !probe_ec) {
-      fs::remove(probe_dir, probe_ec);
-      cgroup_writable_ = true;
-    } else if (fs::exists(probe_dir, probe_ec) && !probe_ec && fs::remove(probe_dir, probe_ec) &&
-               !probe_ec) {
-      cgroup_writable_ = true;
-    }
-    if (cgroup_writable_) {
-      // 逐项委托线程级 cgroup2 控制器（memory 属于 domain-only 控制器，不与 threaded 混用）
-      const fs::path subtree_ctrl = fs::path(root_) / "cgroup.subtree_control";
-      if (fs::exists(subtree_ctrl, probe_ec) && !probe_ec) {
-        (void)write_text(subtree_ctrl.string(), "+cpu");
-        (void)write_text(subtree_ctrl.string(), "+cpuset");
-      }
+      cgroup_writable_ = fs::remove(probe_dir, probe_ec) && !probe_ec;
     }
   }
 }
@@ -86,11 +94,14 @@ bool CgroupController::configure_pool(WorkloadRole role, const PoolLimits& limit
     return false;
   }
 
-  // cgroup2 线程级迁移要求目标子组为 threaded 类型（普通文件系统测试目录下不存在该文件则跳过）
-  std::error_code type_ec;
-  const std::string cgroup_type_path = dir + "/cgroup.type";
-  if (fs::exists(cgroup_type_path, type_ec) && !type_ec) {
-    (void)write_text(cgroup_type_path, "threaded");
+  // 仅配置受委托的线程池。拓扑、权限或委托不满足时退回亲和性，不能改动兄弟组的限制。
+  const std::string type_path = dir + "/cgroup.type";
+  if (!fs::exists(type_path, ec) || ec || !write_text(type_path, "threaded")) {
+    return false;
+  }
+  const auto subtree = (fs::path(root_) / "cgroup.subtree_control").string();
+  if (!write_text(subtree, "+cpu") || (!limits.cpus.empty() && !write_text(subtree, "+cpuset"))) {
+    return false;
   }
 
   bool ok = true;
@@ -112,29 +123,34 @@ bool CgroupController::configure_pool(WorkloadRole role, const PoolLimits& limit
   if (limits.memory_high_mb > 0) {
     const std::uint64_t bytes =
         static_cast<std::uint64_t>(limits.memory_high_mb) * 1024ULL * 1024ULL;
-    // threaded 子组在真实 cgroup2 kernfs 中不含 memory.high；存在该文件或处于非 cgroup2
-    // 测试目录时写入
-    std::error_code mem_ec;
+    // threaded 子组通常没有 memory.high。区分缺失和访问错误。
     const std::string mem_path = dir + "/memory.high";
-    if (!fs::exists(cgroup_type_path, mem_ec) || fs::exists(mem_path, mem_ec)) {
+    if (fs::exists(mem_path, ec)) {
       ok = write_text(mem_path, std::to_string(bytes)) && ok;
+    } else if (ec) {
+      return false;
     }
   }
   return ok;
 }
 
 ApplyReport CgroupController::apply_thread(int tid, WorkloadRole role,
-                                           const std::vector<int>& fallback_cpus, int nice_val) {
+                                           const std::vector<int>& fallback_cpus, int nice_val,
+                                           bool pool_ready) {
   ApplyReport rep;
   if (tid <= 0 || dry_run_) {
     rep.detail = dry_run_ ? "dry_run" : "invalid_tid";
     return rep;
   }
-  if (cgroup_writable_) {
-    const std::string dir = pool_dir(role);
-    if (write_text(dir + "/cgroup.threads", std::to_string(tid))) {
-      rep.cgroup_used = true;
+  if (cgroup_writable_ && pool_ready) {
+    // cgroup.threads 只能在同一资源域内移动线程。跨域安置由启动方负责，
+    // 写 cgroup.procs 会连同其他线程一起迁移，线程分池失败时不能以此重试。
+    rep.cgroup_used = write_text(pool_dir(role) + "/cgroup.threads", std::to_string(tid));
+    if (!rep.cgroup_used) {
+      rep.detail = "cgroup.threads write failed";
     }
+  } else {
+    rep.detail = "pool unavailable";
   }
 #if defined(__linux__)
   if (!fallback_cpus.empty()) {

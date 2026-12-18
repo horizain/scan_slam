@@ -163,7 +163,7 @@ double compute_adaptive_ang_step(const MapField& field, const Scan& scan);
 // 局部窗口分支定界相关性搜索（复用 MapField 滑窗最大值金字塔 + uint8 LUT + 下界剪枝）
 MatchResult windowed_correlative_bnb(const MapField& field, const Pose2& prior, const Scan& scan,
                                      const MatchOptions& opt, double min_score_floor = 0.0,
-                                     double max_time_ms = 0.0);
+                                     double max_time_ms = 0.0, bool* timed_out_out = nullptr);
 
 // 四态物理波束评估结果（基于精确 SDF 球面跳跃追踪）：
 //   1) STATIC_HIT    : 射线经自由空间命中真实墙面
@@ -202,6 +202,10 @@ std::shared_ptr<Matcher> make_matcher(const std::string& name, const OccupancyGr
 class MapBevIndex {
  public:
   void build(const MapField& field, double anchor_step_m = 2.0);
+  // 超时丢弃部分索引，防止缺失的竞争峰被误判为唯一峰。
+  bool buildWithin(const MapField& field, double anchor_step_m, double max_time_ms);
+  static bool eligible(const Scan& scan, int beams_subsample, int top_k, double max_time_ms);
+  static constexpr double kBudgetFraction = 0.30;
   bool empty() const {
     return anchors_.empty();
   }
