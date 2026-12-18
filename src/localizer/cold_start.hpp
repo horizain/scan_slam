@@ -54,7 +54,8 @@ struct ColdQuery {
 // Check the entire free portion of each beam before a single-frame cold fix.
 bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& scan);
 
-GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, double budget_ms);
+GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, double budget_ms,
+                              bool* lacks_structure = nullptr);
 
 struct ColdStartStep {
   // Disabled preserves the ordinary search (e.g. sparse scans, huge maps).
@@ -88,6 +89,7 @@ class ColdStartRecovery {
   bool ready_{false};
   bool waiting_{false};
   bool active_{false};
+  bool lacks_structure_{false};
   std::weak_ptr<const MapField> field_;
   struct Seed {
     Pose2 pose;

@@ -332,10 +332,11 @@ void AsyncGlobalWorker::worker_loop() {
     const auto t0 = std::chrono::steady_clock::now();
     const ThreadCpuTimer cpu_timer;
     GlobalResult gres;
+    bool cold_lacks_structure = false;
     if (job.field && job.cold) {
       const double budget = job.max_time_ms_override >= 0.0 ? job.max_time_ms_override :
                             local_cfg.max_time_ms;
-      gres = detail::match_cold_views(*job.field, *job.cold, budget);
+      gres = detail::match_cold_views(*job.field, *job.cold, budget, &cold_lacks_structure);
     } else if (job.field && job.field->valid() && !job.scan.points.empty()) {
       const double ang_step = (std::isfinite(local_cfg.ang_step) && local_cfg.ang_step > 0.0)
                                   ? local_cfg.ang_step
@@ -433,6 +434,7 @@ void AsyncGlobalWorker::worker_loop() {
         latest_result_.elapsed_ms = elapsed_ms;
         latest_result_.cpu_ms = cpu_ms;
         latest_result_.result = std::move(gres);
+        latest_result_.cold_lacks_structure = cold_lacks_structure;
         latest_result_.cold_view = job.cold && !job.cold->views.empty() ?
                                        job.cold->views.back().scan : nullptr;
         has_result_ = true;

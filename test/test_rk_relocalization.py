@@ -175,7 +175,8 @@ def measure(rows, cold, hard=False, independent_starts=None):
                 confirmed = row
         # A shifted start in a featureless corridor may safely abstain. Positive
         # controls must still recover with the wheel origin reset.
-        required = (not cold and start in CORRIDOR) or (
+        # A missing first fix at 3325 must not improve the hard-segment P95.
+        required = hard or (not cold and start in CORRIDOR) or (
             independent_starts is not None and start in COLD)
         if required and (origin['req'] != 1 or confirmed is None):
             raise ValueError(f'No sustained recovery at {start}')
@@ -266,7 +267,7 @@ class TestReplayChecks(unittest.TestCase):
         stats = measure(rows, cold=False, hard=True)
         self.assertEqual(stats['stable'], 12)
         self.assertAlmostEqual(stats['stable_p95_ms'], 215)
-        for start in CORRIDOR:
+        for start in range(HARD.start, HARD.stop, STRIDE):
             j = start - HARD.start
             rows[j]['req'] = -1
             with self.assertRaisesRegex(ValueError, str(start)):
@@ -278,6 +279,7 @@ class TestReplayChecks(unittest.TestCase):
                 measure(rows, cold=False, hard=True)
             for r in rows[j:j + STRIDE]:
                 r['ok'] = 1
+        j = CORRIDOR[-1] - HARD.start
         rows[j + 10]['x'] = 1.5
         with self.assertRaisesRegex(ValueError, 'discontinuity'):
             measure(rows, cold=False, hard=True)

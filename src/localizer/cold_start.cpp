@@ -52,8 +52,11 @@ void ColdStartRecovery::consume(const GlobalWorkerResult& reply, double base_bud
                                 int& timeout_streak) {
   auto view = std::find_if(views_.begin(), views_.end(),
                            [&](const ColdView& v) { return v.scan == reply.cold_view; });
-  if (view != views_.end() && reply.result.valid && !reply.result.timed_out &&
-      is_finite_pose(reply.result.pose)) {
+  if (view == views_.end()) {
+    return;
+  }
+  lacks_structure_ = reply.cold_lacks_structure;
+  if (reply.result.valid && !reply.result.timed_out && is_finite_pose(reply.result.pose)) {
     // Two separate searches must agree under wheel motion. Do not average
     // a sliding solution or count repeated polls as new observations.
     bool verified = false;
@@ -71,7 +74,7 @@ void ColdStartRecovery::consume(const GlobalWorkerResult& reply, double base_bud
     if (!keep_seed) {
       seed_ = Seed{reply.result.pose, view->odom, view->scan, verified};
     }
-  } else if (view != views_.end() && reply.result.timed_out) {
+  } else if (reply.result.timed_out) {
     const int next = timeout_streak_after_result(timeout_streak, reply.result);
     if (retry_budget_ms(base_budget_ms, next, true) >
         retry_budget_ms(base_budget_ms, timeout_streak, true)) {
@@ -90,6 +93,7 @@ void ColdStartRecovery::reset() {
   ready_ = false;
   waiting_ = false;
   active_ = false;
+  lacks_structure_ = false;
   field_.reset();
 }
 
@@ -106,7 +110,11 @@ std::optional<double> ColdStartRecovery::single_frame_budget(double stamp, doubl
   // entire turn. Bound only interleaved retries. A stationary robot retains
   // the full search budget, as do ordinary tracking and explicit hypotheses.
   if (stamp - last_view_stamp_ <= kViewIdleSeconds && budget_ms > 0.) {
-    return std::min(kColdRetryMs, budget_ms);
+    // The multi-view matcher skips the search in a narrow passage. Give a
+    // backed-off single-frame search up to one view interval to finish there.
+    // A new viewpoint still gets first use of the worker on completion.
+    const double cap_ms = lacks_structure_ ? 1000. * kViewIdleSeconds : kColdRetryMs;
+    return std::min(cap_ms, budget_ms);
   }
   return budget_ms;
 }

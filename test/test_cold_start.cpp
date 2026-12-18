@@ -257,7 +257,9 @@ TEST(ColdSearchBounds, CoarseMapAndViewBudget) {
 }
 
 TEST_F(ColdStartTest, NoPartialSearchOrMissingMotionCanSeedARecovery) {
-  const auto partial = match_cold_views(*field, query, 1.e-8);
+  bool lacks_structure = true;
+  const auto partial = match_cold_views(*field, query, 1.e-8, &lacks_structure);
+  EXPECT_FALSE(lacks_structure);
   EXPECT_TRUE(partial.timed_out);
   EXPECT_FALSE(partial.valid);
   auto bad = query;
@@ -423,6 +425,41 @@ TEST_F(ColdStartTest, SingleFrameRetriesCannotStarveAMovingWindow) {
   EXPECT_EQ(recovery.single_frame_budget(2.6, 4000.), 4000.);
   recovery.reset();
   EXPECT_EQ(recovery.single_frame_budget(2.6, 4000.), 4000.);
+}
+
+TEST_F(ColdStartTest, NarrowWindowGivesCompleteSingleFrameRetriesTimeToFinish) {
+  Scan hallway;
+  for (int i = 0; i < 512; ++i) {
+    hallway.points.emplace_back((i % 128 - 64) * .10, i < 256 ? -1. : 1.);
+  }
+  AsyncGlobalWorker worker;
+  ColdStartRecovery recovery;
+  CoreConfig cfg;
+  cfg.odom_jump_max_trans = .6;
+  int streak = 2;
+  const auto observe = [&](const Scan& scan, int i, double stamp) {
+    return recovery.update(scan, Pose2(.5 * i, 0., 0.), cfg, stamp, field, worker, 0., streak);
+  };
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(observe(hallway, i, 1. + i * .1).phase, ColdStartStep::kCollecting);
+  }
+  ASSERT_EQ(observe(hallway, 3, 1.3).phase, ColdStartStep::kSearching);
+  ASSERT_TRUE(idle(worker));
+  EXPECT_EQ(observe(hallway, 3, 1.4).phase, ColdStartStep::kCollecting);
+  EXPECT_EQ(recovery.single_frame_budget(1.4, 4000.), 1000.);
+  EXPECT_EQ(recovery.single_frame_budget(1.4, 250.), 250.);
+  EXPECT_EQ(recovery.single_frame_budget(1.4, 0.), 0.);
+  EXPECT_EQ(streak, 2);
+
+  // A new view still has priority. Once it sees a room the shorter cap
+  // protects the next spatially independent observation again.
+  const auto& room_scan = *query.views[4].scan;
+  ASSERT_EQ(observe(room_scan, 4, 1.5).phase, ColdStartStep::kSearching);
+  ASSERT_TRUE(idle(worker));
+  (void)observe(room_scan, 4, 1.6);
+  EXPECT_EQ(recovery.single_frame_budget(1.6, 4000.), 500.);
+  recovery.reset();
+  EXPECT_EQ(recovery.single_frame_budget(1.6, 4000.), 4000.);
 }
 
 TEST_F(ColdStartTest, IndependentSearchesMustAgreeAcrossTranslationAndReset) {

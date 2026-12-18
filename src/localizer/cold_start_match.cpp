@@ -463,7 +463,11 @@ bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& sca
   return unknown <= .06 * total || (clear_returns && unknown <= .4 * total);
 }
 
-GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, double budget_ms) {
+GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, double budget_ms,
+                              bool* lacks_structure) {
+  if (lacks_structure) {
+    *lacks_structure = false;
+  }
   GlobalResult result;
   result.source = "multi_view";
   const auto& views = query.views;
@@ -491,7 +495,11 @@ GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, dou
     return result;
   }
   const auto e = collect(views);
-  if (!has_structure(e.surface.points, .01) || e.distant.size() < 16 || timed_out()) {
+  const bool usable = e.distant.size() >= 16 && has_structure(e.surface.points, .01);
+  if (timed_out() || !usable) {
+    if (lacks_structure) {
+      *lacks_structure = !result.timed_out && !usable;
+    }
     return result;
   }
   auto modes = proposals(field, e.surface, limit);

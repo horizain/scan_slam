@@ -66,6 +66,7 @@ struct GlobalWorkerResult {
   double cpu_ms{0.0};
   GlobalResult result{};
   std::shared_ptr<const Scan> cold_view;
+  bool cold_lacks_structure{false};
 };
 
 class AsyncGlobalWorker {
