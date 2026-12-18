@@ -99,16 +99,24 @@ def measure(rows, cold):
             return data * 99
         return statistics.quantiles(data, n=100, method='inclusive')
 
-    return dict(recovered=len(latencies), aligned=len(aligned), missed=missed,
-                p95_ms=q(latencies)[94], aligned_p95_ms=q(aligned)[94],
-                p99_scan_ms=q([r['scan_ms'] for r in rows])[98],
-                late=sum(0 < r['next_ms'] < r['end_lag_ms'] for r in rows))
+    return {
+        'recovered': len(latencies),
+        'aligned': len(aligned),
+        'missed': missed,
+        'p95_ms': q(latencies)[94],
+        'aligned_p95_ms': q(aligned)[94],
+        'p99_scan_ms': q([r['scan_ms'] for r in rows])[98],
+        'late': sum(0 < r['next_ms'] < r['end_lag_ms'] for r in rows),
+    }
 
 
 class TestReplayChecks(unittest.TestCase):
 
     def test_physical_contradictions(self):
-        ref = dict(idx=0, a=0, d=0, x=0, y=0, ox=0, oy=0, yaw=0, oyaw=0, gyro=0)
+        ref = {
+            'idx': 0, 'a': 0, 'd': 0, 'x': 0, 'y': 0,
+            'ox': 0, 'oy': 0, 'yaw': 0, 'oyaw': 0, 'gyro': 0,
+        }
         check_pose(dict(ref, d=2.8, yaw=3.1, oyaw=3.1, gyro=3.1), ref)
         with self.assertRaisesRegex(ValueError, 'Reversed'):
             check_pose(dict(ref, a=3.1, yaw=3.1), ref)
@@ -118,10 +126,14 @@ class TestReplayChecks(unittest.TestCase):
             measure([], cold=True)
 
     def test_unresolved_requests_remain_in_denominator(self):
-        rows = [dict(idx=i, req=int(i in COLD), state='G', ok=0, t=i / 10,
-                     a=0, d=0, yaw=0, gyro=0, oyaw=0, start_lag_ms=0, end_lag_ms=15,
-                     scan_ms=15, next_ms=100)
-                for start in COLD for i in range(start, start + STRIDE)]
+        rows = [
+            {
+                'idx': i, 'req': int(i in COLD), 'state': 'G', 'ok': 0, 't': i / 10,
+                'a': 0, 'd': 0, 'yaw': 0, 'gyro': 0, 'oyaw': 0, 'start_lag_ms': 0,
+                'end_lag_ms': 15, 'scan_ms': 15, 'next_ms': 100,
+            }
+            for start in COLD for i in range(start, start + STRIDE)
+        ]
         with self.assertRaisesRegex(ValueError, 'No reference'):
             measure(rows, cold=True)
         rows[0].update(req=-1, state='T', ok=1)
