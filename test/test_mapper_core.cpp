@@ -2208,6 +2208,11 @@ void checkDelayedLoop(int delay, bool ieskf)
       const auto u = core->processScan(0.1 * (frame + i), scan, gt);
       ASSERT_TRUE(u.map_write_allowed);
       ASSERT_FALSE(u.keyframe_inserted);
+      // Early and late processing use different graph revisions. Reapplying
+      // the current anchor must give the reported pose in either revision.
+      const Pose2 restored = core->keyframePose(id) * u.pose_in_keyframe;
+      EXPECT_LT((restored.trans() - u.pose.trans()).norm(), 1e-10);
+      EXPECT_NEAR(wrap_angle(restored.theta - u.pose.theta), 0.0, 1e-10);
     }
   }
   const auto late_before = late.currentPose();
@@ -2228,6 +2233,8 @@ void checkDelayedLoop(int delay, bool ieskf)
   const double next_stamp = 0.1 * (frame + delay + 1);
   const auto u = expired.processScanWithDelta(next_stamp, extra, Pose2{});
   ASSERT_FALSE(u.keyframe_inserted);
+  const auto restored = expired.keyframePose(id) * u.pose_in_keyframe;
+  EXPECT_LT((restored.trans() - u.pose.trans()).norm(), 1e-10);
   const auto fallback_pose =
     (result.optimized_poses.back() * expired.keyframePose(id).inverse()) * expired.currentPose();
   ASSERT_EQ(expired.applyAsyncLoopResults({result}), 1);

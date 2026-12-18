@@ -215,6 +215,11 @@ class TestMapperRecording(unittest.TestCase):
             self.assertEqual(traj.shape, (COUNT, 8))
             self.assertTrue(np.isfinite(traj).all())
             np.testing.assert_allclose(traj[:, 0], times, rtol=0, atol=1e-6)
+            # Across the loop after keyframe 858 the wheels travel < 6 cm
+            # per scan. Reusing the insertion-time anchor caused a spurious
+            # 17-19 cm step in the optimized export at varying delivery times.
+            steps = np.linalg.norm(np.diff(traj[4429:4435, 1:3], axis=0), axis=1)
+            self.assertLess(float(steps.max()), 0.12)
             with (folder / 'frames.csv').open(encoding='utf-8') as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual(len(rows), COUNT)

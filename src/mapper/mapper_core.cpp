@@ -1197,6 +1197,7 @@ MapperUpdate MapperCore::processScanWithDelta(double stamp_s, const Scan& raw_sc
   if (scan.points.empty()) {
     pending_loop_.reset();
     out.pose = current_pose_;
+    out.pose_in_keyframe = last_kf_pose_.inverse() * current_pose_;
     out.gyro_bias = gyro_bias_;
     out.fault_flags |= MapFaultFlag::kEmptyScan;
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
@@ -1260,6 +1261,7 @@ MapperUpdate MapperCore::processScanWithDelta(double stamp_s, const Scan& raw_sc
                                                rapid_turn_guard_trip, allow_map_write, cfg_);
   out.map_write_allowed = allow_map_write;
   if (!allow_map_write || !shouldInsertKeyframe(current_pose_)) {
+    out.pose_in_keyframe = last_kf_pose_.inverse() * current_pose_;
     if (pending_loop_) {
       constexpr std::size_t kMaxPendingScans = 4;
       constexpr std::size_t kMaxPendingPointsPerScan = 4096;

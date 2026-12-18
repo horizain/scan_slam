@@ -385,6 +385,9 @@ struct MapperUpdate {
   int consecutive_match_failures{0};
   double gyro_bias{0.0};
   std::uint32_t fault_flags{MapFaultFlag::kNone};
+  // Transform from the most recent keyframe to this scan in the same graph
+  // revision. Identity on a keyframe. Only meaningful after initialization.
+  Pose2 pose_in_keyframe{};
 };
 
 class MapperCore {
