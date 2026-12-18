@@ -89,9 +89,9 @@ sloc::PipelineConfig config() {
   return cfg;
 }
 
-// Decouple alias rejection from the scheduler. An incomplete set of peaks can
-// expose one of these corridor poses without its close competitor. Only the
-// test supplies the peak. The matcher and the scans are the production ones.
+// Decouple alias rejection from the scheduler. Replay the original peak sets
+// after odometry compensation, including both singletons and complete searches
+// where local refinement favors a reversed runner-up. Use the production matcher.
 bool check_aliases(const sloc::SlocRawDataset& data, const std::string& map) {
   sloc::OccupancyGrid grid;
   std::string error;
@@ -101,7 +101,7 @@ bool check_aliases(const sloc::SlocRawDataset& data, const std::string& map) {
     return false;
   }
   const auto check = [&](std::size_t first, std::size_t target, sloc::Pose2 peak, bool positive,
-                         bool truncated = false) {
+                         bool truncated = false, const std::vector<sloc::Pose2>& alternates = {}) {
     sloc::LocalizerCore core(config().core);
     core.set_map(field);
     core.set_matcher(sloc::make_matcher("composed"));
@@ -115,6 +115,7 @@ bool check_aliases(const sloc::SlocRawDataset& data, const std::string& map) {
         supplied = true;
         result.valid = true;
         result.pose = peak;
+        result.alternates = alternates;
         result.timed_out = truncated;
         result.score = .9;
         result.source = "bnb";
@@ -141,6 +142,21 @@ bool check_aliases(const sloc::SlocRawDataset& data, const std::string& map) {
     return supplied;
   };
   return check(1330, 1335, {-9.05444, 10.9614, 1.95745}, true) &&
+         check(3353, 3355, {-10.25171093, -4.85570737, .43529474}, false, false,
+               {{-9.06031999, -4.13995466, .46691618},
+                {-8.48788554, -3.59098530, -2.72304278},
+                {-26.42348273, -11.28087725, 1.97569854},
+                {-27.34469739, -10.02429703, -1.15064693}}) &&
+         check(3364, 3366, {-9.98907034, -4.71546252, .66711000}, false, false,
+               {{-9.11896119, -4.15794475, .66275031},
+                {-26.42811185, -11.24125283, 2.20446075},
+                {-6.98618904, -2.57250935, -2.48168715},
+                {-27.56285162, -9.67368767, -.93442903}}) &&
+         check(3364, 3368, {-9.92071703, -4.66182069, .66371534}, false, false,
+               {{-9.05037467, -4.10460143, .65935564},
+                {-26.47943799, -11.17114400, 2.20106609},
+                {-7.05492703, -2.62565734, -2.48508182},
+                {-27.51133618, -9.74365752, -.93782370}}) &&
          check(3897, 3900, {-16.4612, 1.90011, .511078}, false, true) &&
          check(3897, 3900, {-16.4612, 1.90011, .511078}, false) &&
          check(4479, 4559, {-16.2236, 1.22929, 2.43516}, false) &&

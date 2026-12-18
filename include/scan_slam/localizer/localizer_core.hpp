@@ -232,6 +232,7 @@ private:
     bool seeded_ambiguous{false};
     bool from_global_search{false};
     bool needs_confirmation{false};
+    bool opposed_to_global_peak{false};
     std::uint64_t source_request_id{0};
   };
 
@@ -298,7 +299,7 @@ private:
     const GlobalEvalCand & best, const Scan & active_scan, bool uncertain, CoreOutput & out);
   void seed_ambiguous_hypotheses(
     const std::vector<GlobalEvalCand> & dedup, const GlobalResult & gres,
-    bool needs_confirmation, CoreOutput & out);
+    bool needs_confirmation, bool check_heading, CoreOutput & out);
   void commit_global_tracking_lock(
     const Pose2 & pose, const Cov3 & cov, double score, double inlier_ratio,
     const std::vector<Pose2> & backup_hyps, CoreOutput & out);

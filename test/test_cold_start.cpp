@@ -192,6 +192,43 @@ TEST(ColdSearchBounds, DenseUnanchoredSearchWaitsForACompleteRetryEvenAtHighScor
   EXPECT_LT((retry.pose.trans() - truth.trans()).norm(), .20);
 }
 
+TEST_F(ColdStartTest, OppositeHeadingNeedsIndependentGlobalSupport) {
+  const auto& view = query.views.front();
+  ASSERT_TRUE(supports_cold_scan(*view.scan));
+  const Pose2 truth = view.odom;
+  LocalizerCore core(CoreConfig{});
+  core.set_map(field);
+  core.set_matcher(make_matcher("composed"));
+  core.on_odom({});
+  ASSERT_TRUE(core.request_global(true));
+  bool retry = false;
+  core.set_global_multi_fn([&](const Scan&) {
+    GlobalResult result;
+    result.valid = true;
+    result.source = "bnb";
+    result.score = .95;
+    result.pose = truth;
+    if (!retry) {
+      result.pose.theta = wrap_angle(truth.theta + kPi);
+      result.alternates.push_back(truth);
+    }
+    return result;
+  });
+  // The alternative is a perfect local match, but contradicts the global
+  // heading. Repeated views at the same pose cannot resolve this ambiguity.
+  for (int i = 0; i < 5; ++i) {
+    const auto out = core.on_scan(*view.scan);
+    EXPECT_FALSE(out.accepted) << i;
+    EXPECT_NE(out.state, LocState::TRACKING) << i;
+  }
+  retry = true;
+  const auto out = core.on_scan(*view.scan);
+  EXPECT_TRUE(out.accepted);
+  EXPECT_EQ(out.state, LocState::TRACKING);
+  EXPECT_LT((out.pose.trans() - truth.trans()).norm(), .20);
+  EXPECT_LT(std::abs(wrap_angle(out.pose.theta - truth.theta)), .10);
+}
+
 TEST(ColdSearchBounds, CoarseMapAndViewBudget) {
   OccupancyGrid grid;
   grid.width = 2000;

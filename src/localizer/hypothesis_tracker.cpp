@@ -545,6 +545,13 @@ bool LocalizerCore::try_promote_hypotheses(
       // 必须具备极高几何置信度（score>=0.85 且 inlier>=0.75）或经历足够累积运动消歧
       // （位移>=0.50m 或旋转>=0.35rad），防止对称圆弧走廊中短距离内误锁镜像假峰。
       const auto & best_h = hypotheses_[static_cast<std::size_t>(best_idx)];
+      // The opposite mode may eliminate its rival using very similar views.
+      // Keep it in the posterior, but require a new global observation to
+      // acquire that heading. A genuine turn preserves the seed's provenance.
+      if (best_h.opposed_to_global_peak) {
+        clear_hypotheses();
+        return false;
+      }
       const double net_disp = std::hypot(
         best_mr.pose.x - best_h.seed_pose.x,
         best_mr.pose.y - best_h.seed_pose.y);
@@ -904,7 +911,7 @@ bool LocalizerCore::try_guard_global_jump(
 
 void LocalizerCore::seed_ambiguous_hypotheses(
   const std::vector<GlobalEvalCand> & dedup, const GlobalResult & gres,
-  bool needs_confirmation, CoreOutput & out)
+  bool needs_confirmation, bool check_heading, CoreOutput & out)
 {
   const auto & best = dedup[0];
   clear_hypotheses();
@@ -932,6 +939,8 @@ void LocalizerCore::seed_ambiguous_hypotheses(
     h.seeded_ambiguous = true;
     h.from_global_search = true;
     h.needs_confirmation = needs_confirmation;
+    h.opposed_to_global_peak = check_heading &&
+      std::abs(wrap_angle(d.pose.theta - gres.pose.theta)) > 0.5 * kPi;
     h.source_request_id = gres.request_id;
     hypotheses_.push_back(h);
   }
@@ -1289,10 +1298,14 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         }
         // A truncated cold search can return only the mirrored corridor.
         // Consecutive local fits in that basin cannot exclude a missing rival.
-        const bool incomplete_cold = !first_fix_ && has_odom_ && cfg_.use_visibility_check &&
-          gres.timed_out && detail::supports_cold_scan(active_scan);
+        const bool dense_cold = !first_fix_ && has_odom_ && cfg_.use_visibility_check &&
+          !has_external_anchor_ && detail::supports_cold_scan(active_scan);
+        const bool check_heading = dense_cold && gres.source == "bnb";
+        const bool reversed = check_heading &&
+          std::abs(wrap_angle(best.pose.theta - gres.pose.theta)) > 0.5 * kPi;
         const bool unsupported = (!first_fix_ || jump) && !has_external_anchor_ &&
-          (incomplete_cold || !supports_new_basin(best.pose, active_scan));
+          ((dense_cold && gres.timed_out) || reversed ||
+          !supports_new_basin(best.pose, active_scan));
         const bool weak_jump = jump && has_odom_ && !has_external_anchor_ &&
           (uncertain || best.eff_score < 0.85 || best.inlier < 0.75);
         if (timed_out_ambiguous || unsupported || weak_jump || (!uncertain && below_min_floor)) {
@@ -1316,7 +1329,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
           active_scan.points.size() >= 16;
         if (uncertain || confirm_jump) {
           seed_ambiguous_hypotheses(
-            dedup, gres, gres.timed_out || soft_hyp_only || confirm_jump, out);
+            dedup, gres, gres.timed_out || soft_hyp_only || confirm_jump, check_heading, out);
           return true;
         }
         has_external_anchor_ = false;
