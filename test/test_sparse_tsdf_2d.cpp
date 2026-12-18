@@ -99,6 +99,28 @@ TEST(SparseTsdf2DTest, DualLayerPreservesPermanentWallWhileDecayingDynamicObstac
   EXPECT_NEAR(d_perm, 0.02, 0.04);
 }
 
+TEST(SparseTsdf2DTest, PromotionAtSurfaceBoundaryUsesSeparateProductRounding)
+{
+  SparseTsdfConfig cfg;
+  cfg.resolution_m = 0.05;
+  cfg.promote_min_weight = 6.0f;
+  SparseTsdf2D tsdf(cfg);
+
+  // 两次舍入后，第一个格子比 1.5 格的晋升阈值高一个 ULP，第二个恰好等于阈值。
+  // 若将旧值乘权重与加新观测融合，ARM64 上两个格子的晋升结果都会反转。
+  tsdf.updateCellWeighted(0, 0, 0.0759f, 5.0f, false);
+  tsdf.updateCellWeighted(0, 0, 0.0705f, 1.0f, true);
+  tsdf.updateCellWeighted(1, 0, 0.0944f, 6.0f, false);
+  tsdf.updateCellWeighted(1, 0, -0.0414f, 1.0f, true);
+
+  double value = 0.0;
+  ASSERT_TRUE(tsdf.sampleCell(0, 0, value, false));
+  EXPECT_GT(value, 0.075f);
+  EXPECT_FALSE(tsdf.sampleCell(0, 0, value, true));
+  ASSERT_TRUE(tsdf.sampleCell(1, 0, value, true));
+  EXPECT_EQ(value, 0.075f);
+}
+
 TEST(SparseTsdf2DTest, PatchSamplingMatchesCellAcrossChunkBoundariesAndCapsWeightCleanly)
 {
   SparseTsdfConfig cfg;

@@ -155,6 +155,13 @@ set(SLOC_MAPPER_SRCS
   src/mapper/submap_grid_export.cpp
 )
 
+# TSDF 加权均值的末位会影响永久层晋升。仅在该文件保留乘、加两次舍入，
+# 避免 ARM64 默认融合乘加与非 FMA 构建产生不同的栅格和后续扫描匹配结果。
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+  set_property(SOURCE src/mapper/sparse_tsdf_2d.cpp APPEND PROPERTY
+    COMPILE_OPTIONS -ffp-contract=off)
+endif()
+
 set(SLOC_GOVERNOR_SRCS
   src/governor/cgroup_controller.cpp
   src/governor/cpu_topology.cpp
@@ -425,6 +432,11 @@ if(BUILD_TESTING)
           "SCAN_SLAM_RK_REPLAY_BIN=$<TARGET_FILE:rk_relocalization_replay>"
           "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_rk_relocalization.py")
       set_tests_properties(test_rk_relocalization PROPERTIES TIMEOUT 1850)
+      add_test(NAME test_mapper_revisit
+        COMMAND ${CMAKE_COMMAND} -E env
+          "SCAN_SLAM_DATASET_EVAL_BIN=$<TARGET_FILE:scan_mapper_dataset_eval>"
+          "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_mapper_revisit.py")
+      set_tests_properties(test_mapper_revisit PROPERTIES TIMEOUT 1050)
     endif()
   endif()
 
