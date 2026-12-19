@@ -181,7 +181,7 @@ ColdStartStep ColdStartRecovery::update(const Scan& scan, const Pose2& odom, con
     return {ColdStartStep::kSearching};
   }
   GlobalWorkerResult reply;
-  if (active_ && worker.poll_result(reply) && reply.cold_view) {
+  if (active_ && worker.poll_cold_result(reply)) {
     consume(reply, base_budget_ms, timeout_streak);
   }
   if (seed_) {

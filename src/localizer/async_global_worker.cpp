@@ -179,8 +179,11 @@ void AsyncGlobalWorker::invalidate() {
   ++epoch_;
   has_pending_ = false;
   pending_job_ = Job{};
-  has_result_ = false;
-  latest_result_ = GlobalWorkerResult{};
+  has_normal_result_ = false;
+  latest_normal_result_ = GlobalWorkerResult{};
+  has_cold_result_ = false;
+  latest_cold_result_ = GlobalWorkerResult{};
+  last_result_was_cold_ = false;
   bev_cache_dirty_ = true;
   last_cpu_us_.store(0u, std::memory_order_release);
   busy_.store(running_, std::memory_order_release);
@@ -196,7 +199,7 @@ std::uint64_t AsyncGlobalWorker::submit(double stamp_s, std::shared_ptr<const Ma
     std::lock_guard<std::mutex> lk(mtx_);
     // Multi-view work shares the worker with ordinary search. Let the
     // latter finish and be consumed before taking ownership of the slot.
-    if (cold && (running_ || has_pending_ || has_result_)) {
+    if (cold && (running_ || has_pending_ || has_normal_result_ || has_cold_result_)) {
       return 0;
     }
     if (has_pending_) {
@@ -218,25 +221,66 @@ std::uint64_t AsyncGlobalWorker::submit(double stamp_s, std::shared_ptr<const Ma
   return id;
 }
 
-bool AsyncGlobalWorker::poll_result(GlobalWorkerResult& out) {
+bool AsyncGlobalWorker::poll_normal_result(GlobalWorkerResult& out) {
   std::lock_guard<std::mutex> lk(mtx_);
-  if (!has_result_) {
+  if (!has_normal_result_) {
     return false;
   }
-  out = std::move(latest_result_);
-  has_result_ = false;
+  out = std::move(latest_normal_result_);
+  has_normal_result_ = false;
   return true;
+}
+
+bool AsyncGlobalWorker::poll_cold_result(GlobalWorkerResult& out) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (!has_cold_result_) {
+    return false;
+  }
+  out = std::move(latest_cold_result_);
+  has_cold_result_ = false;
+  return true;
+}
+
+bool AsyncGlobalWorker::poll_result(GlobalWorkerResult& out) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (last_result_was_cold_ && has_cold_result_) {
+    out = std::move(latest_cold_result_);
+    has_cold_result_ = false;
+    return true;
+  }
+  if (has_normal_result_) {
+    out = std::move(latest_normal_result_);
+    has_normal_result_ = false;
+    return true;
+  }
+  if (has_cold_result_) {
+    out = std::move(latest_cold_result_);
+    has_cold_result_ = false;
+    return true;
+  }
+  return false;
 }
 
 bool AsyncGlobalWorker::wait_result(GlobalWorkerResult& out, int timeout_ms) {
   std::unique_lock<std::mutex> lk(mtx_);
-  const auto ok = res_cv_.wait_for(lk, std::chrono::milliseconds(std::max(1, timeout_ms)),
-                                   [&]() { return has_result_ || stop_; });
-  if (!ok || !has_result_) {
+  const auto ok = res_cv_.wait_for(
+      lk, std::chrono::milliseconds(std::max(1, timeout_ms)),
+      [&]() { return has_normal_result_ || has_cold_result_ || stop_; });
+  if (!ok || (!has_normal_result_ && !has_cold_result_)) {
     return false;
   }
-  out = std::move(latest_result_);
-  has_result_ = false;
+  if (last_result_was_cold_ && has_cold_result_) {
+    out = std::move(latest_cold_result_);
+    has_cold_result_ = false;
+    return true;
+  }
+  if (has_normal_result_) {
+    out = std::move(latest_normal_result_);
+    has_normal_result_ = false;
+    return true;
+  }
+  out = std::move(latest_cold_result_);
+  has_cold_result_ = false;
   return true;
 }
 
@@ -429,15 +473,24 @@ void AsyncGlobalWorker::worker_loop() {
       std::lock_guard<std::mutex> lk(mtx_);
       running_ = false;
       if (job.epoch == epoch_) {
-        latest_result_.request_id = job.request_id;
-        latest_result_.stamp_s = job.stamp_s;
-        latest_result_.elapsed_ms = elapsed_ms;
-        latest_result_.cpu_ms = cpu_ms;
-        latest_result_.result = std::move(gres);
-        latest_result_.cold_lacks_structure = cold_lacks_structure;
-        latest_result_.cold_view = job.cold && !job.cold->views.empty() ?
-                                       job.cold->views.back().scan : nullptr;
-        has_result_ = true;
+        GlobalWorkerResult published;
+        published.request_id = job.request_id;
+        published.stamp_s = job.stamp_s;
+        published.elapsed_ms = elapsed_ms;
+        published.cpu_ms = cpu_ms;
+        published.result = std::move(gres);
+        published.cold_lacks_structure = cold_lacks_structure;
+        published.cold_view =
+            job.cold && !job.cold->views.empty() ? job.cold->views.back().scan : nullptr;
+        const bool is_cold = static_cast<bool>(published.cold_view);
+        if (is_cold) {
+          latest_cold_result_ = std::move(published);
+          has_cold_result_ = true;
+        } else {
+          latest_normal_result_ = std::move(published);
+          has_normal_result_ = true;
+        }
+        last_result_was_cold_ = is_cold;
         accepted_epoch = true;
       }
       busy_.store(has_pending_, std::memory_order_release);
