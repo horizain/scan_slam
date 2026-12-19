@@ -303,11 +303,12 @@ class TestReplayChecks(unittest.TestCase):
             check_hard_tail([fast, fast, (fast[0], fast[1][1:])])
 
     def test_degraded_pose_after_loss_is_checked_but_not_counted(self):
-        full = [dict(state='T', ok=1, x=0, y=0, yaw=0)] * COUNT
+        full = [{'state': 'T', 'ok': 1, 'x': 0, 'y': 0, 'yaw': 0}] * COUNT
         for follow, starts in ((True, COLD_CORRIDOR), (False, LOSSES)):
             length = 2 * STRIDE if follow else STRIDE
-            rows = [dict(idx=i, req=int(i == start), state='T', ok=1, x=0, y=0,
-                         yaw=0, ox=0, oy=0, oyaw=0, gyro=0, a=0, d=0)
+            rows = [{'idx': i, 'req': int(i == start), 'state': 'T', 'ok': 1,
+                     'x': 0, 'y': 0, 'yaw': 0, 'ox': 0, 'oy': 0, 'oyaw': 0,
+                     'gyro': 0, 'a': 0, 'd': 0}
                     for start in starts for i in range(start, start + length)]
             # Put the loss in the part of each window used for the frame count.
             j = length - STRIDE + 10
@@ -325,7 +326,7 @@ class TestReplayChecks(unittest.TestCase):
 
     def test_degraded_reference_is_checked_but_cannot_establish_common_tracking(self):
         start = COLD_CORRIDOR[0]
-        pose = dict(state='T', ok=1, x=0, y=0, yaw=0)
+        pose = {'state': 'T', 'ok': 1, 'x': 0, 'y': 0, 'yaw': 0}
         full = [pose] * COUNT
         full[start + 1] = dict(pose, state='D')
         rows = [dict(pose, idx=start, state='D'), dict(pose, idx=start + 1)]
@@ -337,9 +338,11 @@ class TestReplayChecks(unittest.TestCase):
 
     def test_degraded_frames_neither_confirm_recovery_nor_mask_jumps(self):
         start = COLD_CORRIDOR[0]
-        rows = [dict(idx=start + i, req=int(i == 0), state='D' if i in (0, 3) else 'T',
-                     ok=1, t=i / 10, a=0, d=0, x=0, y=0, ox=0, oy=0, yaw=0, gyro=0,
-                     oyaw=0, start_lag_ms=0, end_lag_ms=5, scan_ms=5, next_ms=100)
+        rows = [{'idx': start + i, 'req': int(i == 0),
+                 'state': 'D' if i in (0, 3) else 'T', 'ok': 1, 't': i / 10,
+                 'a': 0, 'd': 0, 'x': 0, 'y': 0, 'ox': 0, 'oy': 0, 'yaw': 0,
+                 'gyro': 0, 'oyaw': 0, 'start_lag_ms': 0, 'end_lag_ms': 5,
+                 'scan_ms': 5, 'next_ms': 100}
                 for i in range(STRIDE)]
         stats = measure(rows, cold=True, independent_starts=(start,))
         self.assertAlmostEqual(stats['p95_ms'], 105)
@@ -352,8 +355,9 @@ class TestReplayChecks(unittest.TestCase):
                 measure(rows, cold=True, independent_starts=(start,))
 
     def test_follow_rejects_retriggers_and_mid_window_loss(self):
-        rows = [dict(idx=i, req=int(i == start), state='T', ok=1, x=0, y=0,
-                     yaw=0, ox=0, oy=0, oyaw=0, gyro=0, a=0, d=0)
+        rows = [{'idx': i, 'req': int(i == start), 'state': 'T', 'ok': 1,
+                 'x': 0, 'y': 0, 'yaw': 0, 'ox': 0, 'oy': 0, 'oyaw': 0,
+                 'gyro': 0, 'a': 0, 'd': 0}
                 for start in COLD_CORRIDOR for i in range(start, start + 2 * STRIDE)]
         counts = check_corridor_windows(rows, follow=True)
         self.assertEqual(counts, dict.fromkeys(COLD_CORRIDOR, STRIDE))
@@ -366,13 +370,14 @@ class TestReplayChecks(unittest.TestCase):
             check_corridor_windows(rows, follow=True)
 
     def test_losses_require_all_starts_and_overlapping_tracks(self):
-        rows = [dict(idx=i, req=int(i == start), state='T', ok=1, x=0, y=0,
-                     yaw=0, ox=0, oy=0, oyaw=0, gyro=0, a=0, d=2.8)
+        rows = [{'idx': i, 'req': int(i == start), 'state': 'T', 'ok': 1,
+                 'x': 0, 'y': 0, 'yaw': 0, 'ox': 0, 'oy': 0, 'oyaw': 0,
+                 'gyro': 0, 'a': 0, 'd': 2.8}
                 for start in LOSSES for i in range(start, start + STRIDE)]
         self.assertTrue(set(LOSSES).issubset(sweep_starts()))
         self.assertEqual(check_corridor_windows(rows), dict.fromkeys(LOSSES, STRIDE))
         with self.assertRaisesRegex(ValueError, 'No common tracking'):
-            compare_continuous(rows, [dict(ok=0)] * COUNT, LOSSES)
+            compare_continuous(rows, [{'ok': 0}] * COUNT, LOSSES)
         for row in rows[-STRIDE + 2:]:
             row['ok'] = 0
         with self.assertRaisesRegex(ValueError, 'transient'):
