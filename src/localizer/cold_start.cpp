@@ -56,6 +56,12 @@ void ColdStartRecovery::consume(const GlobalWorkerResult& reply, double base_bud
     return;
   }
   lacks_structure_ = reply.cold_lacks_structure;
+  // Past the two additional translation intervals needed to verify a
+  // seed, repeated failed views can starve a complete single-frame solve.
+  // A valid seed still waiting for parallax retains priority.
+  missed_confirmation_ =
+      !reply.result.valid && !reply.result.timed_out && views_.size() >= kMinColdViews + 2 &&
+      (!seed_ || (seed_->odom.inverse() * view->odom).trans().norm() >= kConfirmationDistance);
   if (reply.result.valid && !reply.result.timed_out && is_finite_pose(reply.result.pose)) {
     // Two separate searches must agree under wheel motion. Do not average
     // a sliding solution or count repeated polls as new observations.
@@ -94,7 +100,15 @@ void ColdStartRecovery::reset() {
   waiting_ = false;
   active_ = false;
   lacks_structure_ = false;
+  missed_confirmation_ = false;
+  last_motion_stamp_ = -1e18;
   field_.reset();
+}
+
+bool ColdStartRecovery::recent_motion(double stamp) const {
+  // Sub-threshold jitter cannot indefinitely postpone ordinary retries.
+  return stamp - last_motion_stamp_ <= kViewIdleSeconds &&
+         stamp - last_view_stamp_ <= 2. * kViewIdleSeconds;
 }
 
 std::optional<double> ColdStartRecovery::single_frame_budget(double stamp, double budget_ms) const {
@@ -109,7 +123,12 @@ std::optional<double> ColdStartRecovery::single_frame_budget(double stamp, doubl
   // At a moving cold start one backed-off search can otherwise span an
   // entire turn. Bound only interleaved retries. A stationary robot retains
   // the full search budget, as do ordinary tracking and explicit hypotheses.
-  if (stamp - last_view_stamp_ <= kViewIdleSeconds && budget_ms > 0.) {
+  if (recent_motion(stamp) && budget_ms > 0.) {
+    // Allow up to two view intervals when the moving window is failing.
+    // This is a cap, never an increase of the caller's retry budget.
+    if (missed_confirmation_) {
+      return std::min(2000. * kViewIdleSeconds, budget_ms);
+    }
     // The multi-view matcher skips the search in a narrow passage. Give a
     // backed-off single-frame search up to one view interval to finish there.
     // A new viewpoint still gets first use of the worker on completion.
@@ -139,6 +158,12 @@ ColdStartStep ColdStartRecovery::update(const Scan& scan, const Pose2& odom, con
   previous_stamp_ = stamp;
   waiting_ = false;
   record_view(scan, odom, stamp);
+  // The robot can still be moving between sampled views. In particular,
+  // slow travel should not give a long retry the slot just before the
+  // second observation. Do not keep a verified prior alive this way.
+  if (last_view_stamp_ == stamp || step.trans().norm() > .01 || std::abs(step.theta) > .01) {
+    last_motion_stamp_ = stamp;
+  }
   // Let single-frame search handle easy or stationary starts. A moving,
   // unresolved cold start needs a baseline and independent new views.
   const auto baseline = views_.front().odom.inverse() * views_.back().odom;
@@ -184,7 +209,7 @@ ColdStartStep ColdStartRecovery::update(const Scan& scan, const Pose2& odom, con
     }
     active_ = true;
     submitted_ = views_.back().scan;
-  } else if (!seed_ || stamp - last_view_stamp_ > kViewIdleSeconds ||
+  } else if (!seed_ || !recent_motion(stamp) ||
              (seed_->odom.inverse() * views_.back().odom).trans().norm() >= kConfirmationDistance) {
     // Waiting for parallax is useful only until the second viewpoint. If
     // it cannot verify the seed, allow ordinary searches between views,

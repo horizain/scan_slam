@@ -470,6 +470,34 @@ TEST(ResourceGovernorTest, BlackboxAndSlocrawRoundTripSysSnapshotsAndExtendedSys
   fs::remove_all(root);
 }
 
+TEST(ResourceGovernorTest, ConcurrentManualAndAutomaticStopFlushOneRecording)
+{
+  const auto path = fs::temp_directory_path() /
+    ("sloc_stop_" + std::to_string(getpid()) + ".slocraw");
+  sloc::SlocdsRecorder recorder;
+  std::string err;
+  for (int round = 0; round < 8; ++round) {
+    ASSERT_TRUE(recorder.start(path.string(), err)) << err;
+    for (int i = 0; i < 128; ++i) {
+      recorder.record_imu(1. + i * .01, .1);
+    }
+    // Stop again while the first caller may still be flushing the writer.
+    std::thread automatic([&recorder]() {recorder.stop();});
+    while (recorder.is_recording()) {
+      std::this_thread::yield();
+    }
+    recorder.stop();
+    automatic.join();
+    ASSERT_FALSE(recorder.is_recording());
+    sloc::SlocRawDataset data;
+    ASSERT_TRUE(sloc::read_slocraw_file(path.string(), data, err)) << err;
+    EXPECT_EQ(data.imus.size(), 128u);
+    EXPECT_EQ(data.crc_errors, 0u);
+    EXPECT_FALSE(data.truncated_tail);
+  }
+  fs::remove(path);
+}
+
 TEST(ResourceGovernorTest, DiskLowAutoStopsActiveSlocrawRecording)
 {
   const fs::path root = fs::temp_directory_path() / "sloc_gov_disk_brake";

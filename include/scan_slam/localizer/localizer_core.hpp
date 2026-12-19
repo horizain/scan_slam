@@ -374,6 +374,19 @@ private:
     bool rejected{false};
   };
   LocalRecovery local_recovery_;
+  struct TrackingAnchor
+  {
+    std::vector<Vec2> points;
+    Pose2 pose, odom;
+    int frames{-1};
+    bool reference_only{false};
+    double travel{0.};
+  };
+  TrackingAnchor tracking_anchor_;
+  void reset_local_recovery();
+  void remember_tracking_scan(const Scan & scan, const FrameDiagnostics & diag);
+  bool retry_tracking(
+    const Pose2 & pred, const Cov4 & predicted_cov, const Scan & scan, CoreOutput & out);
   // Distance since observed tracking. Requests must not renew a stale anchor.
   double unverified_travel_m_{-1.0};
   bool try_local_recovery(const Scan & scan, CoreOutput & out);

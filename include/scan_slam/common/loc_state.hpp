@@ -57,6 +57,10 @@ struct FrameDiagnostics
   bool imu_scale_anomaly{false};
   bool global_timeout_lost{false};
   bool local_recovery{false};
+  bool scan_reference{false};
+  double reference_overlap{0.0};
+  bool balanced_scan{false};
+  std::uint32_t retry_flags{GateFlag::kNone};  // Initial rejection on a successful retry.
 };
 
 struct CoreOutput

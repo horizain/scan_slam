@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "cold_start.hpp"
+#include "tracking_support.hpp"
 #include "localizer_core_internal.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/localizer/localizer_core.hpp"
@@ -526,7 +527,8 @@ bool LocalizerCore::try_promote_hypotheses(
   // 极简桩点云测试 (<16 束) 保留兼容帧数计数契约。
   if (!local_reanchored) {
     if (real_scan) {
-      const double lw_best = hypotheses_[static_cast<std::size_t>(best_idx)].log_weight;
+      const auto & best_h = hypotheses_[static_cast<std::size_t>(best_idx)];
+      const double lw_best = best_h.log_weight;
       const double m_lw = std::max(0.0, lw_best);
       double sum_exp = std::exp(lw_best - m_lw) + std::exp(0.0 - m_lw);
       for (std::size_t i = 0; i < hypotheses_.size(); ++i) {
@@ -538,13 +540,29 @@ bool LocalizerCore::try_promote_hypotheses(
       const double posterior = std::exp(lw_best - m_lw) / std::max(1e-12, sum_exp);
       const double req_post = std::clamp(cfg_.hyp_promote_posterior, 0.55, 0.999);
       if (posterior < req_post) {
+        // An opposite heading needs a fresh global observation even if
+        // it eventually wins. During a turn in place, re-query once it
+        // has majority support and passes the physical checks.
+        if (best_h.opposed_to_global_peak && best_h.needs_confirmation && posterior > 0.5 &&
+          !first_fix_ && cold_start_fn_ &&
+          has_odom_ && !has_external_anchor_ && detail::supports_cold_scan(scan) &&
+          std::abs(motion_delta.theta) > 0.01 && recovery_views_.size() >= detail::kMinColdViews &&
+          cfg_.cold_ambig_min_rot_rad > 0.0 &&
+          std::abs(wrap_angle(last_odom_.theta - recovery_views_.front().odom.theta)) >=
+          cfg_.cold_ambig_min_rot_rad &&
+          std::all_of(recovery_views_.begin(), recovery_views_.end(), [&](const RecoveryView & v) {
+            return (v.odom.trans() - last_odom_.trans()).norm() < 0.05;
+          }) && supports_new_basin(best_mr.pose, scan))
+        {
+          clear_hypotheses();
+          return false;
+        }
         prune_dead_hypotheses();
         return false;
       }
       // 多峰对称环境下的远距离自动跳变保护：若候选源自多峰歧义池且远离上一锚点，
       // 必须具备极高几何置信度（score>=0.85 且 inlier>=0.75）或经历足够累积运动消歧
       // （位移>=0.50m 或旋转>=0.35rad），防止对称圆弧走廊中短距离内误锁镜像假峰。
-      const auto & best_h = hypotheses_[static_cast<std::size_t>(best_idx)];
       // The opposite mode may eliminate its rival using very similar views.
       // Keep it in the posterior, but require a new global observation to
       // acquire that heading. A genuine turn preserves the seed's provenance.
@@ -665,7 +683,7 @@ bool LocalizerCore::try_promote_hypotheses(
   state_ = LocState::TRACKING;
   manual_global_ = false;
   unverified_travel_m_ = -1.0;
-  local_recovery_ = {};
+  reset_local_recovery();
   recovery_views_.clear();
   reject_streak_ = 0;
   global_fail_streak_ = 0;
@@ -984,7 +1002,7 @@ void LocalizerCore::commit_global_tracking_lock(
   state_ = LocState::TRACKING;
   manual_global_ = false;
   unverified_travel_m_ = -1.0;
-  local_recovery_ = {};
+  reset_local_recovery();
   recovery_views_.clear();
   reject_streak_ = 0;
   global_fail_streak_ = 0;
@@ -1088,6 +1106,7 @@ bool LocalizerCore::try_local_recovery(const Scan & scan, CoreOutput & out)
 bool LocalizerCore::confirm_recovery(const Pose2 & prior, const Scan & scan, CoreOutput & out)
 {
   auto & track = local_recovery_;
+  bool balanced = false;
   auto opt = recovery_options(*matcher_, scan, cfg_.match_opt);
   MatchResult mr;
   ScanObservation obs;
@@ -1117,8 +1136,24 @@ bool LocalizerCore::confirm_recovery(const Pose2 & prior, const Scan & scan, Cor
     opt.trim_dist = std::min(opt.trim_dist, 0.16);
     opt.huber_delta = std::min(opt.huber_delta, 0.05);
     if (!match(0.5)) {
-      track.count = 0;
-      return false;
+      // An explicitly requested local recovery can start in dense foreground
+      // clutter. Require the same live motion confirmation as a normal fit.
+      if (!first_fix_ || !manual_global_ || !cfg_.enable_ieskf_tracking ||
+        !(unverified_travel_m_ >= 0. && unverified_travel_m_ <= 2.5) ||
+        !dynamic_cast<const ComposedMatcher *>(matcher_.get()))
+      {
+        track.count = 0;
+        return false;
+      }
+      const auto fit = detail::fit_balanced(*field_, prior, scan, cfg_, true);
+      if (!fit) {
+        track.count = 0;
+        return false;
+      }
+      mr.pose = fit->pose;
+      mr.covariance = Cov3::Identity() * .0025;
+      obs = fit->observation;
+      balanced = true;
     }
   }
   // Compare against the first view, never a moving average that can slide
@@ -1147,6 +1182,7 @@ bool LocalizerCore::confirm_recovery(const Pose2 & prior, const Scan & scan, Cor
   commit_global_tracking_lock(
     mr.pose, mr.covariance, obs.static_score, obs.static_inlier, {}, out);
   out.diag.local_recovery = true;
+  out.diag.balanced_scan = balanced;
   out.diag.raw_score = obs.geom_score;
   out.diag.raw_inlier = obs.geom_inlier;
   out.diag.wall_visibility = obs.wall_visibility;
@@ -1167,7 +1203,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
     (cfg_.odom_jump_max_rot > 0.0 && std::abs(delta.theta) > cfg_.odom_jump_max_rot))
   {
     recovery_views_.clear();
-    local_recovery_ = {};
+    reset_local_recovery();
     unverified_travel_m_ = -1.0;
   } else if (unverified_travel_m_ >= 0.0) {
     unverified_travel_m_ += std::hypot(delta.x, delta.y);

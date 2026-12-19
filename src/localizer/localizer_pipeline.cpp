@@ -24,6 +24,7 @@
 
 #include "cold_start.hpp"
 #include "global_retry_budget.hpp"
+#include "localizer_core_internal.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 #include "scan_slam/governor/pipeline_ops_helper.hpp"
@@ -504,6 +505,11 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(double stamp_s, const Scan&
       }
     }
     const double previous_scan = last_scan_stamp_s_;
+    // Use the same discontinuity bound as cold-start view collection.
+    // A paused sensor otherwise costs only one frame of reference age.
+    if (!(stamp_s > previous_scan && stamp_s - previous_scan <= 1.0)) {
+      core_->reset_local_recovery();
+    }
     last_scan_stamp_s_ = stamp_s;
     latest_scan_stamp_s_.store(stamp_s, std::memory_order_release);
     if (scan.points.empty()) {
@@ -512,6 +518,7 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(double stamp_s, const Scan&
                  true);
     }
     active_scan_stamp_s_ = stamp_s;
+    have_odom = have_odom && detail::is_finite_pose(odom_at_scan);
     if (have_odom) {
       core_->on_odom(odom_at_scan);
     } else {
@@ -822,7 +829,10 @@ bool LocalizerPipeline::nomotion_update(double stamp_s, CoreOutput& out, double*
   active_scan_stamp_s_ = stamp_s;
   const auto t_scan0 = std::chrono::steady_clock::now();
   const ThreadCpuTimer match_cpu;
+  // A cached scan is not a fresh independent reference.
+  core_->reset_local_recovery();
   out = core_->on_scan(last_scan_);
+  core_->reset_local_recovery();
   last_match_cpu_ms_ = match_cpu.elapsed_ms();
   const double scan_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_scan0).count();

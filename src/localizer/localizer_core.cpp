@@ -23,7 +23,9 @@
 #include <limits>
 #include <utility>
 
+#include "cold_start.hpp"
 #include "localizer_core_internal.hpp"
+#include "tracking_support.hpp"
 #include "scan_slam/common/version.hpp"
 
 namespace sloc {
@@ -95,7 +97,7 @@ void LocalizerCore::set_intensity_layer(std::shared_ptr<const IntensityLayer2D> 
 void LocalizerCore::set_map(std::shared_ptr<const MapField> f) {
   field_ = std::move(f);
   unverified_travel_m_ = -1.0;
-  local_recovery_ = {};
+  reset_local_recovery();
   recovery_views_.clear();
   session_submap_.reset();
   prev_session_submap_.reset();
@@ -124,17 +126,18 @@ void LocalizerCore::hot_swap_lifelong_map(std::shared_ptr<const SubmapAtlas> atl
     atlas_ = std::move(atlas);
   }
   if (field) {
-    local_recovery_ = {};
+    reset_local_recovery();
     field_ = std::move(field);
   }
 }
 
 void LocalizerCore::set_matcher(std::shared_ptr<const Matcher> m) {
-  local_recovery_ = {};
+  reset_local_recovery();
   matcher_ = std::move(m);
 }
 
 void LocalizerCore::set_options(const CoreConfig& cfg) {
+  reset_local_recovery();
   cfg_ = cfg;
   if (cfg_.anomaly_window <= 0) {
     degraded_streak_ = 0;
@@ -158,7 +161,7 @@ void LocalizerCore::set_initial_pose(const Pose2& p, const Cov3& cov) {
   last_pose_ = Pose2(p.x, p.y, wrap_angle(p.theta));
   first_fix_ = true;
   unverified_travel_m_ = -1.0;
-  local_recovery_ = {};
+  reset_local_recovery();
   recovery_views_.clear();
   manual_global_ = false;
   reject_streak_ = 0;
@@ -204,7 +207,7 @@ bool LocalizerCore::request_global(bool manual) {
   }
   state_ = LocState::GLOBAL;
   manual_global_ = manual;
-  local_recovery_ = {};
+  reset_local_recovery();
   recovery_views_.clear();
   reject_streak_ = 0;
   degraded_streak_ = 0;
@@ -235,6 +238,7 @@ void LocalizerCore::enable_builtin_global(bool enable, int beams_subsample, doub
 
 void LocalizerCore::on_odom(const Pose2& odom_pose) {
   if (!is_finite_pose(odom_pose)) {
+    on_odom_unavailable();
     return;
   }
   const Pose2 clean_odom(odom_pose.x, odom_pose.y, wrap_angle(odom_pose.theta));
@@ -251,7 +255,7 @@ void LocalizerCore::on_odom(const Pose2& odom_pose) {
 void LocalizerCore::on_odom_unavailable() {
   has_odom_ = false;
   unverified_travel_m_ = -1.0;
-  local_recovery_ = {};
+  reset_local_recovery();
   recovery_views_.clear();
 }
 
@@ -300,7 +304,7 @@ void LocalizerCore::set_external_anchor(const Pose2& pose, double radius_m, doub
   external_anchor_pose_ = Pose2(pose.x, pose.y, wrap_angle(pose.theta));
   external_anchor_radius_m_ = radius_m;
   external_anchor_bonus_ = std::clamp(score_bonus, 0.0, 0.30);
-  local_recovery_ = {};
+  reset_local_recovery();
   has_external_anchor_ = true;
 }
 
@@ -332,6 +336,99 @@ void LocalizerCore::on_imu_gyro(double wz, double dt) {
 Pose2 LocalizerCore::map_to_odom() const {
   // 无里程计时 odom_at_last_scan_ 为单位位姿，断流期保持相对最后有效里程计的 TF 连续性
   return last_pose_ * odom_at_last_scan_.inverse();
+}
+
+void LocalizerCore::reset_local_recovery() {
+  local_recovery_ = {};
+  tracking_anchor_ = {};
+}
+
+void LocalizerCore::remember_tracking_scan(const Scan& scan, const FrameDiagnostics& diag) {
+  if (!has_odom_ || diag.odom_jump || diag.tilt_guarded || !cfg_.enable_ieskf_tracking ||
+      !cfg_.use_visibility_check || !detail::supports_cold_scan(scan) ||
+      !(diag.wall_visibility >= .90) || cfg_.min_inlier_ratio > CoreConfig{}.min_inlier_ratio) {
+    tracking_anchor_ = {};
+    return;
+  }
+  if (diag.raw_inlier >= .35) {
+    tracking_anchor_.reference_only = false;
+    tracking_anchor_.points = scan.points;
+    tracking_anchor_.pose = last_pose_;
+    tracking_anchor_.odom = last_odom_;
+    tracking_anchor_.frames = 0;
+    tracking_anchor_.travel = 0.;
+  } else if (tracking_anchor_.frames >= 0) {
+    // A low-support update cannot enable a map-only retry or renew
+    // the frame count and distance from the last strong observation.
+    const auto& a = tracking_anchor_;
+    const auto wheel = a.pose * a.odom.inverse() * last_odom_;
+    if (a.points.empty() || diag.wall_visibility < .92 ||
+        !detail::agrees_with_wheel(last_pose_, wheel)) {
+      tracking_anchor_ = {};
+    } else {
+      // At most once per strong reference, take a more recent view of
+      // a turn. Require the ordinary map update and an independent fit
+      // to the original scan to agree. Keep its coordinate system, age
+      // and wheel bound, so successive weak frames cannot form a chain.
+      if (!a.reference_only) {
+        if (detail::fit_reference(*field_, wheel, scan, cfg_, a.points, a.pose, wheel,
+                                  &last_pose_)) {
+          tracking_anchor_.points = transform_scan(a.pose.inverse() * last_pose_, scan);
+        }
+      }
+      tracking_anchor_.reference_only = true;
+    }
+  }
+}
+
+bool LocalizerCore::retry_tracking(const Pose2& pred, const Cov4& predicted_cov, const Scan& scan,
+                                   CoreOutput& out) {
+  const auto& anchor = tracking_anchor_;
+  if (anchor.frames < 0 || !cfg_.enable_ieskf_tracking || !cfg_.use_visibility_check ||
+      !dynamic_cast<const ComposedMatcher*>(matcher_.get()))
+    return false;
+  const Pose2 wheel = anchor.pose * anchor.odom.inverse() * last_odom_;
+  auto fit = detail::fit_reference(*field_, pred, scan, cfg_, anchor.points, anchor.pose, wheel);
+  const bool relative = fit.has_value();
+  if (!fit && !anchor.reference_only)
+    fit = detail::fit_balanced(*field_, pred, scan, cfg_, false);
+  // A map-only retry must not bypass the wheel consistency check when
+  // the IMU replaces wheel yaw in the prediction.
+  if (!fit || (!relative && !detail::agrees_with_wheel(fit->pose, wheel)))
+    return false;
+
+  // This observation shares information with the prior. Keep a noise
+  // floor of 5 cm and 0.03 rad and run a fresh innovation test.
+  Cov3 noise = Cov3::Identity() * .0025;
+  noise(2, 2) = .0009;
+  Eigen::Vector3d change(fit->pose.x - pred.x, fit->pose.y - pred.y,
+                         wrap_angle(fit->pose.theta - pred.theta));
+  Cov3 S;
+  Eigen::LDLT<Cov3> ldlt;
+  double mahal = 0.;
+  if (!eval_mahal_ldlt(predicted_cov.topLeftCorner<3, 3>() + noise, change, S, ldlt, mahal) ||
+      !(mahal < cfg_.mahal_gate))
+    return false;
+  auto retry = out;
+  const auto& obs = fit->observation;
+  retry.score = obs.static_score;
+  retry.inlier_ratio = obs.static_inlier;
+  retry.diag.reference_overlap = fit->reference_overlap;
+  retry.diag.scan_reference = relative;
+  retry.diag.balanced_scan = !relative;
+  retry.diag.retry_flags = out.diag.reject_flags;
+  retry.diag.reject_flags = GateFlag::kNone;
+  retry.diag.mahal_dist = mahal;
+  retry.diag.raw_inlier = obs.geom_inlier;
+  retry.diag.raw_score = obs.geom_score;
+  retry.diag.wall_visibility = obs.wall_visibility;
+  retry.diag.frontier_visibility = obs.frontier_visibility;
+  retry.diag.short_ratio = obs.short_ratio;
+  retry.diag.frontier_ratio = obs.frontier_ratio;
+  if (!apply_ekf_posterior(pred, predicted_cov, change, noise, ldlt, false, scan, retry))
+    return false;
+  out = retry;
+  return true;
 }
 
 CoreOutput LocalizerCore::on_scan(const Scan& scan) {
@@ -391,7 +488,19 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
 
   // ---------- UNINIT / LOST / GLOBAL：尝试多假设验证或全局搜索 ----------
   if (state_ == LocState::UNINIT || state_ == LocState::LOST || state_ == LocState::GLOBAL) {
+    tracking_anchor_ = {};
+    const bool warm = first_fix_;
     handle_recovery_scan(*active_scan, out);
+    if (out.accepted && out.diag.balanced_scan) {
+      // Only map observations can continue this confirmed local fix.
+      tracking_anchor_.pose = last_pose_;
+      tracking_anchor_.odom = last_odom_;
+      tracking_anchor_.frames = 0;
+    } else if (warm && out.accepted && out.diag.local_recovery) {
+      // A live, multi-frame map confirmation can supply the reference
+      // even if the very next scan is occluded. Do not renew odometry.
+      remember_tracking_scan(*active_scan, out.diag);
+    }
     return out;
   }
 
@@ -656,6 +765,24 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
 
   const bool accept = mr_finite && gate_wall && gate_inlier && gate_score && gate_mahal && gate_cov;
 
+  // A retry must not confirm a global hypothesis, mask a failed covariance
+  // check, renew its own anchor or extend the distance allowed for recovery.
+  if (tracking_anchor_.frames >= 0) {
+    tracking_anchor_.travel += raw_dtrans;
+    // Spinning in place can preserve a high overlap with the same wall
+    // while losing sight of the returns that constrained translation.
+    const bool spinning = raw_drot > .05 && raw_dtrans < .015;
+    if (state_ != LocState::TRACKING || !has_odom_ || odom_jump || tilt_guarded || spinning ||
+        ++tracking_anchor_.frames > 80 || !(tracking_anchor_.travel <= 2.5)) {
+      tracking_anchor_ = {};
+    } else if (!accept && gate_cov && mr_finite && first_fix_ &&
+               retry_tracking(pred, P4_pred, *active_scan, out)) {
+      if (unverified_travel_m_ >= 0.) unverified_travel_m_ += raw_dtrans;
+      record_anomaly(false);
+      return out;
+    }
+  }
+
   if (first_fix_ && imu_used && mr_finite && gate_wall && gate_inlier && gate_score) {
     check_imu_scale_anomaly(th, mr.pose.theta, raw_imu_dyaw, dt_imu, raw_odom_dyaw, mr.inlier_ratio,
                             P4_pred, out.diag);
@@ -685,6 +812,10 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
     severe_kidnap_streak_ = 0;
     if (res.state == LocState::TRACKING) {
       unverified_travel_m_ = has_odom_ ? 0.0 : -1.0;
+      if (!used_sess_only)
+        remember_tracking_scan(*active_scan, out.diag);
+      else
+        tracking_anchor_ = {};
       degraded_streak_ = 0;
       severe_kidnap_streak_ = 0;
     } else if (res.state == LocState::DEGRADED) {
@@ -699,6 +830,7 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
     if (apply_ekf_posterior(pred, P4_pred, innov, R, ldlt, odom_jump, *active_scan, out)) {
       if (out.state == LocState::TRACKING && !odom_jump) {
         unverified_travel_m_ = has_odom_ ? 0.0 : -1.0;
+        remember_tracking_scan(*active_scan, out.diag);
       }
       return out;
     }
@@ -774,7 +906,7 @@ CoreOutput LocalizerCore::finalize_rejected_frame(const Pose2& pred, const Cov4&
       (cfg_.anomaly_window > 0 && cfg_.anomaly_bad_threshold > 0 &&
        anomaly_count() >= cfg_.anomaly_bad_threshold)) {
     state_ = LocState::GLOBAL;
-    local_recovery_ = {};
+    reset_local_recovery();
     recovery_views_.clear();
     out.diag.kidnap_triggered = true;
     manual_global_ = false;

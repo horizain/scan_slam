@@ -148,6 +148,51 @@ bool check_delayed_fix(const sloc::SlocRawDataset& data,
   return true;
 }
 
+// Start from already localized poses on either side of the weak turn.
+// These are tracking-only probes. None of these poses is supplied to a
+// cold-start or latency trial. Repeat with different prior fit residuals.
+bool check_tracking_turn(const sloc::SlocRawDataset& data,
+                         const std::shared_ptr<sloc::MapField>& field) {
+  struct Start {
+    std::size_t frame;
+    sloc::Pose2 pose;
+  };
+  const Start starts[] = {
+      {4321, {-38.639360, -10.925883, -.260883}}, {4326, {-38.506728, -11.000976, -.431556}},
+      {4321, {-38.659574, -10.923416, -.259412}}, {4326, {-38.507969, -11.006197, -.432445}},
+      {4321, {-38.643456, -10.925651, -.260854}}, {4326, {-38.505995, -11.000704, -.431825}},
+      {4321, {-38.674953, -10.940355, -.257566}}, {4326, {-38.510068, -10.986747, -.433583}}};
+  for (const auto& start : starts) {
+    sloc::LocalizerCore core(config().core);
+    core.set_map(field);
+    core.set_matcher(sloc::make_matcher("composed"));
+    const auto odom = data.scans.at(start.frame).odom_pose;
+    core.on_odom(odom);
+    core.set_initial_pose(start.pose);
+    int tracked = 0;
+    for (std::size_t i = start.frame; i < 4389; ++i) {
+      const auto& frame = data.scans.at(i);
+      core.on_odom(frame.odom_pose);
+      const auto out = core.on_scan(frame.scan);
+      if (out.accepted) {
+        const auto predicted = start.pose * odom.inverse() * frame.odom_pose;
+        const auto error = predicted.inverse() * out.pose;
+        if (!(error.trans().norm() < .30 && std::abs(sloc::wrap_angle(error.theta)) < .20)) {
+          std::cerr << "Tracking diverged after " << start.frame << " at " << i << '\n';
+          return false;
+        }
+        if (out.state == sloc::LocState::TRACKING)
+          ++tracked;
+      }
+    }
+    if (tracked < 40) {
+      std::cerr << "Only " << tracked << " tracked frames after " << start.frame << '\n';
+      return false;
+    }
+  }
+  return true;
+}
+
 // Decouple alias rejection from the scheduler. Replay the original peak sets
 // after odometry compensation, including both singletons and complete searches
 // where local refinement favors a reversed runner-up. Use the production matcher.
@@ -220,11 +265,13 @@ bool check_aliases(const sloc::SlocRawDataset& data, const std::string& map) {
          check(3897, 3900, {-16.4612, 1.90011, .511078}, false) &&
          check(4479, 4559, {-16.2236, 1.22929, 2.43516}, false) &&
          check(4479, 4560, {-16.194, 1.29402, 2.52038}, false) &&
-         check(4479, 4561, {-14.9092, 2.16595, 2.62014}, false) && check_delayed_fix(data, field);
+         check(4479, 4561, {-14.9092, 2.16595, 2.62014}, false) &&
+         check_delayed_fix(data, field) && check_tracking_turn(data, field);
 }
 
 bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_t first,
-            std::size_t end, bool keep_latest = false, bool rebase = false) {
+            std::size_t end, bool keep_latest = false, bool rebase = false,
+            bool single_request = false) {
   sloc::LocalizerPipeline pipe(config());
   if (!pipe.load_map_yaml(map, false))
     return false;
@@ -269,7 +316,7 @@ bool replay(const sloc::SlocRawDataset& data, const std::string& map, std::size_
       return false;
     }
     int req = 0;
-    if ((i - first) % kStride == 0 && i + kStride / 2 < end) {
+    if (i == first || (!single_request && (i - first) % kStride == 0 && i + kStride / 2 < end)) {
       req = pipe.request_global(true, t) ? 1 : -1;
     }
     // Only relative motion is observable after an independent cold start.
@@ -303,9 +350,9 @@ int main(int argc, char** argv) {
   const bool sweep =
       mode.size() == 6 && mode.compare(0, 5, "sweep") == 0 && mode[5] >= '0' && mode[5] <= '3';
   if (mode != "full" && mode != "cold" && mode != "hard" && mode != "shifted" &&
-      mode != "aliases" && !sweep) {
+      mode != "follow" && mode != "losses" && mode != "aliases" && !sweep) {
     std::cerr << "Usage: rk_relocalization_replay merged.slocraw map.yaml "
-                 "full|cold|hard|shifted|aliases|sweep[0-3]\n";
+                 "full|cold|hard|shifted|follow|losses|aliases|sweep[0-3]\n";
     return 1;
   }
   std::cerr << sloc::version_banner() << "\n";
@@ -349,6 +396,21 @@ int main(int argc, char** argv) {
     return replay(data, argv[2], 3325, 4921, true) ? 0 : 4;
   if (mode == "full")
     return replay(data, argv[2], 0, n) ? 0 : 4;
+  if (mode == "follow") {
+    // Watch the next full window without forcing a second request.
+    for (std::size_t first : {3857, 3990, 4123, 4389}) {
+      if (!replay(data, argv[2], first, first + 2 * kStride, false, false, true))
+        return 4;
+    }
+    return 0;
+  }
+  if (mode == "losses") {
+    for (std::size_t first : {4509, 4520, 4521, 4522, 4533, 4545}) {
+      if (!replay(data, argv[2], first, first + kStride))
+        return 4;
+    }
+    return 0;
+  }
   if (mode == "shifted") {
     for (std::size_t first : {1330, 3857, 3927, 3990, 4005, 4069, 4123, 4192, 4233, 4256, 4274,
                               4315, 4333, 4356, 4389, 4438, 4479}) {

@@ -343,6 +343,33 @@ TEST(MatchersTest, DegenerateAndMalformedInputsDoNotCrash)
   }
 }
 
+TEST(MatchersTest, GlobalCorrelativePreservesOriginalEarlyExitAtOneUlp)
+{
+  sloc::OccupancyGrid grid;
+  grid.width = grid.height = 9;
+  grid.resolution = 0.125;
+  grid.cells.assign(81, 100);
+  grid.cells[4 * 9 + 1] = grid.cells[4 * 9 + 7] = 0;
+  sloc::MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20, 65, 25, 1));
+
+  // At (1,4), bit reversal gives five hits and four misses. At beam 8 the
+  // original upper bound is 6 * 255. Moving the four misses ahead of a hit
+  // would lower it to 5 * 255, pruning a score one ULP above the floor.
+  sloc::Scan scan;
+  for (int dx : {1, 12, 5, 12, 5, 12, 5, 12, 5}) {
+    scan.points.emplace_back(dx * grid.resolution, 0.0);
+  }
+  const double score = 1275.0 * (1.0 / (255.0 * 9.0));
+  const double floor = std::nextafter(score, 0.0);
+  ASSERT_EQ(std::floor(floor * 255.0 * 9.0), 1275.0);
+  const auto result = sloc::global_correlative(field, scan, 1, sloc::kTwoPi, 1, 0.0, floor);
+  ASSERT_TRUE(result.valid);
+  EXPECT_FALSE(result.timed_out);
+  EXPECT_EQ(result.expanded_nodes, 2);
+  EXPECT_FALSE(sloc::global_correlative(field, scan, 1, sloc::kTwoPi, 1, 0.0, score).valid);
+}
+
 TEST(MatchersTest, GlobalCorrelativeNearWallOobAndSymmetricNms)
 {
   // 1. Near-wall pose with OOB beams must still recall ground truth

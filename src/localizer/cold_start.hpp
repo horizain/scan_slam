@@ -78,6 +78,7 @@ class ColdStartRecovery {
   std::optional<double> single_frame_budget(double stamp, double budget_ms) const;
 
  private:
+  bool recent_motion(double stamp) const;
   void record_view(const Scan& scan, const Pose2& odom, double stamp);
   void consume(const GlobalWorkerResult& reply, double base_budget_ms, int& timeout_streak);
 
@@ -90,6 +91,8 @@ class ColdStartRecovery {
   bool waiting_{false};
   bool active_{false};
   bool lacks_structure_{false};
+  bool missed_confirmation_{false};
+  double last_motion_stamp_{-1e18};
   std::weak_ptr<const MapField> field_;
   struct Seed {
     Pose2 pose;

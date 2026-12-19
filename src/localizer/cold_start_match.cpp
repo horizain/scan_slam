@@ -151,7 +151,8 @@ bool has_structure(const std::vector<Vec2>& points, double trim_fraction) {
   return true;
 }
 
-using Raster = std::vector<std::int16_t>;
+using Raster = std::vector<std::uint8_t>;
+using Sums = std::vector<std::int16_t>;
 struct Peak {
   double score;
   Pose2 pose;
@@ -168,27 +169,81 @@ struct Span {
   int end;
 };
 
-// Compute the correlation for all translations of a single rotation.
-// 128 samples at +/-100 keep the row sums in signed 16-bit range.
+// A guard of one raster width on either side is enough for every
+// horizontal shift with nonempty overlap. Keep the guard zero so beams
+// falling outside the map contribute exactly as in a clipped row sum.
+int row_pitch(int w) { return 3 * w; }
+
+// Keep a tile of adjacent translations in registers across groups of four
+// rows. Reordering rows is exact because only integer sums are accumulated.
+// Each pair is at most 200 and fits in a byte. Widen before combining
+// pairs so all 128 samples (at most 12800) fit in a signed 16-bit sum.
 void correlate(const Raster& field, int w, int h, const std::vector<Span>& spans,
-               const std::vector<Vec2>& points, double angle, double resolution, Raster& sums) {
+               const std::vector<Vec2>& points, double angle, double resolution, Sums& sums) {
   const double c = std::cos(angle) / resolution, s = std::sin(angle) / resolution;
-  std::fill(sums.begin(), sums.end(), 0);
+  const int pitch = row_pitch(w);
+  struct Shift { int offset, dy; };
+  std::vector<Shift> shifts;
+  shifts.reserve(points.size());
   for (const auto& p : points) {
     const int dx = static_cast<int>(std::lround(c * p.x() - s * p.y()));
     const int dy = static_cast<int>(std::lround(s * p.x() + c * p.y()));
-    for (const auto& span : spans) {
-      const int source_y = span.y + dy;
-      if (source_y < 0 || source_y >= h) {
-        continue;
+    if (dx > -w && dx < w && dy > -h && dy < h) {
+      shifts.push_back({dy * pitch + dx, dy});
+    }
+  }
+  // In descending dy order each row has one contiguous range of in-bounds
+  // shifts. Both ends advance monotonically as the span rows increase.
+  std::sort(shifts.begin(), shifts.end(),
+            [](const Shift& a, const Shift& b) { return a.dy > b.dy; });
+  std::size_t first = 0, last = 0;
+  for (const auto& span : spans) {
+    while (first < shifts.size() && span.y + shifts[first].dy >= h) {
+      ++first;
+    }
+    last = std::max(last, first);
+    while (last < shifts.size() && span.y + shifts[last].dy >= 0) {
+      ++last;
+    }
+    const auto* origin = field.data() + span.y * pitch + w;
+    auto* dst = sums.data() + span.y * w;
+    constexpr int kBlock = 32;
+    if (w < kBlock) {
+      std::fill(dst + span.begin, dst + span.end, 0);
+      for (auto j = first; j < last; ++j) {
+        const auto* src = origin + shifts[j].offset;
+        for (int x = span.begin; x < span.end; ++x) {
+          dst[x] += src[x];
+        }
       }
-      const int x0 = std::max(span.begin, -dx);
-      const int x1 = std::min(span.end, w - dx);
-      auto* dst = sums.data() + span.y * w;
-      const auto* src = field.data() + source_y * w;
-      for (int x = x0; x < x1; x++) {
-        dst[x] += src[x + dx];
+      continue;
+    }
+    for (int x = span.begin; x < span.end; x += kBlock) {
+      // Keep every load within one guarded row, including the final tile.
+      const int start = std::min(x, w - kBlock);
+      std::int16_t sum[kBlock]{};
+      const auto* base = origin + start;
+      auto j = first;
+      for (; j + 4 <= last; j += 4) {
+        const auto* r0 = base + shifts[j].offset;
+        const auto* r1 = base + shifts[j + 1].offset;
+        const auto* r2 = base + shifts[j + 2].offset;
+        const auto* r3 = base + shifts[j + 3].offset;
+        for (int k = 0; k < kBlock; ++k) {
+          const auto a = static_cast<std::uint8_t>(r0[k] + r1[k]);
+          const auto b = static_cast<std::uint8_t>(r2[k] + r3[k]);
+          sum[k] += a + b;
+        }
       }
+      for (; j < last; ++j) {
+        const auto* src = base + shifts[j].offset;
+        for (int k = 0; k < kBlock; ++k) {
+          sum[k] += src[k];
+        }
+      }
+      // A final tile can overlap its predecessor. Restrict stores to
+      // exactly the requested span, including the last column of the map.
+      std::copy_n(sum + (x - start), std::min(kBlock, span.end - x), dst + x);
     }
   }
 }
@@ -205,10 +260,18 @@ std::vector<Pose2> proposals(const MapField& field, const Scan& surface,
   }
   const int w = g.width / stride, h = g.height / stride;
   const double resolution = g.resolution * stride;
-  Raster hits(w * h), free(w * h), hit_sum(w * h), free_sum(w * h);
+  const int pitch = row_pitch(w);
+  Raster hits(pitch * h), free(pitch * h);
+  Sums hit_sum(w * h), free_sum(w * h);
   std::vector<int> valid;
   std::vector<Span> spans;
+  constexpr int kMaxRadius = 12;
+  const int r = std::min(kMaxRadius, static_cast<int>(std::ceil(.4 / g.resolution)));
+  constexpr int kStrip = 256;
+  static_assert(kStrip >= 2 * kMaxRadius + 1);
+  std::uint8_t occupied[kStrip];
   for (int y = 0; y < h; ++y) {
+    int band_begin = 0, band_end = 0;
     if (Clock::now() >= deadline) {
       return {};
     }
@@ -230,19 +293,36 @@ std::vector<Pose2> proposals(const MapField& field, const Scan& surface,
         // The signed field of an unknown cell measures distance to free space.
         // Only a real mapped wall may give it endpoint support.
         distance = 1.;
-        const int r = std::min(12, static_cast<int>(std::ceil(.4 / g.resolution)));
-        for (int j = std::max(0, yy - r); j <= std::min(g.height - 1, yy + r); j++) {
-          for (int i = std::max(0, xx - r); i <= std::min(g.width - 1, xx + r); i++) {
+        const int left = std::max(0, xx - r), right = std::min(g.width - 1, xx + r);
+        const int bottom = std::max(0, yy - r), top = std::min(g.height - 1, yy + r);
+        // Windows move right within a fixed band of rows. Only revisit
+        // columns containing a wall, using the same occupancy predicate.
+        if (right >= band_end) {
+          band_begin = left;
+          band_end = left + std::min(kStrip, g.width - left);
+          std::fill_n(occupied, band_end - left, 0);
+          for (int j = bottom; j <= top; ++j) {
+            for (int i = 0; i < band_end - left; ++i) {
+              occupied[i] |= g.occupied(left + i, j);
+            }
+          }
+        }
+        for (int i = left; i <= right; ++i) {
+          if (!occupied[i - band_begin]) {
+            continue;
+          }
+          for (int j = bottom; j <= top; ++j) {
             if (g.occupied(i, j)) {
               distance = std::min(distance, g.resolution * std::hypot(i - xx, j - yy));
             }
           }
         }
       }
-      hits[n] = static_cast<std::int16_t>(std::lround(100 * gaussian(distance, .22)));
+      const int index = y * pitch + w + x;
+      hits[index] = static_cast<std::uint8_t>(std::lround(100 * gaussian(distance, .22)));
       const double cost =
           cell < 0 ? 100 * std::clamp(-sdf / .55, 0., 1.) : 60 * gaussian(distance, .13);
-      free[n] = static_cast<std::int16_t>(100 - std::lround(cost));
+      free[index] = static_cast<std::uint8_t>(100 - std::lround(cost));
     }
   }
   std::map<Cell, Vec2> traversed;

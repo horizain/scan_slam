@@ -24,7 +24,9 @@
 #include <utility>
 
 #include "../src/localizer/cold_start.hpp"
+#include "../src/localizer/tracking_support.hpp"
 #include "scan_slam/common/sim_world.hpp"
+#include "scan_slam/localizer/localizer_pipeline.hpp"
 
 namespace sloc::detail {
 namespace {
@@ -80,6 +82,375 @@ class ColdStartTest : public ::testing::Test {
   ColdQuery query{{}, .08};
   std::shared_ptr<MapField> field = std::make_shared<MapField>();
 };
+
+TEST_F(ColdStartTest, ReferenceNeedsIndependentMapMotionAndSpatialSupport) {
+  const auto& view = query.views.back();
+  const auto& scan = *view.scan;
+  const auto& truth = view.odom;
+  CoreConfig cfg;
+  const auto match = [&](const Scan& current, const Pose2& motion) {
+    return fit_reference(*field, truth, current, cfg, scan.points, truth, motion);
+  };
+  const auto good = match(scan, truth);
+  ASSERT_TRUE(good);
+  EXPECT_LT((good->pose.trans() - truth.trans()).norm(), .05);
+  // A map refinement must not hide 7 cm of disagreement between
+  // the scan-only alignment and the proposed replacement view.
+  const auto shifted = truth * Pose2(.07, 0., 0.);
+  ASSERT_TRUE(fit_reference(*field, truth, scan, cfg, scan.points, truth, truth, &truth));
+  EXPECT_FALSE(fit_reference(*field, shifted, scan, cfg, scan.points, shifted, truth, &truth));
+  EXPECT_FALSE(match(scan, truth * Pose2(.5, 0, 0)));
+  EXPECT_FALSE(match(scan, truth * Pose2(0, 0, .20)));
+  EXPECT_FALSE(fit_reference(*field, truth, scan, cfg, {}, truth, truth));
+  Scan blob;
+  blob.points.assign(1000, scan.points[1]);
+  EXPECT_FALSE(match(blob, truth));
+  EXPECT_FALSE(fit_balanced(*field, truth, blob, cfg, false));
+  Scan small;
+  small.points.assign(scan.points.begin(), scan.points.begin() + 128);
+  EXPECT_FALSE(match(small, truth));
+  EXPECT_FALSE(fit_balanced(*field, truth, small, cfg, true));
+  // Even identical consecutive scans cannot validate a pose in a wall.
+  const Pose2 wall(.1, .1, 0);
+  EXPECT_FALSE(fit_reference(*field, wall, scan, cfg, scan.points, wall, wall));
+}
+
+TEST_F(ColdStartTest, DensityRetryRequiresOcclusionAndSurvivingWallObservations) {
+  const auto& view = query.views.back();
+  const auto& truth = view.odom;
+  CoreConfig cfg;
+  EXPECT_FALSE(fit_balanced(*field, truth, *view.scan, cfg, true));
+  Scan clutter = *view.scan;
+  for (int i = 0; i < 1500; ++i) {
+    clutter.points.emplace_back(.9, .001 * (i % 100));
+    clutter.origins.push_back(clutter.origins.front());
+  }
+  const auto fit = fit_balanced(*field, truth, clutter, cfg, true);
+  ASSERT_TRUE(fit);
+  EXPECT_GE(fit->observation.static_inlier, cfg.min_inlier_ratio);
+  EXPECT_LT((fit->pose.trans() - truth.trans()).norm(), .05);
+  cfg.min_inlier_ratio = 1.1;
+  EXPECT_FALSE(fit_balanced(*field, truth, clutter, cfg, true));
+}
+
+TEST_F(ColdStartTest, ALongWallAndNearClutterCannotConfirmWheelSlip) {
+  const auto& view = query.views.back();
+  const auto& pose = view.odom;
+  CoreConfig cfg;
+  cfg.enable_ieskf_tracking = true;
+  Scan wall;
+  for (int i = 0; i < 1440; ++i) {
+    const Pose2 hit(5.75 + 5. * i / 1440., 11.75, 0.);
+    wall.points.push_back((pose.inverse() * hit).trans());
+  }
+  // A 5 m wall gives perfect inter-scan overlap, even with no constraint
+  // on translation along that wall.
+  EXPECT_FALSE(fit_reference(*field, pose, wall, cfg, wall.points, pose, pose));
+  for (int i = 0; i < 1440; ++i) {
+    if (i % 4 != 0)
+      wall.points[i] = Vec2(.75, .0005 * i - .27);
+  }
+  EXPECT_FALSE(fit_balanced(*field, pose, wall, cfg, true));
+  LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(make_matcher("composed"));
+  core.on_odom({});
+  core.set_initial_pose(pose);
+  ASSERT_TRUE(core.on_scan(*view.scan).accepted);
+  core.on_odom({.05, 0., 0.});
+  const auto out = core.on_scan(wall);
+  EXPECT_FALSE(out.accepted);
+  EXPECT_TRUE(out.diag.reject_flags & GateFlag::kInlier);
+}
+
+Scan occluded(Scan scan) {
+  for (std::size_t i = 0; i < scan.points.size(); ++i) {
+    if (i % 4 != 0)
+      scan.points[i] = Vec2(.75, .0005 * i - .27);
+  }
+  return scan;
+}
+
+TEST(TrackingRetry, ParallelWallsCannotVerifyLongitudinalWheelSlip) {
+  OccupancyGrid g;
+  g.width = 600;
+  g.height = 101;
+  g.resolution = .05;
+  g.cells.assign(g.width * g.height, 0);
+  for (int y = 0; y < g.height; ++y) {
+    if (y <= 10 || y >= 90) {
+      std::fill_n(g.cells.begin() + y * g.width, g.width, 100);
+    }
+  }
+  const Pose2 truth(15., 2.525, 0.);
+  Scan strong, blocked;
+  for (int i = 0; i < 1440; ++i) {
+    const double a = (i + .5) * kTwoPi / 1440.;
+    const Vec2 ray(std::cos(a), std::sin(a));
+    const double r = 2. / std::abs(ray.y());
+    if (r < 8.) strong.points.push_back(r * ray);
+    const bool side = (i % 720 >= 270 && i % 720 < 450);
+    blocked.points.push_back((side ? r : .5) * ray);
+  }
+  auto map = std::make_shared<MapField>();
+  ASSERT_TRUE(map->build(g, .20));
+  CoreConfig cfg;
+  cfg.enable_ieskf_tracking = true;
+  // Along x, every wall normal has zero projection. Both poses explain the
+  // same scan. Point spread alone does not detect this null direction.
+  EXPECT_FALSE(fit_balanced(*map, truth, blocked, cfg, true));
+  EXPECT_FALSE(fit_balanced(*map, truth * Pose2(1., 0., 0.), blocked, cfg, true));
+  // Rasterizing oblique walls creates short edges with false normals.
+  // Recheck the same motion with a one-cell-wide diagonal wall on each side.
+  const double yaw = .45;
+  g.width = g.height = 260;
+  g.cells.assign(g.width * g.height, 0);
+  for (int y = 0; y < g.height; ++y) {
+    for (int x = 0; x < g.width; ++x) {
+      const double d = std::abs((y - 130) * std::cos(yaw) - (x - 130) * std::sin(yaw));
+      if (d >= 40. && d < 41.)
+        g.cells[y * g.width + x] = 100;
+    }
+  }
+  MapField diagonal;
+  ASSERT_TRUE(diagonal.build(g, .20));
+  EXPECT_FALSE(fit_balanced(diagonal, Pose2(6.525, 6.525, yaw), blocked, cfg, true));
+
+  LocalizerCore core(cfg);
+  core.set_map(map);
+  core.set_matcher(make_matcher("composed"));
+  core.set_global_multi_fn([](const Scan&) { return GlobalResult{}; });
+  core.on_odom({});
+  core.set_initial_pose(truth);
+  ASSERT_TRUE(core.on_scan(strong).accepted);
+  ASSERT_TRUE(core.request_global(true));
+  for (int i = 1; i <= 5; ++i) {
+    core.on_odom({.2 * i, 0., 0.});
+    const auto out = core.on_scan(blocked);
+    EXPECT_FALSE(out.accepted) << "frame=" << i << " dx=" << out.pose.x - truth.x
+                               << " balanced=" << out.diag.balanced_scan;
+  }
+}
+
+TEST_F(ColdStartTest, WeakRetriesCannotKeepADegradedLockAlive) {
+  const auto& view = query.views.back();
+  CoreConfig cfg;
+  cfg.enable_ieskf_tracking = true;
+  cfg.degraded_after = 1;
+  cfg.degraded_to_global_frames = 2;
+  LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(make_matcher("composed"));
+  core.on_odom({});
+  core.set_initial_pose(view.odom);
+  ASSERT_TRUE(core.on_scan(*view.scan).accepted);
+  Scan blocked;
+  blocked.points.assign(200, Vec2(.5, 0.));
+  ASSERT_EQ(core.on_scan(blocked).state, LocState::DEGRADED);
+  const auto out = core.on_scan(occluded(*view.scan));
+  EXPECT_FALSE(out.accepted);
+  EXPECT_FALSE(out.diag.balanced_scan || out.diag.scan_reference);
+  EXPECT_EQ(out.state, LocState::GLOBAL);
+}
+
+TEST_F(ColdStartTest, WeakRetriesDoNotEraseNewAlternates) {
+  const auto& v = query.views.back();
+  CoreConfig cfg;
+  cfg.enable_ieskf_tracking = true;
+  LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(make_matcher("composed"));
+  core.on_odom({});
+  core.set_initial_pose(v.odom);
+  ASSERT_TRUE(core.on_scan(*v.scan).accepted);
+  core.add_hypotheses({v.odom * Pose2(1., 0., 0.)});
+  ASSERT_EQ(core.hypothesis_count(), 1u);
+  for (int i = 0; i < cfg.hyp_confirm_frames; ++i) {
+    const auto out = core.on_scan(occluded(*v.scan));
+    EXPECT_TRUE(!out.accepted || out.diag.balanced_scan || out.diag.scan_reference);
+  }
+  EXPECT_EQ(core.hypothesis_count(), 1u);
+}
+
+TEST_F(ColdStartTest, InvalidExplicitOdometryCannotEnableAWeakRetry) {
+  const auto& v = query.views.back();
+  PipelineConfig cfg;
+  cfg.core.enable_ieskf_tracking = true;
+  cfg.use_global_search = cfg.enable_resource_governor = cfg.blackbox.enabled = false;
+  LocalizerPipeline pipe(cfg);
+  ASSERT_TRUE(pipe.load_map(room(false)));
+  pipe.set_initial_pose(v.odom);
+  ASSERT_TRUE(pipe.process_scan_with_odom(10., *v.scan, true, {}).accepted);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const auto out = pipe.process_scan_with_odom(10.1, occluded(*v.scan), true, {nan, 0., 0.});
+  EXPECT_FALSE(out.diag.balanced_scan || out.diag.scan_reference);
+}
+
+TEST_F(ColdStartTest, WarmRecoveryDoesNotCarryVotesAcrossAGapOrFineModeSwitch) {
+  const auto& v = query.views.back();
+  const auto map = room(false);
+  for (int boundary = 0; boundary < 3; ++boundary) {
+    SCOPED_TRACE(boundary);
+    PipelineConfig cfg;
+    cfg.core.enable_ieskf_tracking = true;
+    cfg.use_global_search = cfg.enable_resource_governor = cfg.blackbox.enabled = false;
+    LocalizerPipeline pipe(cfg);
+    ASSERT_TRUE(pipe.load_map(map));
+    pipe.set_initial_pose(v.odom);
+    ASSERT_TRUE(pipe.process_scan_with_odom(10., *v.scan, true, {}).accepted);
+    ASSERT_TRUE(pipe.request_global(true, 10.));
+    sim::ScanSimConfig sensor;
+    sensor.beams = 1440;
+    sensor.range_max = 18.;
+    sensor.noise_std = 0.;
+    std::mt19937 rng(305);
+    for (int i = 1; i <= 5; ++i) {
+      const Pose2 wheel(.04 * i, 0., 0.);
+      const auto clean = sim::make_scan(map, v.odom * wheel, sensor, rng);
+      const bool fine = i == 5 && boundary == 2;
+      if (fine) pipe.set_fine_mode(true);
+      const double t = i == 5 && boundary == 1 ? 20. : 10. + .1 * i;
+      const auto out = pipe.process_scan_with_odom(t, fine ? clean : occluded(clean), true, wheel);
+      if (i < 5) {
+        ASSERT_FALSE(out.accepted);
+      } else if (boundary == 0) {
+        EXPECT_TRUE(out.accepted && out.diag.balanced_scan && out.diag.local_recovery);
+      } else {
+        EXPECT_FALSE(out.accepted && out.diag.local_recovery);
+      }
+    }
+  }
+}
+
+TEST_F(ColdStartTest, OcclusionRetryRequiresLiveConsistentMotionAndOrdinaryMode) {
+  const auto& view = query.views.back();
+  const auto clutter = occluded(*view.scan);
+  const auto retry = [&](double stamp, bool fine, double wheel_yaw, bool cached) {
+    PipelineConfig cfg;
+    cfg.core.enable_ieskf_tracking = true;
+    cfg.core.use_imu_yaw = true;
+    cfg.use_global_search = false;
+    cfg.enable_resource_governor = false;
+    cfg.blackbox.enabled = false;
+    LocalizerPipeline pipe(cfg);
+    EXPECT_TRUE(pipe.load_map(room(false)));
+    pipe.set_fine_mode(fine);
+    pipe.set_initial_pose(view.odom);
+    EXPECT_TRUE(pipe.process_scan_with_odom(10., *view.scan, true, {}).accepted);
+    pipe.push_imu_gyro(10., 0.);
+    pipe.push_imu_gyro(10.1, 0.);
+    auto out = pipe.process_scan_with_odom(stamp, clutter, true, {0., 0., wheel_yaw});
+    if (cached) {
+      EXPECT_TRUE(out.accepted);
+      EXPECT_TRUE(pipe.nomotion_update(stamp + .1, out));
+    }
+    return out;
+  };
+  const auto good = retry(10.1, false, 0., false);
+  ASSERT_TRUE(good.accepted);
+  ASSERT_TRUE(good.diag.balanced_scan);
+  EXPECT_FALSE(retry(10.1, true, 0., false).accepted);
+  EXPECT_FALSE(retry(10.1, false, .6, false).accepted);
+  EXPECT_FALSE(retry(20., false, 0., false).accepted);
+  EXPECT_FALSE(retry(9., false, 0., false).accepted);
+  EXPECT_FALSE(retry(10.1, false, 0., true).accepted);
+}
+
+TEST_F(ColdStartTest, BalancedRetriesCannotRenewTheirOwnFrameBudget) {
+  const auto& view = query.views.back();
+  const auto clutter = occluded(*view.scan);
+  CoreConfig cfg;
+  cfg.enable_ieskf_tracking = true;
+  LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(make_matcher("composed"));
+  core.on_odom({});
+  core.set_initial_pose(view.odom);
+  ASSERT_TRUE(core.on_scan(*view.scan).accepted);
+  for (int i = 0; i < 80; ++i) {
+    ASSERT_TRUE(core.on_scan(clutter).diag.balanced_scan) << i;
+  }
+  EXPECT_FALSE(core.on_scan(clutter).accepted);
+}
+
+TEST_F(ColdStartTest, WeakMapFixCannotAuthorizeAnotherBalancedRetry) {
+  const auto& view = query.views.back();
+  CoreConfig cfg;
+  cfg.enable_ieskf_tracking = true;
+  LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(make_matcher("composed"));
+  core.on_odom({});
+  core.set_initial_pose(view.odom);
+  ASSERT_TRUE(core.on_scan(*view.scan).accepted);
+  Scan weak = *view.scan;
+  for (std::size_t i = 0; i < weak.points.size(); ++i) {
+    if (i % 7 < 5)
+      weak.points[i] = Vec2(.75, .0005 * i - .27);
+  }
+  const auto newer = core.on_scan(weak);
+  ASSERT_TRUE(newer.accepted);
+  ASSERT_FALSE(newer.diag.balanced_scan || newer.diag.scan_reference);
+  ASSERT_LT(newer.diag.raw_inlier, .35);
+  EXPECT_FALSE(core.on_scan(occluded(*view.scan)).accepted);
+}
+
+TEST_F(ColdStartTest, MotionBetweenSamplesKeepsASeedUntilTheNextView) {
+  AsyncGlobalWorker worker;
+  ColdStartRecovery recovery;
+  CoreConfig cfg;
+  cfg.odom_jump_max_trans = .6;
+  int streak = 0;
+  for (int i = 0; i < 4; i++) {
+    const auto& v = query.views[i];
+    (void)recovery.update(*v.scan, v.odom, cfg, 1. + .1 * i, field, worker, 0., streak);
+  }
+  ASSERT_TRUE(idle(worker));
+  const auto& v = query.views[3];
+  for (int i = 1; i <= 12; i++) {
+    auto step = recovery.update(*v.scan, v.odom * Pose2(.02 * i, 0., 0.), cfg, 1.3 + .1 * i, field,
+                                worker, 0., streak);
+    EXPECT_EQ(step.phase, ColdStartStep::kSearching);
+  }
+  EXPECT_EQ(recovery.single_frame_budget(1.3 + .1 * 12, 4000.), 500.);
+  const auto pose = v.odom * Pose2(.24, 0., 0.);
+  (void)recovery.update(*v.scan, pose, cfg, 3., field, worker, 0., streak);
+  EXPECT_EQ(recovery.update(*v.scan, pose, cfg, 3.6, field, worker, 0., streak).phase,
+            ColdStartStep::kCollecting);
+  EXPECT_EQ(recovery.single_frame_budget(3.6, 4000.), 4000.);
+}
+
+TEST_F(ColdStartTest, RepeatedAmbiguousViewsLeaveRoomForACompleteRetry) {
+  // Both rooms explain all returns. No multi-view solve can verify a
+  // unique pose, so the single-frame budget should stop being clamped
+  // to half a second after two extra translation intervals.
+  auto twins = std::make_shared<MapField>();
+  ASSERT_TRUE(twins->build(room(true), .20));
+  AsyncGlobalWorker worker;
+  ColdStartRecovery recovery;
+  CoreConfig cfg;
+  cfg.odom_jump_max_trans = .6;
+  int streak = 0;
+  double stamp = 1.;
+  for (std::size_t i = 0; i < 6; ++i) {
+    const auto& v = query.views[i];
+    const auto observe = [&] {
+      stamp += .1;
+      return recovery.update(*v.scan, v.odom, cfg, stamp, twins, worker, 0., streak);
+    };
+    auto step = observe();
+    if (i < 3)
+      continue;
+    ASSERT_EQ(step.phase, ColdStartStep::kSearching);
+    ASSERT_TRUE(idle(worker));
+    EXPECT_EQ(observe().phase, ColdStartStep::kCollecting);
+    EXPECT_EQ(recovery.single_frame_budget(stamp, 4000.), i == 5 ? 2000. : 500.);
+    EXPECT_EQ(recovery.single_frame_budget(stamp, 250.), 250.);
+  }
+  EXPECT_EQ(streak, 0);
+  recovery.reset();
+  EXPECT_EQ(recovery.single_frame_budget(stamp, 4000.), 4000.);
+}
 
 TEST_F(ColdStartTest, ArbitraryWheelFrameDoesNotDetermineTheMapPose) {
   const Pose2 truth = query.views.back().odom;

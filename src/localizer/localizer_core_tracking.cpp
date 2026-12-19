@@ -567,7 +567,13 @@ bool LocalizerCore::apply_ekf_posterior(
   reject_streak_ = 0;
   global_fail_streak_ = 0;
   has_mahal_soft_cand_ = false;
-  ++stable_tracking_streak_;
+  // A retry can maintain an existing lock but cannot confirm a new one
+  // or eliminate competing hypotheses.
+  if (out.diag.scan_reference || out.diag.balanced_scan) {
+    stable_tracking_streak_ = 0;
+  } else {
+    ++stable_tracking_streak_;
+  }
   if (state_ != LocState::DEGRADED ||
     stable_tracking_streak_ >= std::max(1, cfg_.recover_confirm_frames))
   {
@@ -590,9 +596,11 @@ bool LocalizerCore::apply_ekf_posterior(
   } else if (state_ == LocState::DEGRADED) {
     ++degraded_streak_;
   }
-  update_session_submap(
-    last_pose_, active_scan, true,
-    out.diag.raw_score, out.diag.raw_inlier, out.diag.wall_visibility, odom_jump);
+  if (!out.diag.scan_reference && !out.diag.balanced_scan) {
+    update_session_submap(
+      last_pose_, active_scan, true,
+      out.diag.raw_score, out.diag.raw_inlier, out.diag.wall_visibility, odom_jump);
+  }
   return true;
 }
 
