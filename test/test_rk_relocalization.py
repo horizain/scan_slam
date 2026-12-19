@@ -322,7 +322,7 @@ class TestReplayChecks(unittest.TestCase):
 
     def test_cold_track_cannot_slide_along_a_parallel_wall(self):
         starts = (3990, 4005)
-        continuous = [dict(state='T', ok=1, x=0, y=0, yaw=0) for _ in range(COUNT)]
+        continuous = [{'state': 'T', 'ok': 1, 'x': 0, 'y': 0, 'yaw': 0} for _ in range(COUNT)]
         rows = [dict(continuous[i], idx=i)
                 for start in starts for i in range(start, start + STRIDE)]
         compare_continuous(rows, continuous, starts)
