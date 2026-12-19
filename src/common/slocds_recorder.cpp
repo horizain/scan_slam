@@ -653,7 +653,8 @@ bool SlocdsRecorder::start(
     err = "SlocdsRecorder::start: empty output path";
     return false;
   }
-  stop();
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+  stop_locked();
 
   std::error_code ec;
   const std::filesystem::path p(path);
@@ -699,16 +700,24 @@ bool SlocdsRecorder::start(
   bytes_written_.store(header.size() + ver_meta.size(), std::memory_order_relaxed);
   rotations_.store(0u, std::memory_order_relaxed);
   stop_requested_.store(false, std::memory_order_release);
-  recording_.store(true, std::memory_order_release);
   writer_thread_ = std::thread(
     &SlocdsRecorder::writer_loop, this, path, max_file_bytes,
     std::max<std::size_t>(1u, max_rotated_files), compress_rotated);
+  recording_.store(true, std::memory_order_release);
   return true;
 }
 
 void SlocdsRecorder::stop()
 {
-  if (!recording_.exchange(false, std::memory_order_acq_rel) && !writer_thread_.joinable()) {
+  // The disk governor and the operator can request a stop together.
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mtx_);
+  stop_locked();
+}
+
+void SlocdsRecorder::stop_locked()
+{
+  recording_.store(false, std::memory_order_release);
+  if (!writer_thread_.joinable()) {
     return;
   }
   {
@@ -716,9 +725,7 @@ void SlocdsRecorder::stop()
     stop_requested_.store(true, std::memory_order_release);
   }
   cv_.notify_all();
-  if (writer_thread_.joinable()) {
-    writer_thread_.join();
-  }
+  writer_thread_.join();
 }
 
 std::size_t SlocdsRecorder::queue_depth() const

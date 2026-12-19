@@ -240,9 +240,18 @@ std::vector<BnBNode> build_frontier_seeds(const MapField& field, int K, int n_an
 constexpr double kBnbNmsLinM = 0.50;
 constexpr double kBnbNmsAngRad = 0.35;
 
+// 每 8 束一起检查左、右、下、上四个余量。global_correlative 已限制 W、H <= 32767，
+// 各 16 位字段的最高位均为 0。相减时，从低到高第一个不足的字段必定置最高位，
+// 向高位借位不影响“全部足够”的判定。
+inline std::uint64_t bnb_margins(int l, int r, int b, int t) {
+  return static_cast<std::uint64_t>(l) | (static_cast<std::uint64_t>(r) << 16) |
+         (static_cast<std::uint64_t>(b) << 32) | (static_cast<std::uint64_t>(t) << 48);
+}
+
 struct BnbAngleData {
   std::vector<Eigen::Vector2i> cells;
   std::vector<std::int32_t> flat_offs;
+  std::vector<std::uint64_t> margins;
   int min_cx{0}, max_cx{0}, min_cy{0}, max_cy{0};
   int dx_min{0}, dx_max{0}, dy_min{0}, dy_max{0};
 };
@@ -291,7 +300,7 @@ std::vector<BnbAngleData> build_bnb_angle_tables(const std::vector<Vec2>& sub_pt
       const int cx = static_cast<int>(std::lround((cc * pt.x() - ss * pt.y()) / resolution));
       const int cy = static_cast<int>(std::lround((ss * pt.x() + cc * pt.y()) / resolution));
       A.cells.push_back({cx, cy});
-      A.flat_offs.push_back(static_cast<std::int32_t>(cy * width + cx));
+      A.flat_offs.push_back(static_cast<std::int32_t>(static_cast<std::int64_t>(cy) * width + cx));
       if (first_pt) {
         A.min_cx = A.max_cx = cx;
         A.min_cy = A.max_cy = cy;
@@ -302,6 +311,21 @@ std::vector<BnbAngleData> build_bnb_angle_tables(const std::vector<Vec2>& sub_pt
         A.min_cy = std::min(A.min_cy, cy);
         A.max_cy = std::max(A.max_cy, cy);
       }
+    }
+    // 保留原始位反转顺序及每 8 束的早停位置。整数阈值相等时，改变检查位置
+    // 可能影响浮点分数恰好高于 min_bound 的候选。超长束饱和后仍大于最大可用余量。
+    A.margins.reserve(A.cells.size() / 8);
+    for (std::size_t i = 0; i + 8 <= A.cells.size(); i += 8) {
+      int l = 0, r = 0, b = 0, t = 0;
+      for (std::size_t j = i; j < i + 8; ++j) {
+        const int dx = std::clamp(A.cells[j].x(), -32767, 32767);
+        const int dy = std::clamp(A.cells[j].y(), -32767, 32767);
+        l = std::max(l, -dx);
+        r = std::max(r, dx);
+        b = std::max(b, -dy);
+        t = std::max(t, dy);
+      }
+      A.margins.push_back(bnb_margins(l, r, b, t));
     }
     A.dx_min = free_xmin;
     A.dx_max = free_xmax;
@@ -321,38 +345,65 @@ inline double eval_bnb_block_bound(const MapField& field, int W, int H, int n, d
           ? static_cast<std::uint32_t>(std::floor(min_bound * 255.0 * static_cast<double>(n)))
           : 0u;
   if (plane != nullptr) {
-    if (bx + A.min_cx >= 0 && bx + A.max_cx < W && by + A.min_cy >= 0 && by + A.max_cy < H) {
-      const std::uint8_t* base = plane +
-                                 static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
-                                 static_cast<std::size_t>(bx);
-      const std::uint32_t sum =
-          eval_u8_inbounds_early_exit(base, A.flat_offs.data(), n, min_sum_u8);
-      return static_cast<double>(sum) * inv_n255;
-    }
     const int span = 1 << level;
     const std::uint8_t* base = plane + static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
                                static_cast<std::size_t>(bx);
     const auto* cells_ptr = A.cells.data();
     const auto* offs_ptr = A.flat_offs.data();
+    const auto gather8 = [&](int i) {
+      return static_cast<std::uint32_t>(base[offs_ptr[i]]) + base[offs_ptr[i + 1]] +
+             base[offs_ptr[i + 2]] + base[offs_ptr[i + 3]] + base[offs_ptr[i + 4]] +
+             base[offs_ptr[i + 5]] + base[offs_ptr[i + 6]] + base[offs_ptr[i + 7]];
+    };
+    const auto prunable = [&](std::uint32_t sum, int i) {
+      return min_sum_u8 > 0u && sum + static_cast<std::uint32_t>(n - i - 8) * 255u <= min_sum_u8;
+    };
+    if (A.min_cx >= -bx && A.max_cx < W - bx && A.min_cy >= -by && A.max_cy < H - by) {
+      std::uint32_t sum = 0u;
+      int i = 0;
+      for (; i + 8 <= n; i += 8) {
+        sum += gather8(i);
+        if (prunable(sum, i)) {
+          return 0.0;
+        }
+      }
+      for (; i < n; ++i) {
+        sum += base[offs_ptr[i]];
+      }
+      return static_cast<double>(sum) * inv_n255;
+    }
     std::uint32_t sum = 0u;
-    for (int i = 0; i < n; ++i) {
-      const int px = cells_ptr[i].x() + bx;
-      const int py = cells_ptr[i].y() + by;
-      if (static_cast<unsigned>(px) < static_cast<unsigned>(W) &&
-          static_cast<unsigned>(py) < static_cast<unsigned>(H)) {
+    constexpr std::uint64_t kSignBits = 0x8000800080008000ULL;
+    const auto margins = bnb_margins(bx, W - 1 - bx, by, H - 1 - by);
+    const auto add_checked = [&](int i) {
+      const auto px = static_cast<std::int64_t>(cells_ptr[i].x()) + bx;
+      const auto py = static_cast<std::int64_t>(cells_ptr[i].y()) + by;
+      if (static_cast<std::uint64_t>(px) < static_cast<std::uint64_t>(W) &&
+          static_cast<std::uint64_t>(py) < static_cast<std::uint64_t>(H)) {
         sum += static_cast<std::uint32_t>(base[offs_ptr[i]]);
       } else if (px < W && px + span > 0 && py < H && py + span > 0) {
-        const int cx = std::max(px, 0);
-        const int cy = std::max(py, 0);
+        const auto cx = std::max<std::int64_t>(px, 0);
+        const auto cy = std::max<std::int64_t>(py, 0);
         sum += static_cast<std::uint32_t>(
             plane[static_cast<std::size_t>(cy) * static_cast<std::size_t>(W) +
                   static_cast<std::size_t>(cx)]);
       }
-      if (((i + 1) & 7) == 0 && min_sum_u8 > 0u) {
-        if (sum + static_cast<std::uint32_t>(n - 1 - i) * 255u <= min_sum_u8) {
-          return 0.0;
+    };
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+      if (((margins - A.margins[static_cast<std::size_t>(i / 8)]) & kSignBits) == 0) {
+        sum += gather8(i);
+      } else {
+        for (int j = i; j < i + 8; ++j) {
+          add_checked(j);
         }
       }
+      if (prunable(sum, i)) {
+        return 0.;
+      }
+    }
+    for (; i < n; ++i) {
+      add_checked(i);
     }
     return static_cast<double>(sum) * inv_n255;
   }

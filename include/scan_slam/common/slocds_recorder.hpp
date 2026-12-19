@@ -258,6 +258,7 @@ public:
   void record_sys_proc_snapshot(const gov::SystemProcessSnapshot & snap);
 
 private:
+  void stop_locked();
   void enqueue_frame(std::vector<std::uint8_t> frame);
   void writer_loop(
     std::string path, std::size_t max_file_bytes,
@@ -286,6 +287,8 @@ private:
   std::deque<std::vector<std::uint8_t>> queue_;
   std::vector<std::pair<std::string, std::string>> cached_metas_;
   std::string output_path_;
+  // The worker only uses mtx_. Never hold the queue mutex during join.
+  std::mutex lifecycle_mtx_;
   std::thread writer_thread_;
 };
 

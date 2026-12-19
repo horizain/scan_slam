@@ -131,6 +131,7 @@ set(SLOC_LOCALIZER_SRCS
   src/localizer/hypothesis_tracker.cpp
   src/localizer/localizer_core.cpp
   src/localizer/localizer_core_tracking.cpp
+  src/localizer/tracking_support.cpp
   src/localizer/submap_atlas.cpp
   src/localizer/localizer_pipeline.cpp
   src/localizer/localizer_pipeline_map.cpp
@@ -507,6 +508,9 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_resource_governor
     test/test_resource_governor.cpp
     scan_slam_core)
+  if(TEST test_resource_governor)
+    set_tests_properties(test_resource_governor PROPERTIES TIMEOUT 120)
+  endif()
   sloc_add_gtest(test_mapper_regression
     test/test_mapper_regression.cpp
     scan_slam_core scan_slam_sim_lib)
