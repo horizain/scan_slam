@@ -22,6 +22,7 @@
 #include <string>
 #include <utility>
 
+#include "cold_start.hpp"
 #include "scan_slam/common/logging.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 #include "scan_slam/map/ssmap_session_commit.hpp"
@@ -118,6 +119,7 @@ bool LocalizerPipeline::load_map_internal(
       field_.reset();
       atlas_.reset();
       matcher_.reset();
+      if (cold_start_) {cold_start_->reset();}
       core_->set_map(nullptr);
       core_->set_submap_atlas(nullptr);
       core_->set_matcher(nullptr);
@@ -201,6 +203,7 @@ bool LocalizerPipeline::load_map_internal(
   core_->set_submap_atlas(atlas_);
   matcher_ = std::move(matcher);
   ++map_epoch_;
+  if (cold_start_) {cold_start_->reset();}
   pending_hypotheses_.clear();
   global_alternates_.clear();
   stable_tracking_count_ = 0;

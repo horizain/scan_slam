@@ -508,6 +508,47 @@ TEST(MapperPipelineTest, AsyncSubmapBuildHonorsLoopMapResolutionDecoupling)
   EXPECT_NEAR(results[0].built_fields[0].second->grid().resolution, 0.05, 1e-6);
 }
 
+TEST(MapperPipelineTest, SameScanLoopPrecedesFreezeAndFreezesKeepFifoOrder)
+{
+  sloc::AsyncLoopWorker worker;
+  sloc::LoopJob job;
+  job.kf_id = 37;
+  const auto world = sim::make_warehouse(0.05);
+  std::mt19937 rng(2026);
+  const Pose2 pose(5.0, 5.0, 0.);
+  job.scan = sim::make_scan(world, pose, sim::ScanSimConfig{}, rng);
+  auto field = std::make_shared<sloc::MapField>();
+  ASSERT_TRUE(field->build(world, 0.2));
+  sloc::LoopCandidateSnapshot cand;
+  cand.field = field;
+  cand.submap_id = 2;
+  cand.prior_in_sm = pose;
+  job.max_cov_eig = 2.;
+  job.candidates.push_back(cand);
+  std::vector<sloc::PendingSubmapBuild> builds;
+  for (int id : {5, 6}) {
+    auto grid = std::make_shared<sloc::SubmapGrid>(id, pose, sloc::SubmapConfig{});
+    grid->insertScan(pose, job.scan);
+    sloc::PendingSubmapBuild pb;
+    pb.submap_id = id;
+    pb.grid = grid;
+    pb.compress_on_build = true;
+    builds.push_back(std::move(pb));
+  }
+  const auto id = worker.submit(std::move(job), std::move(builds));
+  ASSERT_TRUE(worker.wait_idle(5000));
+  const auto results = worker.drain_results();
+  ASSERT_EQ(results.size(), 3u);
+  EXPECT_EQ(results.front().request_id, id);
+  EXPECT_EQ(results.front().kf_id, 37);
+  EXPECT_TRUE(results.front().found);
+  EXPECT_EQ(results.front().local_evaluated_ids, (std::vector<int>{2}));
+  for (std::size_t i = 1; i < results.size(); ++i) {
+    ASSERT_EQ(results[i].built_freezes.size(), 1u);
+    EXPECT_EQ(results[i].built_freezes.front().submap_id, 4 + static_cast<int>(i));
+  }
+}
+
 TEST(MapperPipelineTest, ContinuousTimeSe2SplineDeskewsLowRateFastTurnAndEstimatesTimeOffset)
 {
   // 验证 2D SE(2) 均匀三次 B-Spline 局部滑窗前端：

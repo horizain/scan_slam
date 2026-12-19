@@ -489,11 +489,11 @@ MapperUpdate MapperPipeline::process_scan_with_odom(double stamp_s, const Scan& 
     }
   }
 
-  // 4. 派发新冻结子图后台 MapField 构建（FIFO 不丢弃）并按周期提交异步闭环快照
+  // 4. Submit a same-scan loop and its independent FIFO freezes together.
+  // Otherwise a slow freeze can move the graph correction to a different scan.
+  std::vector<PendingSubmapBuild> freezes;
   if (cfg_.core.async_loop_closure) {
-    for (auto& b : core_.takePendingSubmapBuilds()) {
-      loop_worker_.enqueue_submap_build(std::move(b));
-    }
+    freezes = core_.takePendingSubmapBuilds();
   }
   if (upd.loop_check_due && upd.keyframe_id >= 0) {
     LoopJob job;
@@ -501,8 +501,12 @@ MapperUpdate MapperPipeline::process_scan_with_odom(double stamp_s, const Scan& 
         upd.global_loop_check_due &&
         !(cfg_.enable_active_shedding && governor_shed_level_.load(std::memory_order_acquire) >= 2);
     if (core_.buildLoopJob(upd.keyframe_id, job, allow_global, true)) {
-      loop_worker_.submit(std::move(job));
+      loop_worker_.submit(std::move(job), std::move(freezes));
+      return upd;
     }
+  }
+  for (auto& freeze : freezes) {
+    loop_worker_.enqueue_submap_build(std::move(freeze));
   }
 
   return upd;

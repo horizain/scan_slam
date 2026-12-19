@@ -126,6 +126,8 @@ set(SLOC_MATCHING_SRCS
 )
 set(SLOC_LOCALIZER_SRCS
   src/localizer/async_global_worker.cpp
+  src/localizer/cold_start.cpp
+  src/localizer/cold_start_match.cpp
   src/localizer/hypothesis_tracker.cpp
   src/localizer/localizer_core.cpp
   src/localizer/localizer_core_tracking.cpp
@@ -412,7 +414,7 @@ endfunction()
 
 if(BUILD_TESTING)
   add_executable(rk_relocalization_replay test/rk_relocalization_replay.cpp)
-  target_link_libraries(rk_relocalization_replay PRIVATE scan_slam_core)
+  target_link_libraries(rk_relocalization_replay PRIVATE scan_slam_core scan_slam_sim_lib)
   target_compile_options(rk_relocalization_replay PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 
   if(SLOC_BUILD_ROS)
@@ -431,12 +433,13 @@ if(BUILD_TESTING)
         COMMAND ${CMAKE_COMMAND} -E env
           "SCAN_SLAM_RK_REPLAY_BIN=$<TARGET_FILE:rk_relocalization_replay>"
           "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_rk_relocalization.py")
-      set_tests_properties(test_rk_relocalization PROPERTIES TIMEOUT 1850)
+      # Include the optional four-batch, real-time cold-start sweep.
+      set_tests_properties(test_rk_relocalization PROPERTIES TIMEOUT 6300)
       add_test(NAME test_mapper_revisit
         COMMAND ${CMAKE_COMMAND} -E env
           "SCAN_SLAM_DATASET_EVAL_BIN=$<TARGET_FILE:scan_mapper_dataset_eval>"
           "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_mapper_revisit.py")
-      set_tests_properties(test_mapper_revisit PROPERTIES TIMEOUT 1050)
+      set_tests_properties(test_mapper_revisit PROPERTIES TIMEOUT 2100)
     endif()
   endif()
 
@@ -458,6 +461,8 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_benchmark_regression test/test_benchmark_regression.cpp
     scan_slam_core scan_slam_sim_lib)
   sloc_add_gtest(test_generalization_matrix test/test_generalization_matrix.cpp
+    scan_slam_core scan_slam_sim_lib)
+  sloc_add_gtest(test_cold_start test/test_cold_start.cpp
     scan_slam_core scan_slam_sim_lib)
   sloc_add_gtest(test_async_global_worker test/test_async_global_worker.cpp
     scan_slam_core scan_slam_sim_lib)

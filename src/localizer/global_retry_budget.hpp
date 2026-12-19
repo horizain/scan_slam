@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 #include "scan_slam/matching/matchers.hpp"
 
 namespace sloc::detail
@@ -24,6 +27,23 @@ namespace sloc::detail
 inline int timeout_streak_after_result(int previous, const GlobalResult & result)
 {
   return result.timed_out ? (previous < 4 ? previous + 1 : 4) : previous;
+}
+
+// Bounded background time for a moving cold start and for the final retry
+// when a deliberately tiny initial budget keeps truncating the same search.
+constexpr double kColdRetryMs = 500.0;
+
+inline double retry_budget_ms(double base, int streak, bool require_complete = false)
+{
+  if (!std::isfinite(base) || base <= 0.0 || streak <= 0) {
+    return base;
+  }
+  const double mult = static_cast<double>(1 << std::min(streak, 4));
+  const double cap = std::max(6000.0, base * 4.0);
+  const double backed_off = std::min(base * mult, cap);
+  // A partial basin cannot become a first fix. At the last backoff level,
+  // give the worker a chance to finish even when 16 times base is still tiny.
+  return require_complete && streak >= 4 ? std::max(backed_off, kColdRetryMs) : backed_off;
 }
 
 }  // namespace sloc::detail

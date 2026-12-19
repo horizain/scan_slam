@@ -202,6 +202,8 @@ struct LoopWorkerResult
   int intensity_hints_blocked_by_obs{0};
   bool used_intensity_pose_hint{false};
   double intensity_retrieval_ms{0.0};
+  // Refresh only fields the worker actually evaluated, in evaluation order.
+  std::vector<int> local_evaluated_ids;
 };
 
 class AsyncLoopWorker
@@ -221,7 +223,9 @@ public:
     PoseGraph2D * external_graph = nullptr);
 
   // 前端线程提交异步闭环检测任务（Latest-Only 单槽覆盖）
-  std::uint64_t submit(LoopJob job);
+  // A freeze from the same scan runs after the loop. Its FIFO lifetime is
+  // independent of the latest-only loop slot.
+  std::uint64_t submit(LoopJob job, std::vector<PendingSubmapBuild> freezes = {});
 
   // 前端线程提交冻结子图异步 MapField 构建任务（FIFO 队列，不因闭环 Latest-Only 覆盖丢弃）
   void enqueue_submap_build(PendingSubmapBuild build_job);
@@ -261,6 +265,7 @@ private:
   LoopWorkerConfig cfg_{};
   bool stop_{false};
   bool has_pending_{false};
+  bool loop_before_builds_{false};
   bool running_{false};
   LoopJob pending_job_{};
   std::deque<GraphSyncDelta> pending_graph_deltas_;

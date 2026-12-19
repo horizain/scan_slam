@@ -850,13 +850,14 @@ int main(int argc, char ** argv)
   sloc::ReplayPacer pacer(pacer_cfg);
 
   std::vector<double> stamps;
-  std::vector<Pose2> online_poses;
+  std::vector<Pose2> final_poses;
   std::vector<int> frame_kf_id;
-  std::vector<Pose2> kf_online_poses;
+  std::vector<Pose2> frame_offsets;
   std::vector<double> frame_ms;
   std::vector<double> post_frame_ms;
   stamps.reserve(frames.size());
-  online_poses.reserve(frames.size());
+  final_poses.reserve(frames.size());
+  frame_offsets.reserve(frames.size());
   frame_kf_id.reserve(frames.size());
   frame_ms.reserve(frames.size());
   post_frame_ms.reserve(frames.size());
@@ -878,20 +879,23 @@ int main(int argc, char ** argv)
   std::uint64_t local_smoother_solves = 0;
   std::uint64_t local_smoother_accepted = 0;
   double mapbuild_ms = 0.0;
-  std::vector<Pose2> final_poses;
+  // The keyframe itself can move between scans when a loop is applied.
+  // The insertion-time pose would count that correction twice at export.
+  int last_kf = -1;
+  const auto record_pose = [&](const sloc::MapperUpdate & upd) {
+      if (upd.keyframe_inserted && upd.keyframe_id >= 0) {
+        last_kf = upd.keyframe_id;
+      }
+      final_poses.push_back(upd.pose);
+      frame_kf_id.push_back(last_kf);
+      frame_offsets.push_back(upd.pose_in_keyframe);
+    };
 
-  auto reconstruct_final_poses = [&](const std::vector<Pose2> & kf_opt_poses) {
-      final_poses.resize(online_poses.size());
-      for (std::size_t i = 0; i < online_poses.size(); ++i) {
+  const auto reconstruct_final_poses = [&](const std::vector<Pose2> & kf_opt_poses) {
+      for (std::size_t i = 0; i < final_poses.size(); ++i) {
         const int kid = frame_kf_id[i];
-        if (kid >= 0 && static_cast<std::size_t>(kid) < kf_opt_poses.size() &&
-          static_cast<std::size_t>(kid) < kf_online_poses.size())
-        {
-          const Pose2 rel = kf_online_poses[static_cast<std::size_t>(kid)].inverse() *
-            online_poses[i];
-          final_poses[i] = kf_opt_poses[static_cast<std::size_t>(kid)] * rel;
-        } else {
-          final_poses[i] = online_poses[i];
+        if (kid >= 0 && static_cast<std::size_t>(kid) < kf_opt_poses.size()) {
+          final_poses[i] = kf_opt_poses[static_cast<std::size_t>(kid)] * frame_offsets[i];
         }
       }
     };
@@ -909,7 +913,6 @@ int main(int argc, char ** argv)
   }
   if (args.sync_mode) {
     MapperCore core(pcfg.core);
-    int last_kf = -1;
     for (std::size_t i = 0; i < frames.size(); ++i) {
       const auto & fr = frames[i];
       while (imu_idx < imus.size() && imus[imu_idx].stamp_s <= fr.stamp_s) {
@@ -954,15 +957,7 @@ int main(int argc, char ** argv)
       const auto t2 = std::chrono::steady_clock::now();
       post_frame_ms.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
       stamps.push_back(fr.stamp_s);
-      online_poses.push_back(upd.pose);
-      if (upd.keyframe_inserted && upd.keyframe_id >= 0) {
-        last_kf = upd.keyframe_id;
-        if (static_cast<std::size_t>(last_kf) >= kf_online_poses.size()) {
-          kf_online_poses.resize(static_cast<std::size_t>(last_kf) + 1u);
-        }
-        kf_online_poses[static_cast<std::size_t>(last_kf)] = upd.pose;
-      }
-      frame_kf_id.push_back(last_kf);
+      record_pose(upd);
     }
     (void)core.optimizeGraph();
     num_keyframes = core.numKeyframes();
@@ -1000,7 +995,6 @@ int main(int argc, char ** argv)
       std::chrono::steady_clock::now() - mb0).count();
   } else {
     MapperPipeline pipeline(pcfg);
-    int last_kf = -1;
     double last_map_pub_stamp = -1e18;
     for (std::size_t i = 0; i < frames.size(); ++i) {
       const auto & fr = frames[i];
@@ -1047,15 +1041,7 @@ int main(int argc, char ** argv)
       const auto t2 = std::chrono::steady_clock::now();
       post_frame_ms.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
       stamps.push_back(fr.stamp_s);
-      online_poses.push_back(upd.pose);
-      if (upd.keyframe_inserted && upd.keyframe_id >= 0) {
-        last_kf = upd.keyframe_id;
-        if (static_cast<std::size_t>(last_kf) >= kf_online_poses.size()) {
-          kf_online_poses.resize(static_cast<std::size_t>(last_kf) + 1u);
-        }
-        kf_online_poses[static_cast<std::size_t>(last_kf)] = upd.pose;
-      }
-      frame_kf_id.push_back(last_kf);
+      record_pose(upd);
     }
     std::vector<Pose2> kf_opt;
     (void)pipeline.finalize_and_keyframe_poses(kf_opt, 30000);

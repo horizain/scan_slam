@@ -72,6 +72,34 @@ void MapperCore::indexFinishedSubmap(std::size_t sm_idx) {
   }
 }
 
+void MapperCore::updateLoopFieldCache(const LoopWorkerResult& res) {
+  // Update recency before attaching any reconstructed fields. The foreground
+  // owns the cache. An evicted field from a stale snapshot stays evicted.
+  if (cfg_.max_cached_loop_fields > 0) {
+    for (int id : res.local_evaluated_ids) {
+      const auto it = std::find(field_lru_order_.begin(), field_lru_order_.end(), id);
+      if (it != field_lru_order_.end()) {
+        std::rotate(it, it + 1, field_lru_order_.end());
+      }
+    }
+  }
+  for (const auto& bf : res.built_fields) {
+    if (!bf.second || !bf.second->valid()) {
+      continue;
+    }
+    for (auto& sm : finished_submaps_) {
+      if (sm.id == bf.first) {
+        sm.field = bf.second;
+        field_lru_order_.erase(std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
+                               field_lru_order_.end());
+        field_lru_order_.push_back(sm.id);
+        enforceLoopFieldLru(sm.id);
+        break;
+      }
+    }
+  }
+}
+
 void MapperCore::enforceLoopFieldLru(int keep_submap_id) {
   if (cfg_.max_cached_loop_fields <= 0) {
     return;
@@ -777,27 +805,12 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
     for (const auto& feat : r.built_intensity_features) {
       intensity_loop_index_.addFeatures(feat);
     }
-    for (const auto& bf : r.built_fields) {
-      if (!bf.second || !bf.second->valid()) {
-        continue;
-      }
-      for (auto& sm : finished_submaps_) {
-        if (sm.id == bf.first) {
-          sm.field = bf.second;
-          field_lru_order_.erase(
-              std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
-              field_lru_order_.end());
-          field_lru_order_.push_back(sm.id);
-          enforceLoopFieldLru(sm.id);
-          break;
-        }
-      }
-    }
+    updateLoopFieldCache(r);
   }
 
   // 2. 插入新闭环边并直接应用后台稀疏 LM 求解结果（前端 O(N) 刚体尾段传播，零求解阻塞）
   int added = 0;
-  const std::vector<Pose2>* latest_poses = nullptr;
+  const LoopWorkerResult* latest = nullptr;
   bool any_deferred_opt = false;
   for (const auto& r : results) {
     if (!r.found) {
@@ -843,7 +856,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
         }
       }
       if (!r.optimized_poses.empty() && r.optimized_poses.size() <= graph_.numNodes()) {
-        latest_poses = &r.optimized_poses;
+        latest = &r;
       } else if (r.deferred_opt) {
         any_deferred_opt = true;
       }
@@ -853,13 +866,14 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
     return 0;
   }
 
-  if (latest_poses != nullptr) {
-    const std::size_t n_opt = latest_poses->size();
+  if (latest != nullptr) {
+    const auto& latest_poses = latest->optimized_poses;
+    const std::size_t n_opt = latest_poses.size();
     const Pose2 old_anchor = graph_.nodePose(static_cast<int>(n_opt - 1u));
-    const Pose2 new_anchor = (*latest_poses)[n_opt - 1u];
+    const Pose2 new_anchor = latest_poses[n_opt - 1u];
     const Pose2 tail_corr = new_anchor * old_anchor.inverse();
     for (std::size_t i = 0; i < n_opt; ++i) {
-      graph_.setNodePose(static_cast<int>(i), (*latest_poses)[i]);
+      graph_.setNodePose(static_cast<int>(i), latest_poses[i]);
     }
     const std::size_t n_total = graph_.numNodes();
     for (std::size_t k = n_opt; k < n_total; ++k) {
@@ -870,6 +884,10 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
       last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
       local_smoother_.rebaseFromGraph(graph_);
       resetPoseCovarianceKeepBias();
+      if (n_opt == n_total && latest->kf_id == keyframes_.back().id &&
+          latest->edge.to_id == latest->kf_id) {
+        reconcileFrontendTail(tail_corr, latest->kf_id);
+      }
     }
     online_calib_.break_continuity();
     // 异步后端单次仅把当前 r.edge 纳入 worker_graph 优化，批次中其余边或 PCM 历史边需待下次全图优化
@@ -910,21 +928,7 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback) 
   for (const auto& feat : res.built_intensity_features) {
     intensity_loop_index_.addFeatures(feat);
   }
-  for (const auto& bf : res.built_fields) {
-    if (!bf.second || !bf.second->valid()) {
-      continue;
-    }
-    for (auto& sm : finished_submaps_) {
-      if (sm.id == bf.first) {
-        sm.field = bf.second;
-        field_lru_order_.erase(std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
-                               field_lru_order_.end());
-        field_lru_order_.push_back(sm.id);
-        enforceLoopFieldLru(sm.id);
-        break;
-      }
-    }
-  }
+  updateLoopFieldCache(res);
   if (!res.found) {
     return 0;
   }

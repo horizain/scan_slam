@@ -52,6 +52,10 @@
 
 namespace sloc
 {
+namespace detail
+{
+class ColdStartRecovery;
+}  // namespace detail
 
 struct PipelineConfig
 {
@@ -304,6 +308,7 @@ private:
   std::shared_ptr<Matcher> matcher_;
   std::unique_ptr<LocalizerCore> core_;
   std::unique_ptr<AsyncGlobalWorker> global_worker_;
+  std::unique_ptr<detail::ColdStartRecovery> cold_start_;
   std::shared_ptr<BlackboxRecorder> blackbox_;
   std::shared_ptr<SemanticZoneMap> zone_map_;
   GlobalRetryGate retry_gate_{};

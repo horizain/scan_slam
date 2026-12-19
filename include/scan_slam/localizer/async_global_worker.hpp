@@ -37,6 +37,9 @@
 namespace sloc {
 
 class SubmapAtlas;
+namespace detail {
+struct ColdQuery;
+}  // namespace detail
 
 // 使用 SubmapAtlas 的子图级 HBST BEV 索引执行 O(log M) 全局候选召回与物理门控验证
 GlobalResult try_atlas_bev_relocalize(const SubmapAtlas& atlas, const MapField& field,
@@ -62,6 +65,8 @@ struct GlobalWorkerResult {
   double elapsed_ms{0.0};
   double cpu_ms{0.0};
   GlobalResult result{};
+  std::shared_ptr<const Scan> cold_view;
+  bool cold_lacks_structure{false};
 };
 
 class AsyncGlobalWorker {
@@ -74,9 +79,11 @@ class AsyncGlobalWorker {
 
   // 实时线程调用：提交全局重定位请求（若前一待处理槽尚未开始，直接覆盖防积压；
   // max_time_ms_override >= 0 时仅对本次任务覆写墙钟预算，用于超时退避重试）
+  // A cold query returns 0 if a previous job or its result still owns the slot.
   std::uint64_t submit(double stamp_s, std::shared_ptr<const MapField> field, Scan scan,
                        double max_time_ms_override = -1.0,
-                       std::shared_ptr<const SubmapAtlas> atlas = nullptr);
+                       std::shared_ptr<const SubmapAtlas> atlas = nullptr,
+                       std::shared_ptr<const detail::ColdQuery> cold = nullptr);
 
   // 实时线程调用：非阻塞拉取最新完成的重定位结果
   bool poll_result(GlobalWorkerResult& out);
@@ -112,6 +119,7 @@ class AsyncGlobalWorker {
     std::shared_ptr<const MapField> field;
     std::shared_ptr<const SubmapAtlas> atlas;
     Scan scan;
+    std::shared_ptr<const detail::ColdQuery> cold;
   };
 
   void apply_thread_isolation();
