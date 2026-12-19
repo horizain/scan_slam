@@ -190,8 +190,10 @@ static void runAsyncGraphOpt(
       const bool large_residual =
         std::hypot(innov.x, innov.y) >= job.async_opt_immediate_trans_m ||
         std::abs(wrap_angle(innov.theta)) >= job.async_opt_immediate_rot_rad;
+      const int new_edges = 1 + static_cast<int>(res.extra_edges.size());
       const bool batch_ready =
-        (job.pending_unoptimized_loop_edges + 1) >= std::max(1, job.async_opt_batch_edges);
+        (job.pending_unoptimized_loop_edges + new_edges) >=
+        std::max(1, job.async_opt_batch_edges);
       should_opt = large_residual || batch_ready;
     } else if (!should_opt) {
       should_opt = true;
@@ -199,7 +201,17 @@ static void runAsyncGraphOpt(
 
     if (should_opt) {
       PoseGraph2D g = opt_graph;
+      const std::size_t primary_edge_idx = g.edges().size();
       g.addEdge(res.edge);
+      for (const auto & ex : res.extra_edges) {
+        if (ex.from_id >= 0 && ex.to_id >= 0 &&
+          static_cast<std::size_t>(ex.from_id) < g.numNodes() &&
+          static_cast<std::size_t>(ex.to_id) < g.numNodes() &&
+          ex.from_id != ex.to_id)
+        {
+          g.addEdge(ex);
+        }
+      }
       // 后台异步闭环仅回传优化位姿，关闭联合标定附加 3 维稠密边与回代方差计算；
       // 大图在线优化自动切换子图锚点级凝聚求解，将数千关键帧压缩至数十子图节点
       PoseGraphOptions precheck_opt = job.graph_opt;
@@ -217,13 +229,13 @@ static void runAsyncGraphOpt(
       if (external_graph != nullptr) {
         external_graph->syncGncStateFrom(g);
       }
-      if (!g.edges().empty()) {
-        const auto & last_e = g.edges().back();
-        if (last_e.is_loop_closure &&
-          last_e.from_id == res.edge.from_id && last_e.to_id == res.edge.to_id)
+      if (primary_edge_idx < g.edges().size()) {
+        const auto & primary_e = g.edges()[primary_edge_idx];
+        if (primary_e.is_loop_closure &&
+          primary_e.from_id == res.edge.from_id && primary_e.to_id == res.edge.to_id)
         {
-          res.edge.gnc_reject_streak = last_e.gnc_reject_streak;
-          res.edge.gnc_dormant = last_e.gnc_dormant;
+          res.edge.gnc_reject_streak = primary_e.gnc_reject_streak;
+          res.edge.gnc_dormant = primary_e.gnc_dormant;
         }
       }
       const std::size_t n_nodes = g.numNodes();
@@ -404,10 +416,18 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
   // Pass 1: 局部宽窗多候选择优（粗搜用 coarse_scan 捕获，命中后在全量 job.scan 上精修）
   std::vector<int> local_evaluated_ids;
   if (local_obs_ok) {
+    struct LocalAcceptedHit
+    {
+      double quality{0.0};
+      int submap_id{-1};
+      Pose2 delta_in_kf{};
+      PoseEdge2D edge{};
+      double score{0.0};
+      double visibility{0.0};
+    };
     const int max_eval = std::max(1, job.max_local_candidates_eval);
     int evaluated = 0;
-    double best_quality = -1.0;
-    LoopWorkerResult best_local;
+    std::vector<LocalAcceptedHit> local_hits;
     for (const auto & cand : resolved_candidates) {
       if (evaluated >= max_eval) {
         break;
@@ -452,23 +472,68 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
           }
         }
       }
-      LoopWorkerResult saved = res;
       res.found = false;
       if (accept_match(
           cand, mr, job.min_score, job.min_inlier_ratio, job.min_visibility, false))
       {
-        const double q = res.score + 0.25 * res.visibility;
-        if (q > best_quality) {
-          best_quality = q;
-          best_local = res;
+        LocalAcceptedHit hit;
+        hit.quality = res.score + 0.25 * res.visibility;
+        hit.submap_id = res.matched_submap_id;
+        hit.delta_in_kf = cand.prior_in_sm.inverse() * mr.pose;
+        hit.edge = res.edge;
+        hit.score = res.score;
+        hit.visibility = res.visibility;
+        local_hits.push_back(std::move(hit));
+      }
+      res.found = false;
+    }
+    if (!local_hits.empty()) {
+      std::stable_sort(
+        local_hits.begin(), local_hits.end(),
+        [](const LocalAcceptedHit & a, const LocalAcceptedHit & b) {
+          if (a.quality != b.quality) {
+            return a.quality > b.quality;
+          }
+          return a.score > b.score;
+        });
+      const auto & best = local_hits.front();
+      res.found = true;
+      res.used_global_fallback = false;
+      res.matched_submap_id = best.submap_id;
+      res.edge = best.edge;
+      res.score = best.score;
+      res.visibility = best.visibility;
+
+      const int max_edges = std::max(1, job.max_loop_edges_per_job);
+      if (max_edges > 1 && local_hits.size() > 1u) {
+        std::vector<int> used_from_ids;
+        used_from_ids.reserve(static_cast<std::size_t>(max_edges));
+        used_from_ids.push_back(best.edge.from_id);
+        for (std::size_t k = 1u;
+          k < local_hits.size() &&
+          1 + static_cast<int>(res.extra_edges.size()) < max_edges;
+          ++k)
+        {
+          const auto & cand_hit = local_hits[k];
+          if (std::find(used_from_ids.begin(), used_from_ids.end(), cand_hit.edge.from_id) !=
+            used_from_ids.end())
+          {
+            continue;
+          }
+          const Pose2 diff = best.delta_in_kf.inverse() * cand_hit.delta_in_kf;
+          const double tight_lin = std::min(job.pairwise_consistency_lin_m, 0.10);
+          const double tight_ang = std::min(job.pairwise_consistency_ang_rad, 0.04);
+          if (cand_hit.score + 0.04 >= best.score &&
+            diff.trans().norm() <= tight_lin &&
+            std::abs(wrap_angle(diff.theta)) <= tight_ang)
+          {
+            PoseEdge2D ex = cand_hit.edge;
+            ex.information *= 0.5;
+            res.extra_edges.push_back(std::move(ex));
+            used_from_ids.push_back(cand_hit.edge.from_id);
+          }
         }
       }
-      res = std::move(saved);
-    }
-    if (best_local.found) {
-      // The winner may have been evaluated before a later cache miss.
-      best_local.built_fields = std::move(res.built_fields);
-      res = std::move(best_local);
     }
   }
 
@@ -845,6 +910,7 @@ void AsyncLoopWorker::invalidate()
       dropped_.fetch_add(1, std::memory_order_relaxed);
       has_pending_ = false;
     }
+    loop_before_builds_ = false;
     pending_graph_deltas_.clear();
     worker_graph_reset_pending_ = true;
     pending_builds_.clear();
@@ -893,6 +959,7 @@ void AsyncLoopWorker::worker_loop()
       } else {
         job = std::move(pending_job_);
         has_pending_ = false;
+        loop_before_builds_ = false;
         graph_deltas.swap(pending_graph_deltas_);
         prefer_loop_next = false;
       }

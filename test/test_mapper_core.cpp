@@ -2386,3 +2386,70 @@ TEST(MapperCoreTest, LocalLoopSkipsUnusedGlobalReloadButStillFreezesSubmaps)
   EXPECT_EQ(fallback.built_fields.front().first, 2);
   EXPECT_TRUE(fallback.built_fields.front().second->valid());
 }
+
+TEST(MapperCoreTest, MultiEdgeLocalLoopAddsPairwiseConsistentExtraEdgeAndRejectsInconsistent)
+{
+  struct FixedMatcher final : Matcher
+  {
+    explicit FixedMatcher(const Pose2 & value) : pose(value) {}
+    MatchResult match(
+      const MapField &, const Pose2 &, const Scan &, const MatchOptions &) const override
+    {
+      return {pose, 0.95, 0.01 * Cov3::Identity(), 0.95, true};
+    }
+    Pose2 pose;
+  };
+
+  const auto world = sim::make_warehouse(0.05);
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(world, 0.20, 65, 25, 1));
+  ASSERT_LE(field->poolLevels(), 1);
+  sim::ScanSimConfig cfg;
+  cfg.beams = 360;
+  cfg.range_max = 12.0;
+  cfg.noise_std = 0.0;
+  std::mt19937 rng(709);
+  const Pose2 hit(10.0, 5.0, 0.25);
+
+  LoopJob job;
+  job.kf_id = 500;
+  job.scan = sim::make_scan(world, hit, cfg, rng);
+  job.coarse_scan = job.scan;
+  job.max_local_candidates_eval = 4;
+  job.max_loop_edges_per_job = 2;
+  job.pairwise_consistency_lin_m = 0.35;
+  job.pairwise_consistency_ang_rad = 0.15;
+
+  LoopCandidateSnapshot c1;
+  c1.submap_id = 1;
+  c1.anchor_kf_id = 10;
+  c1.prior_in_sm = hit;
+  c1.field = field;
+  job.candidates.push_back(c1);
+
+  LoopCandidateSnapshot c2 = c1;
+  c2.submap_id = 2;
+  c2.anchor_kf_id = 20;
+  c2.prior_in_sm = Pose2(hit.x + 0.25, hit.y, hit.theta);
+  job.candidates.push_back(c2);
+
+  LoopCandidateSnapshot c3 = c1;
+  c3.submap_id = 3;
+  c3.anchor_kf_id = 30;
+  c3.prior_in_sm = Pose2(hit.x + 0.02, hit.y, hit.theta);
+  job.candidates.push_back(c3);
+
+  const FixedMatcher matcher(hit);
+  const auto res = AsyncLoopWorker::evaluateJob(job, matcher, matcher);
+  ASSERT_TRUE(res.found);
+  EXPECT_EQ(res.edge.from_id, 10);
+  ASSERT_EQ(res.extra_edges.size(), 1u);
+  EXPECT_EQ(res.extra_edges.front().from_id, 30);
+  EXPECT_EQ(res.extra_edges.front().to_id, 500);
+  EXPECT_NEAR(res.extra_edges.front().information(0, 0), 0.5 * res.edge.information(0, 0), 1e-6);
+
+  job.max_loop_edges_per_job = 1;
+  const auto single = AsyncLoopWorker::evaluateJob(job, matcher, matcher);
+  ASSERT_TRUE(single.found);
+  EXPECT_TRUE(single.extra_edges.empty());
+}
