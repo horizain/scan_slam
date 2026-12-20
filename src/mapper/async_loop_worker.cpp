@@ -150,6 +150,125 @@ double scanObservabilityRatio(const Scan & scan)
   return lmin / lmax;
 }
 
+struct LocalAcceptedHit
+{
+  double quality{0.0};
+  int submap_id{-1};
+  Pose2 delta_in_kf{};
+  PoseEdge2D edge{};
+  double score{0.0};
+  double visibility{0.0};
+};
+
+void buildPendingSubmapField(
+  const PendingSubmapBuild & pb,
+  std::vector<LoopCandidateSnapshot> * resolved_candidates,
+  LoopWorkerResult * res)
+{
+  if (!pb.grid || pb.grid->empty()) {
+    return;
+  }
+  std::shared_ptr<const SubmapGrid> src_grid = pb.grid;
+  if (pb.compress_on_build) {
+    auto comp = pb.grid->createCompressedCopy();
+    BuiltSubmapFreezeData fd;
+    fd.submap_id = pb.submap_id;
+    fd.compressed_grid = comp;
+    fd.bev_descriptor = comp->computeBevDescriptor(comp->centerWorld());
+    fd.has_bev_descriptor = true;
+    if (pb.build_bev_features) {
+      fd.bev_keypoints = BevFeatureIndex(pb.bev_cfg).extract(*comp, pb.submap_id);
+    }
+    res->built_freezes.push_back(std::move(fd));
+    src_grid = std::move(comp);
+  }
+  auto occ = std::make_shared<OccupancyGrid>(
+    (pb.target_res > 0.0) ?
+        src_grid->toOccupancyGridForLoop(pb.target_res) :
+        src_grid->toOccupancyGrid());
+  auto field = std::make_shared<MapField>();
+  if (field->build(occ, pb.sigma_m, 65, 25, 5, true, 0u, false)) {
+    if (!src_grid->quantizedTsdfData().empty()) {
+      field->applySubpixelTsdf(
+        src_grid->quantizedTsdfData(),
+        src_grid->width(),
+        src_grid->height(),
+        src_grid->resolution(),
+        src_grid->tsdfTruncM());
+    }
+    for (auto & cand : *resolved_candidates) {
+      if (cand.submap_id == pb.submap_id && (!cand.field || !cand.field->valid())) {
+        cand.field = field;
+      }
+    }
+    res->built_fields.emplace_back(pb.submap_id, std::move(field));
+    if (pb.build_intensity_features) {
+      auto feats = IntensityLoopIndex::extract(
+        pb.submap_id, *src_grid, pb.intensity_loop_cfg);
+      if (!feats.keypoints.empty()) {
+        res->built_intensity_features.push_back(std::move(feats));
+      }
+    }
+  }
+}
+
+void selectLocalLoopEdges(
+  const LoopJob & job,
+  std::vector<LocalAcceptedHit> * local_hits,
+  LoopWorkerResult * res)
+{
+  if (local_hits->empty()) {
+    return;
+  }
+  std::stable_sort(
+    local_hits->begin(), local_hits->end(),
+    [](const LocalAcceptedHit & a, const LocalAcceptedHit & b) {
+      if (a.quality != b.quality) {
+        return a.quality > b.quality;
+      }
+      return a.score > b.score;
+    });
+  const auto & best = local_hits->front();
+  res->found = true;
+  res->used_global_fallback = false;
+  res->matched_submap_id = best.submap_id;
+  res->edge = best.edge;
+  res->score = best.score;
+  res->visibility = best.visibility;
+
+  const int max_edges = std::max(1, job.max_loop_edges_per_job);
+  if (max_edges <= 1 || local_hits->size() <= 1u) {
+    return;
+  }
+  std::vector<int> used_from_ids;
+  used_from_ids.reserve(static_cast<std::size_t>(max_edges));
+  used_from_ids.push_back(best.edge.from_id);
+  const double tight_lin = std::min(job.pairwise_consistency_lin_m, 0.10);
+  const double tight_ang = std::min(job.pairwise_consistency_ang_rad, 0.04);
+  for (std::size_t k = 1u;
+    k < local_hits->size() &&
+    1 + static_cast<int>(res->extra_edges.size()) < max_edges;
+    ++k)
+  {
+    const auto & cand_hit = (*local_hits)[k];
+    if (std::find(used_from_ids.begin(), used_from_ids.end(), cand_hit.edge.from_id) !=
+      used_from_ids.end())
+    {
+      continue;
+    }
+    const Pose2 diff = best.delta_in_kf.inverse() * cand_hit.delta_in_kf;
+    if (cand_hit.score + 0.04 >= best.score &&
+      diff.trans().norm() <= tight_lin &&
+      std::abs(wrap_angle(diff.theta)) <= tight_ang)
+    {
+      PoseEdge2D ex = cand_hit.edge;
+      ex.information *= 0.5;
+      res->extra_edges.push_back(std::move(ex));
+      used_from_ids.push_back(cand_hit.edge.from_id);
+    }
+  }
+}
+
 }  // namespace
 
 bool AsyncLoopWorker::isWellConditionedCov(const Cov3 & cov, double max_eig)
@@ -340,51 +459,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
   // Pass 0: 后台异步完成冻结子图压缩、BEV 特征提取与 MapField 构建（严格只读消费原图，零数据竞争）
   std::vector<LoopCandidateSnapshot> resolved_candidates = job.candidates;
   auto build_field = [&](const PendingSubmapBuild & pb) {
-      if (!pb.grid || pb.grid->empty()) {
-        return;
-      }
-      std::shared_ptr<const SubmapGrid> src_grid = pb.grid;
-      if (pb.compress_on_build) {
-        auto comp = pb.grid->createCompressedCopy();
-        BuiltSubmapFreezeData fd;
-        fd.submap_id = pb.submap_id;
-        fd.compressed_grid = comp;
-        fd.bev_descriptor = comp->computeBevDescriptor(comp->centerWorld());
-        fd.has_bev_descriptor = true;
-        if (pb.build_bev_features) {
-          fd.bev_keypoints = BevFeatureIndex(pb.bev_cfg).extract(*comp, pb.submap_id);
-        }
-        res.built_freezes.push_back(std::move(fd));
-        src_grid = std::move(comp);
-      }
-      auto occ = std::make_shared<OccupancyGrid>(
-        (pb.target_res > 0.0) ?
-            src_grid->toOccupancyGridForLoop(pb.target_res) :
-            src_grid->toOccupancyGrid());
-      auto field = std::make_shared<MapField>();
-      if (field->build(occ, pb.sigma_m, 65, 25, 5, true, 0u, false)) {
-        if (!src_grid->quantizedTsdfData().empty()) {
-          field->applySubpixelTsdf(
-            src_grid->quantizedTsdfData(),
-            src_grid->width(),
-            src_grid->height(),
-            src_grid->resolution(),
-            src_grid->tsdfTruncM());
-        }
-        for (auto & cand : resolved_candidates) {
-          if (cand.submap_id == pb.submap_id && (!cand.field || !cand.field->valid())) {
-            cand.field = field;
-          }
-        }
-        res.built_fields.emplace_back(pb.submap_id, std::move(field));
-        if (pb.build_intensity_features) {
-          auto feats = IntensityLoopIndex::extract(
-            pb.submap_id, *src_grid, pb.intensity_loop_cfg);
-          if (!feats.keypoints.empty()) {
-            res.built_intensity_features.push_back(std::move(feats));
-          }
-        }
-      }
+      buildPendingSubmapField(pb, &resolved_candidates, &res);
     };
   // Plain cache misses are demand-loaded. A candidate beyond the local
   // evaluation budget may still be needed for the global pass. Freeze and
@@ -416,15 +491,6 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
   // Pass 1: 局部宽窗多候选择优（粗搜用 coarse_scan 捕获，命中后在全量 job.scan 上精修）
   std::vector<int> local_evaluated_ids;
   if (local_obs_ok) {
-    struct LocalAcceptedHit
-    {
-      double quality{0.0};
-      int submap_id{-1};
-      Pose2 delta_in_kf{};
-      PoseEdge2D edge{};
-      double score{0.0};
-      double visibility{0.0};
-    };
     const int max_eval = std::max(1, job.max_local_candidates_eval);
     int evaluated = 0;
     std::vector<LocalAcceptedHit> local_hits;
@@ -487,54 +553,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       }
       res.found = false;
     }
-    if (!local_hits.empty()) {
-      std::stable_sort(
-        local_hits.begin(), local_hits.end(),
-        [](const LocalAcceptedHit & a, const LocalAcceptedHit & b) {
-          if (a.quality != b.quality) {
-            return a.quality > b.quality;
-          }
-          return a.score > b.score;
-        });
-      const auto & best = local_hits.front();
-      res.found = true;
-      res.used_global_fallback = false;
-      res.matched_submap_id = best.submap_id;
-      res.edge = best.edge;
-      res.score = best.score;
-      res.visibility = best.visibility;
-
-      const int max_edges = std::max(1, job.max_loop_edges_per_job);
-      if (max_edges > 1 && local_hits.size() > 1u) {
-        std::vector<int> used_from_ids;
-        used_from_ids.reserve(static_cast<std::size_t>(max_edges));
-        used_from_ids.push_back(best.edge.from_id);
-        for (std::size_t k = 1u;
-          k < local_hits.size() &&
-          1 + static_cast<int>(res.extra_edges.size()) < max_edges;
-          ++k)
-        {
-          const auto & cand_hit = local_hits[k];
-          if (std::find(used_from_ids.begin(), used_from_ids.end(), cand_hit.edge.from_id) !=
-            used_from_ids.end())
-          {
-            continue;
-          }
-          const Pose2 diff = best.delta_in_kf.inverse() * cand_hit.delta_in_kf;
-          const double tight_lin = std::min(job.pairwise_consistency_lin_m, 0.10);
-          const double tight_ang = std::min(job.pairwise_consistency_ang_rad, 0.04);
-          if (cand_hit.score + 0.04 >= best.score &&
-            diff.trans().norm() <= tight_lin &&
-            std::abs(wrap_angle(diff.theta)) <= tight_ang)
-          {
-            PoseEdge2D ex = cand_hit.edge;
-            ex.information *= 0.5;
-            res.extra_edges.push_back(std::move(ex));
-            used_from_ids.push_back(cand_hit.edge.from_id);
-          }
-        }
-      }
-    }
+    selectLocalLoopEdges(job, &local_hits, &res);
   }
 
   // 旁路统计：在几何退化门控前记录反射纹理回环初值候选数与被退化门控拦截数
