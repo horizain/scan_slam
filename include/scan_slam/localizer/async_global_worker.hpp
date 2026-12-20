@@ -85,8 +85,12 @@ class AsyncGlobalWorker {
                        std::shared_ptr<const SubmapAtlas> atlas = nullptr,
                        std::shared_ptr<const detail::ColdQuery> cold = nullptr);
 
-  // 实时线程调用：非阻塞拉取最新完成的重定位结果
+  // 实时线程调用：非阻塞拉取最新完成的重定位结果（兼容任意类型）
   bool poll_result(GlobalWorkerResult& out);
+
+  // 按任务类型分通道拉取，避免单帧搜索与多视角冷启动互相消费丢结果
+  bool poll_normal_result(GlobalWorkerResult& out);
+  bool poll_cold_result(GlobalWorkerResult& out);
 
   // 同步等待下一份结果（供测试或阻塞式恢复调用）
   bool wait_result(GlobalWorkerResult& out, int timeout_ms = 5000);
@@ -135,8 +139,11 @@ class AsyncGlobalWorker {
   bool has_pending_{false};
   bool running_{false};
   Job pending_job_{};
-  bool has_result_{false};
-  GlobalWorkerResult latest_result_{};
+  bool has_normal_result_{false};
+  GlobalWorkerResult latest_normal_result_{};
+  bool has_cold_result_{false};
+  GlobalWorkerResult latest_cold_result_{};
+  bool last_result_was_cold_{false};
   std::uint64_t next_id_{1};
   std::uint64_t epoch_{0};
   std::weak_ptr<const MapField> cached_bev_field_;

@@ -922,7 +922,7 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
   GlobalResult g;
   if (cfg_.global_async && global_worker_) {
     GlobalWorkerResult wres;
-    if (global_worker_->poll_result(wres) && !wres.cold_view) {
+    if (global_worker_->poll_normal_result(wres)) {
       global_timeout_streak_ =
           detail::timeout_streak_after_result(global_timeout_streak_, wres.result);
       if (wres.result.valid) {

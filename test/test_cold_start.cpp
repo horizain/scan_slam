@@ -915,5 +915,32 @@ TEST_F(ColdStartTest, IndependentSearchesMustAgreeAcrossTranslationAndReset) {
   EXPECT_EQ(observe(0).phase, ColdStartStep::kCollecting);
 }
 
+
+TEST_F(ColdStartTest, TypedResultChannelsDoNotDropCrossModeCompletions) {
+  AsyncGlobalWorker worker;
+  GlobalWorkerResult out;
+
+  // 1. Normal single-frame search result must survive cold-channel polls.
+  const auto normal_id = worker.submit(1.0, field, *query.views.front().scan);
+  ASSERT_NE(normal_id, 0u);
+  ASSERT_TRUE(idle(worker));
+  EXPECT_FALSE(worker.poll_cold_result(out));
+  ASSERT_TRUE(worker.poll_normal_result(out));
+  EXPECT_EQ(out.request_id, normal_id);
+  EXPECT_FALSE(out.cold_view);
+  EXPECT_FALSE(worker.poll_normal_result(out));
+
+  // 2. Cold multi-view result must survive normal-channel polls.
+  auto snapshot = std::make_shared<const ColdQuery>(query);
+  const auto cold_id = worker.submit(2.0, field, {}, 0.0, {}, snapshot);
+  ASSERT_NE(cold_id, 0u);
+  ASSERT_TRUE(idle(worker));
+  EXPECT_FALSE(worker.poll_normal_result(out));
+  ASSERT_TRUE(worker.poll_cold_result(out));
+  EXPECT_EQ(out.request_id, cold_id);
+  EXPECT_EQ(out.cold_view, query.views.back().scan);
+  EXPECT_FALSE(worker.poll_cold_result(out));
+}
+
 }  // namespace
 }  // namespace sloc::detail
