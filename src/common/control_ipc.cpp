@@ -15,6 +15,7 @@
 #include "scan_slam/common/control_ipc.hpp"
 
 #ifdef __unix__
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -22,8 +23,10 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -229,36 +232,64 @@ void ControlIpcServer::stop() {
 void ControlIpcServer::serve_loop() {
 #ifdef __unix__
   const ScopedThreadName scoped_name("sloc_ipc");
+  constexpr int kPollSliceMs = 50;
+  constexpr std::size_t kMaxReqBytes = 65536u;
   while (!stop_requested_.load(std::memory_order_acquire)) {
     pollfd pfd{};
     pfd.fd = listen_fd_;
     pfd.events = POLLIN;
-    const int pr = ::poll(&pfd, 1, 100);
+    const int pr = ::poll(&pfd, 1, kPollSliceMs);
     if (pr <= 0 || (pfd.revents & POLLIN) == 0) {
       continue;
     }
-#if defined(__linux__) && defined(SOCK_CLOEXEC)
-    const int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+    const int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
 #else
     const int cfd = ::accept(listen_fd_, nullptr, nullptr);
+    if (cfd >= 0) {
+      const int flags = ::fcntl(cfd, F_GETFL, 0);
+      if (flags >= 0) {
+        (void)::fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+      }
+    }
 #endif
     if (cfd < 0) {
       continue;
     }
-    timeval tv{};
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
-    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
+    const int timeout_ms = io_timeout_ms_.load(std::memory_order_acquire);
+    const auto read_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     std::string req;
     req.reserve(512u);
     char buf[1024];
-    constexpr std::size_t kMaxReqBytes = 65536u;
-    while (req.size() < kMaxReqBytes && !stop_requested_.load(std::memory_order_acquire)) {
+    bool got_newline = false;
+    bool timed_out = false;
+    bool too_large = false;
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= read_deadline) {
+        timed_out = true;
+        break;
+      }
+      const int rem_ms = static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(read_deadline - now).count());
+      pollfd cpfd{};
+      cpfd.fd = cfd;
+      cpfd.events = POLLIN;
+      const int cr = ::poll(&cpfd, 1, std::max(1, std::min(kPollSliceMs, rem_ms)));
+      if (cr < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (cr == 0) {
+        continue;
+      }
       const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
       if (n < 0) {
-        if (errno == EINTR) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
           continue;
         }
         break;
@@ -270,12 +301,26 @@ void ControlIpcServer::serve_loop() {
       const std::size_t nl = req.find('\n');
       if (nl != std::string::npos) {
         req.resize(nl);
+        got_newline = true;
+        break;
+      }
+      if (req.size() > kMaxReqBytes) {
+        too_large = true;
         break;
       }
     }
 
+    if (stop_requested_.load(std::memory_order_acquire)) {
+      ::close(cfd);
+      break;
+    }
+
     std::string resp = "{\"ok\":false,\"error\":\"empty request\"}";
-    if (!req.empty() && handler_) {
+    if (too_large) {
+      resp = "{\"ok\":false,\"error\":\"request too large\"}";
+    } else if (timed_out && !got_newline) {
+      resp = "{\"ok\":false,\"error\":\"request timeout\"}";
+    } else if (!req.empty() && handler_) {
       try {
         resp = handler_(req);
       } catch (const std::exception& ex) {
@@ -286,11 +331,33 @@ void ControlIpcServer::serve_loop() {
       }
     }
     resp.push_back('\n');
+
+    const auto write_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     std::size_t sent = 0u;
     while (sent < resp.size() && !stop_requested_.load(std::memory_order_acquire)) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= write_deadline) {
+        break;
+      }
+      const int rem_ms = static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(write_deadline - now).count());
+      pollfd cpfd{};
+      cpfd.fd = cfd;
+      cpfd.events = POLLOUT;
+      const int cr = ::poll(&cpfd, 1, std::max(1, std::min(kPollSliceMs, rem_ms)));
+      if (cr < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (cr == 0) {
+        continue;
+      }
       const ssize_t n = ::send(cfd, resp.data() + sent, resp.size() - sent, MSG_NOSIGNAL);
       if (n < 0) {
-        if (errno == EINTR) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
           continue;
         }
         break;

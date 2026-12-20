@@ -21,7 +21,10 @@
 #include <unistd.h>
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -405,5 +408,139 @@ TEST(ControlIpcTest, SwitchMapCommandValidatesPath)
   pipe.stop_control_ipc();
   ::unlink(sock.c_str());
 }
+
+
+#ifdef __unix__
+TEST(ControlIpcTest, TotalDeadlinePreventsSlowLorisStarvation)
+{
+  const std::string sock = "/tmp/test_ipc_slowloris.sock";
+  ::unlink(sock.c_str());
+
+  std::atomic<int> handler_calls{0};
+  sloc::ControlIpcServer srv;
+  srv.set_io_timeout_ms(200);
+  std::string err;
+  ASSERT_TRUE(srv.start(sock, [&](const std::string & req) {
+    handler_calls.fetch_add(1, std::memory_order_relaxed);
+    return std::string(R"({"ok":true,"echo":")") + sloc::json_escape(req) + R"("})";
+  }, err)) << err;
+
+  // Slow client drips 1 byte every 40 ms without sending '\n'; total deadline must evict it.
+  const int slow_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  ASSERT_GE(slow_fd, 0);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1u);
+  ASSERT_EQ(::connect(slow_fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0);
+
+  std::thread dripper([slow_fd]() {
+    const char ch = '{';
+    for (int i = 0; i < 12; ++i) {
+      if (::send(slow_fd, &ch, 1, MSG_NOSIGNAL) <= 0) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+  });
+
+  // Next legitimate client should succeed promptly once the 200 ms total deadline fires.
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string resp = send_uds_line(sock, R"({"cmd":"ping"})");
+  const auto elapsed_ms =
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  dripper.join();
+  ::close(slow_fd);
+
+  EXPECT_NE(resp.find(R"("ok":true)"), std::string::npos) << resp;
+  EXPECT_LT(elapsed_ms, 1500);
+  EXPECT_EQ(handler_calls.load(std::memory_order_relaxed), 1);
+
+  srv.stop();
+  ::unlink(sock.c_str());
+}
+
+TEST(ControlIpcTest, StopInterruptsStalledClientPromptly)
+{
+  const std::string sock = "/tmp/test_ipc_stop_fast.sock";
+  ::unlink(sock.c_str());
+
+  sloc::ControlIpcServer srv;
+  srv.set_io_timeout_ms(2000);
+  std::string err;
+  ASSERT_TRUE(srv.start(sock, [](const std::string &) {
+    return std::string(R"({"ok":true})");
+  }, err)) << err;
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1u);
+  ASSERT_EQ(::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  srv.stop();
+  const auto elapsed_ms =
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  ::close(fd);
+  ::unlink(sock.c_str());
+
+  EXPECT_LT(elapsed_ms, 500);
+}
+
+TEST(ControlIpcTest, OversizedRequestWithoutNewlineIsRejected)
+{
+  const std::string sock = "/tmp/test_ipc_oversized.sock";
+  ::unlink(sock.c_str());
+
+  std::atomic<int> handler_calls{0};
+  sloc::ControlIpcServer srv;
+  srv.set_io_timeout_ms(1000);
+  std::string err;
+  ASSERT_TRUE(srv.start(sock, [&](const std::string &) {
+    handler_calls.fetch_add(1, std::memory_order_relaxed);
+    return std::string(R"({"ok":true})");
+  }, err)) << err;
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1u);
+  ASSERT_EQ(::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0);
+
+  const std::string big(70000u, 'a');
+  std::size_t sent = 0u;
+  while (sent < big.size()) {
+    const ssize_t n = ::send(fd, big.data() + sent, big.size() - sent, MSG_NOSIGNAL);
+    if (n <= 0) {
+      break;
+    }
+    sent += static_cast<std::size_t>(n);
+  }
+  std::string resp;
+  char buf[512];
+  while (true) {
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) {
+      break;
+    }
+    resp.append(buf, static_cast<std::size_t>(n));
+    if (resp.find('\n') != std::string::npos) {
+      break;
+    }
+  }
+  ::close(fd);
+
+  EXPECT_EQ(handler_calls.load(std::memory_order_relaxed), 0);
+  EXPECT_NE(resp.find("request too large"), std::string::npos) << resp;
+
+  srv.stop();
+  ::unlink(sock.c_str());
+}
+#endif
 
 }  // namespace

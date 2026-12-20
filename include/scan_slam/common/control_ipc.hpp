@@ -51,6 +51,12 @@ public:
   bool start(const std::string & socket_path, HandlerFn handler, std::string & err);
   void stop();
 
+  void set_io_timeout_ms(int timeout_ms)
+  {
+    io_timeout_ms_.store(timeout_ms < 50 ? 50 : timeout_ms, std::memory_order_release);
+  }
+  int io_timeout_ms() const {return io_timeout_ms_.load(std::memory_order_acquire);}
+
   bool running() const {return running_.load(std::memory_order_acquire);}
   const std::string & socket_path() const {return socket_path_;}
 
@@ -60,6 +66,7 @@ private:
   std::string socket_path_;
   HandlerFn handler_;
   int listen_fd_{-1};
+  std::atomic<int> io_timeout_ms_{2000};
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
   std::thread server_thread_;
