@@ -103,6 +103,7 @@ private:
   void publishMap();
   void publishPoseAndStatus(const rclcpp::Time & stamp, const MapperUpdate & upd);
   void broadcastMapToOdom(const rclcpp::Time & stamp, const Pose2 & map_to_odom);
+  void resetResources();
   void onTfKeepalive();
   void onWatchdogTimer();
 
@@ -148,6 +149,7 @@ private:
   rclcpp::CallbackGroup::SharedPtr sensor_cb_group_;
   rclcpp::CallbackGroup::SharedPtr work_cb_group_;
   rclcpp::CallbackGroup::SharedPtr map_pub_cb_group_;
+  rclcpp::CallbackGroup::SharedPtr watchdog_cb_group_;
 
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

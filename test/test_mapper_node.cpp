@@ -285,4 +285,28 @@ TEST_F(MapperNodeTest, MultiThreadedPublishAndResetRaceSafe)
     lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
 }
 
+
+TEST_F(MapperNodeTest, DestroyWhileActiveCleansUpSafely)
+{
+  rclcpp::NodeOptions opts;
+  opts.parameter_overrides({
+    rclcpp::Parameter("autostart", false),
+    rclcpp::Parameter("tf_broadcast", false),
+    rclcpp::Parameter("map_publish_period_s", 0.2),
+    rclcpp::Parameter("enable_resource_governor", false),
+  });
+
+  auto mapper = std::make_shared<sloc::MapperNode>(opts);
+  ASSERT_EQ(
+    mapper->configure().id(),
+    lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(
+    mapper->activate().id(),
+    lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  // Destroy without explicit deactivate/cleanup: destructor must reset timers and pipeline cleanly.
+  mapper.reset();
+  SUCCEED();
+}
+
 }  // namespace

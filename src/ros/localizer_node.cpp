@@ -41,6 +41,7 @@
 #include "scan_slam/common/systemd_notify.hpp"
 #include "scan_slam/common/version.hpp"
 #include "scan_slam/ros/ros_diag_helper.hpp"
+#include "scan_slam/ros/ros_node_utils.hpp"
 #include "service_qos.hpp"
 
 namespace sloc {
@@ -95,10 +96,12 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& opts)
   }
 }
 
-LocalizerNode::~LocalizerNode() = default;
+LocalizerNode::~LocalizerNode() {
+  resetResources();
+}
 
 double LocalizerNode::quatToYaw(const geometry_msgs::msg::Quaternion& q) {
-  return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  return quat_to_yaw(q);
 }
 
 bool LocalizerNode::isValidMatcherName(const std::string& name) {
@@ -162,8 +165,7 @@ std::shared_ptr<LocalizerPipeline> LocalizerNode::getPipeline() const {
 }
 
 Pose2 LocalizerNode::odomToPose(const nav_msgs::msg::Odometry& m) const {
-  const auto& p = m.pose.pose.position;
-  return {p.x, p.y, quatToYaw(m.pose.pose.orientation)};
+  return odom_to_pose(m);
 }
 
 void LocalizerNode::resetResources() {
