@@ -73,11 +73,16 @@ class ConfigConsistencyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Parse declared parameter sets from LocalizerNode and MapperNode."""
-        cls.localizer_params = extract_declared_params(
-            REPO_ROOT / 'src/ros/localizer_node_params.cpp'
+        shared_params = extract_declared_params(
+            REPO_ROOT / 'include/scan_slam/ros/ros_node_utils.hpp'
         )
-        cls.mapper_params = extract_declared_params(
-            REPO_ROOT / 'src/ros/mapper_node.cpp'
+        cls.localizer_params = (
+            extract_declared_params(REPO_ROOT / 'src/ros/localizer_node_params.cpp')
+            | shared_params
+        )
+        cls.mapper_params = (
+            extract_declared_params(REPO_ROOT / 'src/ros/mapper_node.cpp')
+            | shared_params
         )
         cls.all_params = cls.localizer_params | cls.mapper_params
 

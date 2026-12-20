@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "scan_slam/ros/localizer_node.hpp"
+#include "scan_slam/ros/ros_node_utils.hpp"
 
 namespace sloc {
 namespace {
@@ -105,17 +106,18 @@ void LocalizerNode::declareParameters() {
   declare_parameter<double>("odom_jump_max_trans", core_cfg_.odom_jump_max_trans);
   declare_parameter<double>("odom_jump_max_rot", core_cfg_.odom_jump_max_rot);
   declare_parameter<bool>("blackbox_enabled", blackbox_enabled_);
-  declare_parameter<bool>("enable_resource_governor", enable_resource_governor_);
-  declare_parameter<bool>("governor_dry_run", governor_dry_run_);
-  declare_parameter<int>("governor_interval_ms", governor_interval_ms_);
-  declare_parameter<bool>("governor_only_current_process", governor_only_current_process_);
-  declare_parameter<bool>("enable_active_shedding", enable_active_shedding_);
-  declare_parameter<bool>("governor_enable_external_monitor", governor_enable_external_monitor_);
-  declare_parameter<bool>("governor_enable_core_audit", governor_enable_core_audit_);
-  declare_parameter<bool>("governor_require_exclusive_core", governor_require_exclusive_core_);
-  declare_parameter<std::vector<int64_t>>("governor_expected_exclusive_cpus",
-                                          std::vector<int64_t>{});
-  declare_parameter<double>("governor_core_stolen_warn_pct", governor_core_stolen_warn_pct_);
+  RosGovernorParams gov_defaults;
+  gov_defaults.enable_resource_governor = enable_resource_governor_;
+  gov_defaults.enable_active_shedding = enable_active_shedding_;
+  gov_defaults.dry_run = governor_dry_run_;
+  gov_defaults.interval_ms = governor_interval_ms_;
+  gov_defaults.only_current_process = governor_only_current_process_;
+  gov_defaults.enable_external_monitor = governor_enable_external_monitor_;
+  gov_defaults.enable_core_audit = governor_enable_core_audit_;
+  gov_defaults.require_exclusive_core = governor_require_exclusive_core_;
+  gov_defaults.expected_exclusive_cpus = governor_expected_exclusive_cpus_;
+  gov_defaults.core_stolen_warn_pct = governor_core_stolen_warn_pct_;
+  declare_governor_parameters(this, gov_defaults);
   declare_parameter<bool>("lock_memory", lock_memory_);
   declare_parameter<int>("rt_sched_fifo_priority", rt_sched_fifo_priority_);
   declare_parameter<std::string>("blackbox_output_dir", blackbox_output_dir_);
@@ -246,26 +248,22 @@ bool LocalizerNode::readAndValidateParameters() {
   const double global_retry_cooldown_s = get_parameter("global_retry_cooldown_s").as_double();
   const double global_retry_move_m = get_parameter("global_retry_move_m").as_double();
   const bool blackbox_enabled = get_parameter("blackbox_enabled").as_bool();
-  enable_resource_governor_ = get_parameter("enable_resource_governor").as_bool();
-  governor_dry_run_ = get_parameter("governor_dry_run").as_bool();
-  governor_interval_ms_ = static_cast<int>(get_parameter("governor_interval_ms").as_int());
-  governor_only_current_process_ = get_parameter("governor_only_current_process").as_bool();
-  enable_active_shedding_ = get_parameter("enable_active_shedding").as_bool();
-  governor_enable_external_monitor_ = get_parameter("governor_enable_external_monitor").as_bool();
-  governor_enable_core_audit_ = get_parameter("governor_enable_core_audit").as_bool();
-  governor_require_exclusive_core_ = get_parameter("governor_require_exclusive_core").as_bool();
-  const auto raw_excl_cpus = get_parameter("governor_expected_exclusive_cpus").as_integer_array();
-  governor_expected_exclusive_cpus_.clear();
-  governor_expected_exclusive_cpus_.reserve(raw_excl_cpus.size());
-  for (int64_t cpu : raw_excl_cpus) {
-    if (cpu < 0 || cpu > 1023) {
-      RCLCPP_ERROR(get_logger(), "governor_expected_exclusive_cpus entry %s out of [0, 1023]",
-                   std::to_string(cpu).c_str());
-      return false;
-    }
-    governor_expected_exclusive_cpus_.push_back(static_cast<int>(cpu));
+  RosGovernorParams gov_params;
+  std::string gov_err;
+  if (!read_governor_parameters(*this, &gov_params, &gov_err)) {
+    RCLCPP_ERROR(get_logger(), "%s", gov_err.c_str());
+    return false;
   }
-  governor_core_stolen_warn_pct_ = get_parameter("governor_core_stolen_warn_pct").as_double();
+  enable_resource_governor_ = gov_params.enable_resource_governor;
+  governor_dry_run_ = gov_params.dry_run;
+  governor_interval_ms_ = gov_params.interval_ms;
+  governor_only_current_process_ = gov_params.only_current_process;
+  enable_active_shedding_ = gov_params.enable_active_shedding;
+  governor_enable_external_monitor_ = gov_params.enable_external_monitor;
+  governor_enable_core_audit_ = gov_params.enable_core_audit;
+  governor_require_exclusive_core_ = gov_params.require_exclusive_core;
+  governor_expected_exclusive_cpus_ = std::move(gov_params.expected_exclusive_cpus);
+  governor_core_stolen_warn_pct_ = gov_params.core_stolen_warn_pct;
   lock_memory_ = get_parameter("lock_memory").as_bool();
   rt_sched_fifo_priority_ = static_cast<int>(get_parameter("rt_sched_fifo_priority").as_int());
   if (rt_sched_fifo_priority_ < 0 || rt_sched_fifo_priority_ > 80) {

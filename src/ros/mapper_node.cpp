@@ -33,7 +33,9 @@
 
 #include "Eigen/Geometry"
 #include "scan_slam/common/version.hpp"
+#include "scan_slam/common/systemd_notify.hpp"
 #include "scan_slam/ros/ros_diag_helper.hpp"
+#include "scan_slam/ros/ros_node_utils.hpp"
 #include "service_qos.hpp"
 
 namespace sloc {
@@ -51,6 +53,7 @@ MapperNode::MapperNode(const rclcpp::NodeOptions& opts)
   sensor_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   work_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   map_pub_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  watchdog_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   autostart_ = get_parameter("autostart").as_bool();
 
   if (autostart_) {
@@ -67,17 +70,16 @@ MapperNode::MapperNode(const rclcpp::NodeOptions& opts)
   }
 }
 
-MapperNode::~MapperNode() = default;
+MapperNode::~MapperNode() {
+  resetResources();
+}
 
 double MapperNode::quatToYaw(const geometry_msgs::msg::Quaternion& q) {
-  const double siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
-  const double cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
-  return std::atan2(siny_cosp, cosy_cosp);
+  return quat_to_yaw(q);
 }
 
 Pose2 MapperNode::odomToPose(const nav_msgs::msg::Odometry& msg) {
-  return Pose2(msg.pose.pose.position.x, msg.pose.pose.position.y,
-               quatToYaw(msg.pose.pose.orientation));
+  return odom_to_pose(msg);
 }
 
 void MapperNode::declareParameters() {
@@ -129,17 +131,7 @@ void MapperNode::declareParameters() {
   declare_parameter<int>("intensity_loop_max_candidates", 3);
   declare_parameter<std::string>("control_socket_path", "");
   declare_parameter<bool>("blackbox_enabled", false);
-  declare_parameter<bool>("enable_resource_governor", true);
-  declare_parameter<bool>("governor_dry_run", false);
-  declare_parameter<int>("governor_interval_ms", 1000);
-  declare_parameter<bool>("governor_only_current_process", true);
-  declare_parameter<bool>("enable_active_shedding", true);
-  declare_parameter<bool>("governor_enable_external_monitor", true);
-  declare_parameter<bool>("governor_enable_core_audit", true);
-  declare_parameter<bool>("governor_require_exclusive_core", false);
-  declare_parameter<std::vector<int64_t>>("governor_expected_exclusive_cpus",
-                                          std::vector<int64_t>{});
-  declare_parameter<double>("governor_core_stolen_warn_pct", 10.0);
+  declare_governor_parameters(this);
   declare_parameter<std::string>("blackbox_output_dir", "/tmp/scan_mapper_blackbox");
   declare_parameter<bool>("auto_record_enabled", true);
   declare_parameter<std::string>("auto_record_dir", "/tmp/scan_mapper_recordings");
@@ -252,21 +244,13 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const {
       static_cast<int>(get_parameter("intensity_loop_max_candidates").as_int());
   cfg.control_socket_path = get_parameter("control_socket_path").as_string();
   cfg.blackbox.enabled = get_parameter("blackbox_enabled").as_bool();
-  cfg.enable_resource_governor = get_parameter("enable_resource_governor").as_bool();
-  cfg.governor.dry_run = get_parameter("governor_dry_run").as_bool();
-  cfg.governor.interval_ms = static_cast<int>(get_parameter("governor_interval_ms").as_int());
-  cfg.governor.only_current_process = get_parameter("governor_only_current_process").as_bool();
-  cfg.enable_active_shedding = get_parameter("enable_active_shedding").as_bool();
-  cfg.governor.enable_external_monitor =
-      get_parameter("governor_enable_external_monitor").as_bool();
-  cfg.governor.enable_core_audit = get_parameter("governor_enable_core_audit").as_bool();
-  cfg.governor.require_exclusive_core = get_parameter("governor_require_exclusive_core").as_bool();
-  for (int64_t cpu : get_parameter("governor_expected_exclusive_cpus").as_integer_array()) {
-    if (cpu >= 0 && cpu <= 1023) {
-      cfg.governor.expected_exclusive_cpus.push_back(static_cast<int>(cpu));
-    }
+  RosGovernorParams gov_params;
+  std::string gov_err;
+  if (!read_governor_parameters(*this, &gov_params, &gov_err)) {
+    RCLCPP_WARN(get_logger(), "invalid governor parameter ignored: %s", gov_err.c_str());
   }
-  cfg.governor.core_stolen_warn_pct = get_parameter("governor_core_stolen_warn_pct").as_double();
+  apply_governor_params(
+      gov_params, &cfg.enable_resource_governor, &cfg.enable_active_shedding, &cfg.governor);
   cfg.blackbox.output_dir = get_parameter("blackbox_output_dir").as_string();
   cfg.blackbox.role = "mapper";
   cfg.auto_record.enabled = get_parameter("auto_record_enabled").as_bool();
@@ -412,8 +396,8 @@ MapperNode::CallbackReturn MapperNode::on_configure(const rclcpp_lifecycle::Stat
       "odom", rclcpp::SensorDataQoS(), std::bind(&MapperNode::onOdom, this, std::placeholders::_1),
       sensor_sub_opts);
   imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
-      "imu", rclcpp::SensorDataQoS(), std::bind(&MapperNode::onImu, this, std::placeholders::_1),
-      sensor_sub_opts);
+      "imu", rclcpp::SensorDataQoS().keep_last(50),
+      std::bind(&MapperNode::onImu, this, std::placeholders::_1), sensor_sub_opts);
   save_path_sub_ = create_subscription<std_msgs::msg::String>(
       "mapper/save_map_path", rclcpp::QoS(1),
       std::bind(&MapperNode::onSaveMapPath, this, std::placeholders::_1), work_sub_opts);
@@ -480,7 +464,7 @@ MapperNode::CallbackReturn MapperNode::on_activate(const rclcpp_lifecycle::State
   }
 
   watchdog_timer_ = create_wall_timer(
-      std::chrono::seconds(1), std::bind(&MapperNode::onWatchdogTimer, this), work_cb_group_);
+      std::chrono::seconds(1), std::bind(&MapperNode::onWatchdogTimer, this), watchdog_cb_group_);
 
 #ifdef SLOC_HAS_BOND
   if (enable_bond_ && opt_deps_) {
@@ -491,6 +475,7 @@ MapperNode::CallbackReturn MapperNode::on_activate(const rclcpp_lifecycle::State
   }
 #endif
 
+  (void)sd_notify_ready();
   RCLCPP_INFO(get_logger(), "scan_mapper activated");
   return CallbackReturn::SUCCESS;
 }
@@ -538,7 +523,7 @@ MapperNode::CallbackReturn MapperNode::on_deactivate(const rclcpp_lifecycle::Sta
   return CallbackReturn::SUCCESS;
 }
 
-MapperNode::CallbackReturn MapperNode::on_cleanup(const rclcpp_lifecycle::State&) {
+void MapperNode::resetResources() {
   active_.store(false, std::memory_order_release);
 #ifdef SLOC_HAS_BOND
   if (opt_deps_ && opt_deps_->bond) {
@@ -546,9 +531,22 @@ MapperNode::CallbackReturn MapperNode::on_cleanup(const rclcpp_lifecycle::State&
     opt_deps_->bond.reset();
   }
 #endif
-  map_timer_.reset();
-  tf_timer_.reset();
-  watchdog_timer_.reset();
+  if (autostart_timer_) {
+    autostart_timer_->cancel();
+    autostart_timer_.reset();
+  }
+  if (map_timer_) {
+    map_timer_->cancel();
+    map_timer_.reset();
+  }
+  if (tf_timer_) {
+    tf_timer_->cancel();
+    tf_timer_.reset();
+  }
+  if (watchdog_timer_) {
+    watchdog_timer_->cancel();
+    watchdog_timer_.reset();
+  }
   scan_sub_.reset();
   secondary_scan_subs_.clear();
   {
@@ -582,11 +580,17 @@ MapperNode::CallbackReturn MapperNode::on_cleanup(const rclcpp_lifecycle::State&
     std::lock_guard<std::mutex> lk(tf_cache_mtx_);
     has_tf_cache_ = false;
   }
+}
+
+MapperNode::CallbackReturn MapperNode::on_cleanup(const rclcpp_lifecycle::State&) {
+  resetResources();
   return CallbackReturn::SUCCESS;
 }
 
-MapperNode::CallbackReturn MapperNode::on_shutdown(const rclcpp_lifecycle::State& state) {
-  return on_cleanup(state);
+MapperNode::CallbackReturn MapperNode::on_shutdown(const rclcpp_lifecycle::State&) {
+  (void)sd_notify_stopping();
+  resetResources();
+  return CallbackReturn::SUCCESS;
 }
 
 void MapperNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
@@ -1125,6 +1129,13 @@ void MapperNode::onTfKeepalive() {
 }
 
 void MapperNode::onWatchdogTimer() {
+  // 校验核心锁未死锁后向 systemd 喂狗（WatchdogSec）
+  {
+    std::lock_guard<std::mutex> lk(pipeline_mtx_);
+    (void)pipeline_;
+  }
+  (void)sd_notify_watchdog();
+
   if (!active_.load(std::memory_order_acquire) || scan_timeout_ <= 0.0) {
     return;
   }
