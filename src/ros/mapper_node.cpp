@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <utility>
@@ -53,6 +54,7 @@ MapperNode::MapperNode(const rclcpp::NodeOptions& opts)
   sensor_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   work_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   map_pub_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  tf_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   watchdog_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   autostart_ = get_parameter("autostart").as_bool();
 
@@ -189,40 +191,89 @@ void MapperNode::declareParameters() {
   declare_parameter<int>("loop_worker_nice", 10);
 }
 
-void MapperNode::readParameters() {
-  map_frame_ = get_parameter("map_frame").as_string();
-  odom_frame_ = get_parameter("odom_frame").as_string();
-  base_frame_ = get_parameter("base_frame").as_string();
-  laser_x_ = get_parameter("laser_x").as_double();
-  laser_y_ = get_parameter("laser_y").as_double();
-  laser_theta_ = get_parameter("laser_theta").as_double();
+bool MapperNode::readParameters() {
+  const std::string map_frame = get_parameter("map_frame").as_string();
+  const std::string odom_frame = get_parameter("odom_frame").as_string();
+  const std::string base_frame = get_parameter("base_frame").as_string();
+  if (map_frame.empty() || odom_frame.empty() || base_frame.empty()) {
+    RCLCPP_ERROR(get_logger(),
+                 "frame parameters (map_frame/odom_frame/base_frame) must be non-empty");
+    return false;
+  }
+  const double laser_x = get_parameter("laser_x").as_double();
+  const double laser_y = get_parameter("laser_y").as_double();
+  const double laser_theta = get_parameter("laser_theta").as_double();
+  const double transform_tolerance = get_parameter("transform_tolerance").as_double();
+  const double tf_publish_rate = get_parameter("tf_publish_rate").as_double();
+  const double tf_lookup_timeout = get_parameter("tf_lookup_timeout").as_double();
+  const double map_publish_period_s = get_parameter("map_publish_period_s").as_double();
+  const double scan_timeout = get_parameter("scan_timeout").as_double();
+  const double multi_scan_sync_window_s = get_parameter("multi_scan_sync_window_s").as_double();
+  if (!std::isfinite(laser_x) || !std::isfinite(laser_y) || !std::isfinite(laser_theta) ||
+      !std::isfinite(transform_tolerance) || transform_tolerance < 0.0 ||
+      !std::isfinite(tf_publish_rate) || tf_publish_rate < 0.0 ||
+      !std::isfinite(tf_lookup_timeout) || tf_lookup_timeout < 0.0 ||
+      !std::isfinite(map_publish_period_s) || map_publish_period_s <= 0.0 ||
+      !std::isfinite(scan_timeout) || scan_timeout < 0.0 ||
+      !std::isfinite(multi_scan_sync_window_s) || multi_scan_sync_window_s <= 0.0) {
+    RCLCPP_ERROR(get_logger(),
+                 "invalid non-finite or out-of-range node timing/extrinsic parameter");
+    return false;
+  }
+
+  MapperPipelineConfig next_pipe_cfg;
+  if (!buildPipelineConfig(next_pipe_cfg)) {
+    return false;
+  }
+
+  map_frame_ = map_frame;
+  odom_frame_ = odom_frame;
+  base_frame_ = base_frame;
+  laser_x_ = laser_x;
+  laser_y_ = laser_y;
+  laser_theta_ = laser_theta;
   tf_broadcast_ = get_parameter("tf_broadcast").as_bool();
-  transform_tolerance_ = std::max(0.0, get_parameter("transform_tolerance").as_double());
-  tf_publish_rate_ = std::max(0.0, get_parameter("tf_publish_rate").as_double());
-  tf_lookup_timeout_ = std::max(0.0, get_parameter("tf_lookup_timeout").as_double());
+  transform_tolerance_ = transform_tolerance;
+  tf_publish_rate_ = tf_publish_rate;
+  tf_lookup_timeout_ = tf_lookup_timeout;
   enable_bond_ = get_parameter("enable_bond").as_bool();
-  map_publish_period_s_ = std::max(0.2, get_parameter("map_publish_period_s").as_double());
-  scan_timeout_ = get_parameter("scan_timeout").as_double();
+  map_publish_period_s_ = std::max(0.2, map_publish_period_s);
+  scan_timeout_ = scan_timeout;
   save_map_path_ = get_parameter("save_map_path").as_string();
   save_session_path_ = get_parameter("save_session_path").as_string();
   load_session_path_ = get_parameter("load_session_path").as_string();
   min_scan_points_ = std::max(5, static_cast<int>(get_parameter("min_scan_points").as_int()));
   scan_topics_ = get_parameter("scan_topics").as_string_array();
-  multi_scan_sync_window_s_ = std::max(0.01, get_parameter("multi_scan_sync_window_s").as_double());
-  pipe_cfg_ = buildPipelineConfig();
+  multi_scan_sync_window_s_ = std::max(0.01, multi_scan_sync_window_s);
+  pipe_cfg_ = std::move(next_pipe_cfg);
+  return true;
 }
 
-MapperPipelineConfig MapperNode::buildPipelineConfig() const {
+bool MapperNode::buildPipelineConfig(MapperPipelineConfig& out) const {
   MapperPipelineConfig cfg;
-  cfg.core.submap.resolution = std::max(0.01, get_parameter("resolution").as_double());
-  cfg.core.submap.hit_prob = get_parameter("hit_prob").as_double();
-  cfg.core.submap.miss_prob = get_parameter("miss_prob").as_double();
+  const double res = get_parameter("resolution").as_double();
+  const double hit_prob = get_parameter("hit_prob").as_double();
+  const double miss_prob = get_parameter("miss_prob").as_double();
+  const int submap_num_scans = static_cast<int>(get_parameter("submap_num_scans").as_int());
+  const int scan_subsample = static_cast<int>(get_parameter("scan_subsample").as_int());
+  if (!std::isfinite(res) || res < 0.01 || !std::isfinite(hit_prob) || !std::isfinite(miss_prob) ||
+      !(miss_prob > 0.0 && miss_prob < hit_prob && hit_prob < 1.0) || submap_num_scans < 1 ||
+      scan_subsample < 1) {
+    RCLCPP_ERROR(get_logger(),
+                 "invalid mapper core parameter (res=%.4f, hit=%.3f, miss=%.3f, submap_scans=%d, "
+                 "subsample=%d)",
+                 res, hit_prob, miss_prob, submap_num_scans, scan_subsample);
+    return false;
+  }
+  cfg.core.submap.resolution = res;
+  cfg.core.submap.hit_prob = hit_prob;
+  cfg.core.submap.miss_prob = miss_prob;
   cfg.core.submap.max_ray_range = get_parameter("max_ray_range").as_double();
   cfg.core.submap.max_free_ray_range = get_parameter("max_free_ray_range").as_double();
-  cfg.core.submap_num_scans = static_cast<int>(get_parameter("submap_num_scans").as_int());
+  cfg.core.submap_num_scans = submap_num_scans;
   cfg.core.keyframe_dist_m = get_parameter("keyframe_dist_m").as_double();
   cfg.core.keyframe_ang_rad = get_parameter("keyframe_ang_rad").as_double();
-  cfg.core.scan_subsample = static_cast<int>(get_parameter("scan_subsample").as_int());
+  cfg.core.scan_subsample = scan_subsample;
 
   cfg.core.scan_filter.self_crop_radius = get_parameter("self_crop_radius").as_double();
   cfg.core.scan_filter.range_max = get_parameter("range_max").as_double();
@@ -247,7 +298,8 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const {
   RosGovernorParams gov_params;
   std::string gov_err;
   if (!read_governor_parameters(*this, &gov_params, &gov_err)) {
-    RCLCPP_WARN(get_logger(), "invalid governor parameter ignored: %s", gov_err.c_str());
+    RCLCPP_ERROR(get_logger(), "%s", gov_err.c_str());
+    return false;
   }
   apply_governor_params(
       gov_params, &cfg.enable_resource_governor, &cfg.enable_active_shedding, &cfg.governor);
@@ -320,14 +372,22 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const {
   const auto aff = get_parameter("loop_worker_cpu_affinity").as_integer_array();
   cfg.loop_worker.cpu_affinity.clear();
   for (int64_t cpu : aff) {
+    if (cpu < 0 || cpu > 1023) {
+      RCLCPP_ERROR(get_logger(), "loop_worker_cpu_affinity entry (%" PRId64 ") out of [0, 1023]",
+                   cpu);
+      return false;
+    }
     cfg.loop_worker.cpu_affinity.push_back(static_cast<int>(cpu));
   }
   cfg.loop_worker.nice_value = static_cast<int>(get_parameter("loop_worker_nice").as_int());
-  return cfg;
+  out = std::move(cfg);
+  return true;
 }
 
 MapperNode::CallbackReturn MapperNode::on_configure(const rclcpp_lifecycle::State&) {
-  readParameters();
+  if (!readParameters()) {
+    return CallbackReturn::FAILURE;
+  }
 
   auto next_pipe = std::make_shared<MapperPipeline>(pipe_cfg_);
   if (!load_session_path_.empty()) {
@@ -352,18 +412,28 @@ MapperNode::CallbackReturn MapperNode::on_configure(const rclcpp_lifecycle::Stat
     last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
   }
 
-  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+  auto new_tf_buffer = std::make_shared<tf2_ros::Buffer>(get_clock());
   auto timer_iface = std::make_shared<tf2_ros::CreateTimerROS>(get_node_base_interface(),
                                                                get_node_timers_interface());
-  tf_buffer_->setCreateTimerInterface(timer_iface);
-  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
-  tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(shared_from_this());
+  new_tf_buffer->setCreateTimerInterface(timer_iface);
+  auto new_tf_listener = std::make_shared<tf2_ros::TransformListener>(*new_tf_buffer);
+  auto new_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(shared_from_this());
 
-  map_pub_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
+  auto new_map_pub = create_publisher<nav_msgs::msg::OccupancyGrid>(
       "map", rclcpp::QoS(1).transient_local().reliable());
-  pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("mapper/pose", rclcpp::QoS(10));
-  status_pub_ =
+  auto new_pose_pub =
+      create_publisher<geometry_msgs::msg::PoseStamped>("mapper/pose", rclcpp::QoS(10));
+  auto new_status_pub =
       create_publisher<diagnostic_msgs::msg::DiagnosticArray>("mapper/status", rclcpp::QoS(10));
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    tf_buffer_ = std::move(new_tf_buffer);
+    tf_listener_ = std::move(new_tf_listener);
+    tf_broadcaster_ = std::move(new_tf_broadcaster);
+    map_pub_ = std::move(new_map_pub);
+    pose_pub_ = std::move(new_pose_pub);
+    status_pub_ = std::move(new_status_pub);
+  }
 
   rclcpp::SubscriptionOptions sensor_sub_opts;
   sensor_sub_opts.callback_group = sensor_cb_group_;
@@ -460,7 +530,7 @@ MapperNode::CallbackReturn MapperNode::on_activate(const rclcpp_lifecycle::State
   if (tf_broadcast_ && tf_publish_rate_ > 0.0) {
     tf_timer_ = create_wall_timer(std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::duration<double>(1.0 / tf_publish_rate_)),
-                                  std::bind(&MapperNode::onTfKeepalive, this), work_cb_group_);
+                                  std::bind(&MapperNode::onTfKeepalive, this), tf_cb_group_);
   }
 
   watchdog_timer_ = create_wall_timer(
@@ -560,12 +630,28 @@ void MapperNode::resetResources() {
   save_session_srv_.reset();
   optimize_srv_.reset();
   reset_srv_.reset();
-  map_pub_.reset();
-  pose_pub_.reset();
-  status_pub_.reset();
-  tf_broadcaster_.reset();
-  tf_listener_.reset();
-  tf_buffer_.reset();
+  rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::OccupancyGrid>::SharedPtr old_map_pub;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr old_pose_pub;
+  rclcpp_lifecycle::LifecyclePublisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
+      old_status_pub;
+  std::shared_ptr<tf2_ros::TransformBroadcaster> old_tf_broadcaster;
+  std::shared_ptr<tf2_ros::TransformListener> old_tf_listener;
+  std::shared_ptr<tf2_ros::Buffer> old_tf_buffer;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    old_map_pub = std::move(map_pub_);
+    old_pose_pub = std::move(pose_pub_);
+    old_status_pub = std::move(status_pub_);
+    old_tf_broadcaster = std::move(tf_broadcaster_);
+    old_tf_listener = std::move(tf_listener_);
+    old_tf_buffer = std::move(tf_buffer_);
+  }
+  old_map_pub.reset();
+  old_pose_pub.reset();
+  old_status_pub.reset();
+  old_tf_broadcaster.reset();
+  old_tf_listener.reset();
+  old_tf_buffer.reset();
   {
     std::lock_guard<std::mutex> lk(pipeline_mtx_);
     pipeline_.reset();
@@ -605,13 +691,17 @@ void MapperNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
   if (!pipe) {
     return;
   }
-  const double stamp_s = rclcpp::Time(msg->header.stamp).seconds();
-  pipe->push_odom(stamp_s, odomToPose(*msg), msg->twist.twist.linear.x, msg->twist.twist.linear.y,
-                  msg->twist.twist.angular.z);
+  rclcpp::Time stamp(msg->header.stamp);
+  if (stamp.nanoseconds() == 0) {
+    stamp = now();
+  }
+  pipe->push_odom(stamp.seconds(), odomToPose(*msg), msg->twist.twist.linear.x,
+                  msg->twist.twist.linear.y, msg->twist.twist.angular.z);
 }
 
 void MapperNode::onImu(const sensor_msgs::msg::Imu::SharedPtr msg) {
-  if (!active_.load(std::memory_order_acquire) || !msg) {
+  if (!active_.load(std::memory_order_acquire) || !msg ||
+      !std::isfinite(msg->angular_velocity.z)) {
     return;
   }
   std::shared_ptr<MapperPipeline> pipe;
@@ -622,8 +712,11 @@ void MapperNode::onImu(const sensor_msgs::msg::Imu::SharedPtr msg) {
   if (!pipe) {
     return;
   }
-  const double stamp_s = rclcpp::Time(msg->header.stamp).seconds();
-  (void)pipe->push_imu_gyro(stamp_s, msg->angular_velocity.z);
+  rclcpp::Time stamp(msg->header.stamp);
+  if (stamp.nanoseconds() == 0) {
+    stamp = now();
+  }
+  (void)pipe->push_imu_gyro(stamp.seconds(), msg->angular_velocity.z);
 }
 
 bool MapperNode::parseLaserScan(const sensor_msgs::msg::LaserScan& msg, bool require_tf,
@@ -631,11 +724,16 @@ bool MapperNode::parseLaserScan(const sensor_msgs::msg::LaserScan& msg, bool req
   // 查询 TF2 3D 外参（base_frame -> scan.frame_id），单雷达无 TF 时回退 2D 安装参数
   Eigen::Isometry3d T_base_laser = Eigen::Isometry3d::Identity();
   bool have_tf_extrinsic = (msg.header.frame_id.empty() || msg.header.frame_id == base_frame_);
-  if (tf_buffer_ && !have_tf_extrinsic) {
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    tf_buffer = tf_buffer_;
+  }
+  if (tf_buffer && !have_tf_extrinsic) {
     try {
       const auto tf =
-          tf_buffer_->lookupTransform(base_frame_, msg.header.frame_id, tf2::TimePointZero,
-                                      tf2::durationFromSec(tf_lookup_timeout_));
+          tf_buffer->lookupTransform(base_frame_, msg.header.frame_id, tf2::TimePointZero,
+                                     tf2::durationFromSec(tf_lookup_timeout_));
       Eigen::Quaterniond q(tf.transform.rotation.w, tf.transform.rotation.x,
                            tf.transform.rotation.y, tf.transform.rotation.z);
       if (q.norm() > 1e-6) {
@@ -779,13 +877,18 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg) {
         }
       }
     }
+    std::shared_ptr<tf2_ros::Buffer> tf_buffer;
+    {
+      std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+      tf_buffer = tf_buffer_;
+    }
     Pose2 odom_primary{};
     bool has_primary_odom = false;
-    if (tf_buffer_ && !sec_copy.empty()) {
+    if (tf_buffer && !sec_copy.empty()) {
       try {
         const auto tf_p =
-            tf_buffer_->lookupTransform(odom_frame_, base_frame_, tf2::timeFromSec(stamp_s),
-                                        tf2::durationFromSec(tf_lookup_timeout_));
+            tf_buffer->lookupTransform(odom_frame_, base_frame_, tf2::timeFromSec(stamp_s),
+                                       tf2::durationFromSec(tf_lookup_timeout_));
         odom_primary = Pose2(tf_p.transform.translation.x, tf_p.transform.translation.y,
                              quatToYaw(tf_p.transform.rotation));
         has_primary_odom = true;
@@ -796,11 +899,11 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg) {
     for (const auto& sec : sec_copy) {
       Pose2 delta_p_to_s{};
       bool aligned_by_tf = false;
-      if (has_primary_odom && tf_buffer_ && std::abs(sec.stamp_s - stamp_s) > 1e-4) {
+      if (has_primary_odom && tf_buffer && std::abs(sec.stamp_s - stamp_s) > 1e-4) {
         try {
           const auto tf_s =
-              tf_buffer_->lookupTransform(odom_frame_, base_frame_, tf2::timeFromSec(sec.stamp_s),
-                                          tf2::durationFromSec(tf_lookup_timeout_));
+              tf_buffer->lookupTransform(odom_frame_, base_frame_, tf2::timeFromSec(sec.stamp_s),
+                                         tf2::durationFromSec(tf_lookup_timeout_));
           const Pose2 odom_sec(tf_s.transform.translation.x, tf_s.transform.translation.y,
                                quatToYaw(tf_s.transform.rotation));
           delta_p_to_s = odom_primary.inverse() * odom_sec;
@@ -829,11 +932,16 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg) {
   // 优先按扫描时间戳查 TF2 odom->base_link；失败则交由 MapperPipeline 内部缓冲插值
   MapperUpdate upd;
   bool used_tf_odom = false;
-  if (tf_buffer_) {
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer_odom;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    tf_buffer_odom = tf_buffer_;
+  }
+  if (tf_buffer_odom) {
     try {
       const auto tf =
-          tf_buffer_->lookupTransform(odom_frame_, base_frame_, tf2::timeFromSec(stamp_s),
-                                      tf2::durationFromSec(tf_lookup_timeout_));
+          tf_buffer_odom->lookupTransform(odom_frame_, base_frame_, tf2::timeFromSec(stamp_s),
+                                          tf2::durationFromSec(tf_lookup_timeout_));
       const Pose2 odom_at_scan(tf.transform.translation.x, tf.transform.translation.y,
                                quatToYaw(tf.transform.rotation));
       upd = pipe->process_scan_with_odom(stamp_s, scan, true, odom_at_scan, rel_times);
@@ -977,7 +1085,12 @@ void MapperNode::onResetSrv(const std::shared_ptr<std_srvs::srv::Trigger::Reques
 }
 
 void MapperNode::publishMap() {
-  if (!active_.load(std::memory_order_acquire) || !map_pub_ || !map_pub_->is_activated()) {
+  rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::OccupancyGrid>::SharedPtr map_pub;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    map_pub = map_pub_;
+  }
+  if (!active_.load(std::memory_order_acquire) || !map_pub || !map_pub->is_activated()) {
     return;
   }
   std::shared_ptr<MapperPipeline> pipe;
@@ -1010,7 +1123,11 @@ void MapperNode::publishMap() {
   msg.data = grid.cells;
 
   std::lock_guard<std::mutex> pub_lk(map_publish_mtx_);
-  if (!active_.load(std::memory_order_acquire) || !map_pub_ || !map_pub_->is_activated()) {
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    map_pub = map_pub_;
+  }
+  if (!active_.load(std::memory_order_acquire) || !map_pub || !map_pub->is_activated()) {
     return;
   }
   const std::uint64_t gen_now = map_generation_.load(std::memory_order_acquire);
@@ -1022,13 +1139,21 @@ void MapperNode::publishMap() {
       map_ver <= last_published_map_version_) {
     return;
   }
-  map_pub_->publish(msg);
+  map_pub->publish(msg);
   last_published_map_generation_ = gen_now;
   last_published_map_version_ = map_ver;
 }
 
 void MapperNode::publishPoseAndStatus(const rclcpp::Time& stamp, const MapperUpdate& upd) {
-  if (pose_pub_ && pose_pub_->is_activated()) {
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub;
+  rclcpp_lifecycle::LifecyclePublisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
+      status_pub;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    pose_pub = pose_pub_;
+    status_pub = status_pub_;
+  }
+  if (pose_pub && pose_pub->is_activated()) {
     geometry_msgs::msg::PoseStamped pmsg;
     pmsg.header.stamp = stamp;
     pmsg.header.frame_id = map_frame_;
@@ -1037,10 +1162,10 @@ void MapperNode::publishPoseAndStatus(const rclcpp::Time& stamp, const MapperUpd
     pmsg.pose.position.z = 0.0;
     pmsg.pose.orientation.z = std::sin(0.5 * upd.pose.theta);
     pmsg.pose.orientation.w = std::cos(0.5 * upd.pose.theta);
-    pose_pub_->publish(pmsg);
+    pose_pub->publish(pmsg);
   }
 
-  if (status_pub_ && status_pub_->is_activated()) {
+  if (status_pub && status_pub->is_activated()) {
     std::shared_ptr<MapperPipeline> pipe;
     {
       std::lock_guard<std::mutex> lk(pipeline_mtx_);
@@ -1093,12 +1218,17 @@ void MapperNode::publishPoseAndStatus(const rclcpp::Time& stamp, const MapperUpd
     }
 
     arr.status.push_back(std::move(st));
-    status_pub_->publish(arr);
+    status_pub->publish(arr);
   }
 }
 
 void MapperNode::broadcastMapToOdom(const rclcpp::Time& stamp, const Pose2& map_to_odom) {
-  if (!tf_broadcaster_) {
+  std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    tf_broadcaster = tf_broadcaster_;
+  }
+  if (!tf_broadcaster) {
     return;
   }
   geometry_msgs::msg::TransformStamped tf;
@@ -1110,7 +1240,7 @@ void MapperNode::broadcastMapToOdom(const rclcpp::Time& stamp, const Pose2& map_
   tf.transform.translation.z = 0.0;
   tf.transform.rotation.z = std::sin(0.5 * map_to_odom.theta);
   tf.transform.rotation.w = std::cos(0.5 * map_to_odom.theta);
-  tf_broadcaster_->sendTransform(tf);
+  tf_broadcaster->sendTransform(tf);
 }
 
 void MapperNode::onTfKeepalive() {
@@ -1156,7 +1286,13 @@ void MapperNode::onWatchdogTimer() {
       scan_timed_out_ = false;
     }
   }
-  if (!timed_out || !status_pub_ || !status_pub_->is_activated()) {
+  rclcpp_lifecycle::LifecyclePublisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
+      status_pub;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    status_pub = status_pub_;
+  }
+  if (!timed_out || !status_pub || !status_pub->is_activated()) {
     return;
   }
   RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -1178,7 +1314,7 @@ void MapperNode::onWatchdogTimer() {
   kv.value = std::to_string(scan_timeout_);
   st.values.push_back(kv);
   arr.status.push_back(std::move(st));
-  status_pub_->publish(arr);
+  status_pub->publish(arr);
 }
 
 }  // namespace sloc

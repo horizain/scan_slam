@@ -213,13 +213,30 @@ void LocalizerNode::resetResources() {
 #endif
   }
 
-  pose_pub_.reset();
-  status_pub_.reset();
-  hypotheses_pub_.reset();
-
-  tf_broadcaster_.reset();
-  tf_listener_.reset();
-  tf_buffer_.reset();
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
+      old_pose_pub;
+  rclcpp_lifecycle::LifecyclePublisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
+      old_status_pub;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseArray>::SharedPtr
+      old_hypotheses_pub;
+  std::shared_ptr<tf2_ros::TransformBroadcaster> old_tf_broadcaster;
+  std::shared_ptr<tf2_ros::TransformListener> old_tf_listener;
+  std::shared_ptr<tf2_ros::Buffer> old_tf_buffer;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    old_pose_pub = std::move(pose_pub_);
+    old_status_pub = std::move(status_pub_);
+    old_hypotheses_pub = std::move(hypotheses_pub_);
+    old_tf_broadcaster = std::move(tf_broadcaster_);
+    old_tf_listener = std::move(tf_listener_);
+    old_tf_buffer = std::move(tf_buffer_);
+  }
+  old_pose_pub.reset();
+  old_status_pub.reset();
+  old_hypotheses_pub.reset();
+  old_tf_broadcaster.reset();
+  old_tf_listener.reset();
+  old_tf_buffer.reset();
 
   std::shared_ptr<LocalizerPipeline> old_pipeline;
   {
@@ -274,16 +291,26 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(const rclcpp_lifecycle
     last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
   }
 
-  pose_pub_ = create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(pose_topic_, 10);
-  status_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(status_topic_, 10);
-  hypotheses_pub_ = create_publisher<geometry_msgs::msg::PoseArray>(hypotheses_topic_, 10);
+  auto new_pose_pub =
+      create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(pose_topic_, 10);
+  auto new_status_pub = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(status_topic_, 10);
+  auto new_hypotheses_pub = create_publisher<geometry_msgs::msg::PoseArray>(hypotheses_topic_, 10);
 
-  tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(this);
-  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+  auto new_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(this);
+  auto new_tf_buffer = std::make_shared<tf2_ros::Buffer>(get_clock());
   auto timer_iface = std::make_shared<tf2_ros::CreateTimerROS>(get_node_base_interface(),
                                                                get_node_timers_interface());
-  tf_buffer_->setCreateTimerInterface(timer_iface);
-  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+  new_tf_buffer->setCreateTimerInterface(timer_iface);
+  auto new_tf_listener = std::make_shared<tf2_ros::TransformListener>(*new_tf_buffer);
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    pose_pub_ = std::move(new_pose_pub);
+    status_pub_ = std::move(new_status_pub);
+    hypotheses_pub_ = std::move(new_hypotheses_pub);
+    tf_broadcaster_ = std::move(new_tf_broadcaster);
+    tf_buffer_ = std::move(new_tf_buffer);
+    tf_listener_ = std::move(new_tf_listener);
+  }
 
   rclcpp::SubscriptionOptions sensor_sub_opts;
   sensor_sub_opts.callback_group = sensor_cb_group_;
@@ -721,14 +748,19 @@ bool LocalizerNode::lookupOdomAt(const rclcpp::Time& stamp, Pose2& out, bool& st
   }
 
   // 1) 优先查 TF2 odom_frame -> base_frame
-  if (tf_buffer_) {
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    tf_buffer = tf_buffer_;
+  }
+  if (tf_buffer) {
     try {
       tf2::TimePoint query = tf2::TimePointZero;
       if (stamp.nanoseconds() != 0) {
         query = tf2::TimePoint(std::chrono::nanoseconds(stamp.nanoseconds()));
       }
       const auto tf =
-          tf_buffer_->lookupTransform(odom_frame, base_frame, query, tf2::durationFromSec(timeout));
+          tf_buffer->lookupTransform(odom_frame, base_frame, query, tf2::durationFromSec(timeout));
       out = Pose2(tf.transform.translation.x, tf.transform.translation.y,
                   quatToYaw(tf.transform.rotation));
       return true;
@@ -800,7 +832,12 @@ bool LocalizerNode::parseLaserScan(const sensor_msgs::msg::LaserScan& msg, bool 
   bool use_3d_tf = false;
   Eigen::Matrix3d R_bl = Eigen::Matrix3d::Identity();
   Eigen::Vector3d t_bl = Eigen::Vector3d::Zero();
-  if (tf_buffer_ && !msg.header.frame_id.empty() && msg.header.frame_id != base_frame) {
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    tf_buffer = tf_buffer_;
+  }
+  if (tf_buffer && !msg.header.frame_id.empty() && msg.header.frame_id != base_frame) {
     try {
       tf2::TimePoint query = tf2::TimePointZero;
       if (out_stamp.nanoseconds() != 0) {
@@ -808,11 +845,11 @@ bool LocalizerNode::parseLaserScan(const sensor_msgs::msg::LaserScan& msg, bool 
       }
       geometry_msgs::msg::TransformStamped tf;
       try {
-        tf = tf_buffer_->lookupTransform(base_frame, msg.header.frame_id, query,
-                                         tf2::durationFromSec(tf_timeout));
+        tf = tf_buffer->lookupTransform(base_frame, msg.header.frame_id, query,
+                                        tf2::durationFromSec(tf_timeout));
       } catch (const tf2::ExtrapolationException&) {
-        tf = tf_buffer_->lookupTransform(base_frame, msg.header.frame_id, tf2::TimePointZero,
-                                         tf2::durationFromSec(tf_timeout));
+        tf = tf_buffer->lookupTransform(base_frame, msg.header.frame_id, tf2::TimePointZero,
+                                        tf2::durationFromSec(tf_timeout));
       }
       const auto& q = tf.transform.rotation;
       Eigen::Quaterniond eq(q.w, q.x, q.y, q.z);
@@ -1215,7 +1252,12 @@ void LocalizerNode::onTfKeepaliveTimer() {
   }
   const Pose2 mo = pipe->map_to_odom();
 
-  if (!tf_broadcaster_) {
+  std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    tf_broadcaster = tf_broadcaster_;
+  }
+  if (!tf_broadcaster) {
     return;
   }
   geometry_msgs::msg::TransformStamped tf;
@@ -1226,7 +1268,7 @@ void LocalizerNode::onTfKeepaliveTimer() {
   tf.transform.translation.y = mo.y;
   tf.transform.rotation.z = std::sin(0.5 * mo.theta);
   tf.transform.rotation.w = std::cos(0.5 * mo.theta);
-  tf_broadcaster_->sendTransform(tf);
+  tf_broadcaster->sendTransform(tf);
 }
 
 void LocalizerNode::onWatchdogTimer() {
@@ -1264,7 +1306,13 @@ void LocalizerNode::onWatchdogTimer() {
     }
   }
 
-  if (!timed_out || !status_pub_ || !status_pub_->is_activated()) {
+  rclcpp_lifecycle::LifecyclePublisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
+      status_pub;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    status_pub = status_pub_;
+  }
+  if (!timed_out || !status_pub || !status_pub->is_activated()) {
     return;
   }
 
@@ -1288,7 +1336,7 @@ void LocalizerNode::onWatchdogTimer() {
   kv.value = std::to_string(timeout_s);
   st.values.push_back(kv);
   da.status.push_back(std::move(st));
-  status_pub_->publish(da);
+  status_pub->publish(da);
 }
 
 LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshot(const LocalizerPipeline& pipe,
@@ -1336,8 +1384,22 @@ void LocalizerNode::publishOutputs(const OutputSnapshot& snap, const rclcpp::Tim
     return;
   }
 
+  std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
+      pose_pub;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseArray>::SharedPtr hypotheses_pub;
+  rclcpp_lifecycle::LifecyclePublisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
+      status_pub;
+  {
+    std::lock_guard<std::mutex> hlk(ros_handles_mtx_);
+    tf_broadcaster = tf_broadcaster_;
+    pose_pub = pose_pub_;
+    hypotheses_pub = hypotheses_pub_;
+    status_pub = status_pub_;
+  }
+
   // 1) TF: map -> odom
-  if (snap.publish_tf && tf_broadcaster_) {
+  if (snap.publish_tf && tf_broadcaster) {
     geometry_msgs::msg::TransformStamped tf;
     tf.header.stamp = stamp + rclcpp::Duration::from_seconds(snap.transform_tolerance);
     tf.header.frame_id = snap.map_frame;
@@ -1346,11 +1408,11 @@ void LocalizerNode::publishOutputs(const OutputSnapshot& snap, const rclcpp::Tim
     tf.transform.translation.y = snap.map_to_odom.y;
     tf.transform.rotation.z = std::sin(0.5 * snap.map_to_odom.theta);
     tf.transform.rotation.w = std::cos(0.5 * snap.map_to_odom.theta);
-    tf_broadcaster_->sendTransform(tf);
+    tf_broadcaster->sendTransform(tf);
   }
 
   // 2) PoseWithCovarianceStamped（标准 6×6 槽位：{0, 1, 5} -> (x, y, yaw)）
-  if (pose_pub_ && pose_pub_->is_activated()) {
+  if (pose_pub && pose_pub->is_activated()) {
     geometry_msgs::msg::PoseWithCovarianceStamped pm;
     pm.header.stamp = stamp;
     pm.header.frame_id = snap.map_frame;
@@ -1366,11 +1428,11 @@ void LocalizerNode::publishOutputs(const OutputSnapshot& snap, const rclcpp::Tim
             snap.out.covariance(i, j);
       }
     }
-    pose_pub_->publish(pm);
+    pose_pub->publish(pm);
   }
 
   // 3) Hypotheses PoseArray（用于 RViz 可视化）
-  if (hypotheses_pub_ && hypotheses_pub_->is_activated()) {
+  if (hypotheses_pub && hypotheses_pub->is_activated()) {
     geometry_msgs::msg::PoseArray pa;
     pa.header.stamp = stamp;
     pa.header.frame_id = snap.map_frame;
@@ -1383,11 +1445,11 @@ void LocalizerNode::publishOutputs(const OutputSnapshot& snap, const rclcpp::Tim
       pose_msg.orientation.w = std::cos(0.5 * h.theta);
       pa.poses.push_back(pose_msg);
     }
-    hypotheses_pub_->publish(pa);
+    hypotheses_pub->publish(pa);
   }
 
   // 4) DiagnosticArray（使用标准 DiagnosticStatus 常量）
-  if (status_pub_ && status_pub_->is_activated()) {
+  if (status_pub && status_pub->is_activated()) {
     using diagnostic_msgs::msg::DiagnosticStatus;
     diagnostic_msgs::msg::DiagnosticArray da;
     da.header.stamp = stamp;
@@ -1545,7 +1607,7 @@ void LocalizerNode::publishOutputs(const OutputSnapshot& snap, const rclcpp::Tim
       }
     }
     da.status.push_back(st);
-    status_pub_->publish(da);
+    status_pub->publish(da);
   }
 }
 

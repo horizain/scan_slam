@@ -254,21 +254,12 @@ bool LocalizerNode::readAndValidateParameters() {
     RCLCPP_ERROR(get_logger(), "%s", gov_err.c_str());
     return false;
   }
-  enable_resource_governor_ = gov_params.enable_resource_governor;
-  governor_dry_run_ = gov_params.dry_run;
-  governor_interval_ms_ = gov_params.interval_ms;
-  governor_only_current_process_ = gov_params.only_current_process;
-  enable_active_shedding_ = gov_params.enable_active_shedding;
-  governor_enable_external_monitor_ = gov_params.enable_external_monitor;
-  governor_enable_core_audit_ = gov_params.enable_core_audit;
-  governor_require_exclusive_core_ = gov_params.require_exclusive_core;
-  governor_expected_exclusive_cpus_ = std::move(gov_params.expected_exclusive_cpus);
-  governor_core_stolen_warn_pct_ = gov_params.core_stolen_warn_pct;
-  lock_memory_ = get_parameter("lock_memory").as_bool();
-  rt_sched_fifo_priority_ = static_cast<int>(get_parameter("rt_sched_fifo_priority").as_int());
-  if (rt_sched_fifo_priority_ < 0 || rt_sched_fifo_priority_ > 80) {
+  const bool lock_memory = get_parameter("lock_memory").as_bool();
+  const int rt_sched_fifo_priority =
+      static_cast<int>(get_parameter("rt_sched_fifo_priority").as_int());
+  if (rt_sched_fifo_priority < 0 || rt_sched_fifo_priority > 80) {
     RCLCPP_ERROR(get_logger(), "rt_sched_fifo_priority (%d) out of [0, 80]",
-                 rt_sched_fifo_priority_);
+                 rt_sched_fifo_priority);
     return false;
   }
   const std::string blackbox_output_dir = get_parameter("blackbox_output_dir").as_string();
@@ -427,6 +418,18 @@ bool LocalizerNode::readAndValidateParameters() {
   global_retry_cooldown_s_ = std::max(0.0, global_retry_cooldown_s);
   global_retry_move_m_ = std::max(0.0, global_retry_move_m);
   blackbox_enabled_ = blackbox_enabled;
+  enable_resource_governor_ = gov_params.enable_resource_governor;
+  governor_dry_run_ = gov_params.dry_run;
+  governor_interval_ms_ = gov_params.interval_ms;
+  governor_only_current_process_ = gov_params.only_current_process;
+  enable_active_shedding_ = gov_params.enable_active_shedding;
+  governor_enable_external_monitor_ = gov_params.enable_external_monitor;
+  governor_enable_core_audit_ = gov_params.enable_core_audit;
+  governor_require_exclusive_core_ = gov_params.require_exclusive_core;
+  governor_expected_exclusive_cpus_ = std::move(gov_params.expected_exclusive_cpus);
+  governor_core_stolen_warn_pct_ = gov_params.core_stolen_warn_pct;
+  lock_memory_ = lock_memory;
+  rt_sched_fifo_priority_ = rt_sched_fifo_priority;
   blackbox_output_dir_ = blackbox_output_dir;
   pose_persist_path_ = pose_persist_path;
   pose_persist_interval_s_ = pose_persist_interval_s;
