@@ -187,6 +187,7 @@ class ResourceGovernor {
   std::string last_core_audit_summary_;
   double last_core_contention_log_s_{-1e18};
 
+  std::mutex lifecycle_mtx_;
   std::mutex stop_mtx_;
   std::condition_variable stop_cv_;
   std::atomic<bool> running_{false};

@@ -212,3 +212,17 @@ TEST(ScanFilterTest, ProjectScanHorizontalCompensatesPitchAndRoll)
   EXPECT_NEAR(proj.points[1].x(), 10.0 * std::sin(pitch) * std::sin(roll), 1e-6);
   EXPECT_NEAR(proj.points[1].y(), 10.0 * std::cos(roll), 1e-6);
 }
+
+TEST(PosePersistenceTest, OversizedFileIsRejected)
+{
+  const auto path =
+    std::filesystem::temp_directory_path() / "sloc_oversized_pose_test.json";
+  {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    std::string junk(70000u, 'a');
+    ofs.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+  }
+  sloc::PersistedPose out;
+  EXPECT_FALSE(sloc::load_persisted_pose(path.string(), "", out));
+  std::filesystem::remove(path);
+}

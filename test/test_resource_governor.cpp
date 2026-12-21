@@ -693,4 +693,26 @@ TEST(ResourceGovernorTest, CoreAuditDetectsComplianceMismatchAndContention)
   fs::remove_all(root);
 }
 
+TEST(ResourceGovernorTest, ConcurrentStartStopIsSafe)
+{
+  sloc::gov::GovernorConfig cfg;
+  sloc::gov::ResourceGovernor gov(cfg);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back([&gov, i]() {
+      for (int k = 0; k < 5; ++k) {
+        if ((i + k) % 2 == 0) {
+          gov.start();
+        } else {
+          gov.stop();
+        }
+      }
+    });
+  }
+  for (auto & t : threads) {
+    t.join();
+  }
+  gov.stop();
+}
+
 }  // namespace

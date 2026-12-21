@@ -690,6 +690,16 @@ bool load_blackbox_bundle(const std::string& path, BlackboxBundle& out_bundle) {
   if (min_needed > rem_bytes) {
     return false;
   }
+  // 限制单次解码总内存预算（PackedScanRecord 含定长点云数组），防低体积文件触发 OOM
+  constexpr std::size_t kMaxBundleRamBytes = 128u * 1024u * 1024u;
+  const std::size_t est_ram_bytes =
+      static_cast<std::size_t>(n_odoms) * sizeof(PackedOdomRecord) +
+      static_cast<std::size_t>(n_imus) * sizeof(PackedImuRecord) +
+      static_cast<std::size_t>(n_scans) * sizeof(PackedScanRecord) +
+      static_cast<std::size_t>(n_faults) * sizeof(FaultEvent);
+  if (est_ram_bytes > kMaxBundleRamBytes) {
+    return false;
+  }
 
   out_bundle.odoms.resize(n_odoms);
   for (std::uint32_t i = 0; i < n_odoms; ++i) {

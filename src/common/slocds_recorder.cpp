@@ -761,7 +761,21 @@ void SlocdsRecorder::record_meta(const std::string & key, const std::string & va
   std::vector<std::uint8_t> frame = encode_meta_frame(sk, sv);
   {
     std::lock_guard<std::mutex> lk(mtx_);
-    cached_metas_.emplace_back(sk, sv);
+    constexpr std::size_t kMaxCachedMetas = 256u;
+    bool updated = false;
+    for (auto & kv : cached_metas_) {
+      if (kv.first == sk) {
+        kv.second = sv;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      if (cached_metas_.size() >= kMaxCachedMetas) {
+        cached_metas_.erase(cached_metas_.begin());
+      }
+      cached_metas_.emplace_back(sk, sv);
+    }
     if (queue_.size() >= max_queued_records_) {
       dropped_records_.fetch_add(1u, std::memory_order_relaxed);
       return;
@@ -1133,7 +1147,9 @@ void SlocdsRecorder::writer_loop(
     write_errors_.fetch_add(1u, std::memory_order_relaxed);
     return;
   }
-  std::size_t current_file_bytes = static_cast<std::size_t>(ofs.tellp());
+  const auto init_pos = ofs.tellp();
+  std::size_t current_file_bytes =
+    (init_pos >= 0) ? static_cast<std::size_t>(init_pos) : 0u;
   std::size_t since_flush = 0u;
   while (true) {
     std::deque<std::vector<std::uint8_t>> batch;
@@ -1165,7 +1181,9 @@ void SlocdsRecorder::writer_loop(
           write_errors_.fetch_add(1u, std::memory_order_relaxed);
           return;
         }
-        current_file_bytes = static_cast<std::size_t>(ofs.tellp());
+        const auto rot_pos = ofs.tellp();
+        current_file_bytes =
+          (rot_pos >= 0) ? static_cast<std::size_t>(rot_pos) : 0u;
         since_flush = 0u;
       }
       ofs.write(

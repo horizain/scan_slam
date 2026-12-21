@@ -25,6 +25,7 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <mutex>
 #include <thread>
 
 namespace sloc
@@ -61,14 +62,17 @@ public:
   const std::string & socket_path() const {return socket_path_;}
 
 private:
+  void stop_locked();
   void serve_loop();
 
+  mutable std::mutex lifecycle_mtx_;
   std::string socket_path_;
   HandlerFn handler_;
   int listen_fd_{-1};
   std::atomic<int> io_timeout_ms_{2000};
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
+  std::atomic<std::thread::id> server_tid_{};
   std::thread server_thread_;
 };
 

@@ -230,7 +230,7 @@ private:
   void push_fault_locked(const FaultEvent & ev);
   void record_scan_faults_locked(
     double stamp_s, const CoreOutput & out, bool initialized, bool streak_hit);
-  void start_capture(double stamp_s, BlackboxTrigger reason, FaultSeverity severity);
+  CaptureCallback start_capture(double stamp_s, BlackboxTrigger reason, FaultSeverity severity);
   void dispatch_snapshot();
   void writer_loop();
   bool write_bundle_to_disk(const BlackboxBundle & job);

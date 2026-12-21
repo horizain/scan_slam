@@ -916,4 +916,34 @@ TEST(BlackboxRecorderTest, SeverityEscalationBypassesNormalCooldown)
   EXPECT_EQ(rec.dump_count(), 2u);
 }
 
+TEST(BlackboxRecorderTest, CaptureCallbackCanReenterWithoutDeadlock)
+{
+  const std::string dir =
+    (fs::temp_directory_path() / "sloc_bb_reenter_test").string();
+  fs::remove_all(dir);
+  sloc::BlackboxConfig cfg;
+  cfg.enabled = true;
+  cfg.output_dir = dir;
+  cfg.pre_seconds = 1.0;
+  cfg.post_seconds = 0.0;
+  cfg.cooldown_s = 0.1;
+
+  sloc::BlackboxRecorder rec(cfg);
+  bool cb_ran = false;
+  bool was_capturing = false;
+  rec.set_capture_callback([&](sloc::BlackboxTrigger) {
+    cb_ran = true;
+    was_capturing = rec.is_capturing_post();
+    sloc::gov::SystemProcessSnapshot snap;
+    snap.stamp_s = 1.0;
+    rec.record_sys_snapshot(snap);
+  });
+
+  rec.trigger(1.0, sloc::BlackboxTrigger::kExternalRequest);
+  rec.flush_and_wait();
+  EXPECT_TRUE(cb_ran);
+  (void)was_capturing;
+  fs::remove_all(dir);
+}
+
 }  // namespace
