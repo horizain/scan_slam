@@ -187,6 +187,11 @@ bool load_persisted_pose(
 {
   out = PersistedPose{};
   if (path.empty()) {return false;}
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec) || ec) {return false;}
+  const auto fsize = std::filesystem::file_size(path, ec);
+  constexpr std::uintmax_t kMaxPersistedPoseBytes = 65536u;
+  if (ec || fsize == 0u || fsize > kMaxPersistedPoseBytes) {return false;}
   std::ifstream ifs(path);
   if (!ifs.is_open()) {return false;}
   std::ostringstream oss;

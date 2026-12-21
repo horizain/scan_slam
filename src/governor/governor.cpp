@@ -379,19 +379,25 @@ void ResourceGovernor::run_loop() {
 }
 
 void ResourceGovernor::start() {
-  if (running_.exchange(true, std::memory_order_acq_rel)) {
+  std::lock_guard<std::mutex> life_lk(lifecycle_mtx_);
+  if (running_.load(std::memory_order_acquire) || worker_.joinable()) {
     return;
   }
+  running_.store(true, std::memory_order_release);
   worker_ = std::thread(&ResourceGovernor::run_loop, this);
 }
 
 void ResourceGovernor::stop() {
-  if (!running_.exchange(false, std::memory_order_acq_rel)) {
+  std::lock_guard<std::mutex> life_lk(lifecycle_mtx_);
+  if (!running_.exchange(false, std::memory_order_acq_rel) && !worker_.joinable()) {
     return;
   }
   { std::lock_guard<std::mutex> lk(stop_mtx_); }
   stop_cv_.notify_all();
   if (worker_.joinable()) {
+    if (worker_.get_id() == std::this_thread::get_id()) {
+      return;
+    }
     worker_.join();
   }
 }

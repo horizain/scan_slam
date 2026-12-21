@@ -484,6 +484,8 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(double stamp_s, const Scan&
   Scan active_scan = scan;
   CoreOutput out;
   bool should_persist = false;
+  LifelongBuildJob pending_lifelong_job;
+  bool has_lifelong_job = false;
   std::string persist_path;
   std::string persist_hash;
   Pose2 persist_pose{};
@@ -646,7 +648,8 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(double stamp_s, const Scan&
     apply_ready_lifelong_patch_locked();
     if (atlas_) {
       if (auto patch = core_->take_completed_session_patch()) {
-        submit_lifelong_patch_locked(std::move(patch));
+        has_lifelong_job =
+            prepare_lifelong_patch_locked(std::move(patch), pending_lifelong_job);
       }
     }
     const double scan_ms =
@@ -657,6 +660,9 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(double stamp_s, const Scan&
     }
     finalize_scan_telemetry_locked(stamp_s, have_odom, odom_at_scan, active_scan, out,
                                    should_persist, persist_path, persist_hash, persist_pose);
+  }
+  if (has_lifelong_job) {
+    enqueue_lifelong_job(std::move(pending_lifelong_job));
   }
   if (should_persist) {
     if (!save_persisted_pose(persist_path, persist_hash, persist_pose, stamp_s)) {

@@ -282,7 +282,10 @@ private:
   double effective_global_budget_ms_locked() const;
   void sync_effective_config_locked();
   void invalidate_lifelong_worker_locked();
-  void submit_lifelong_patch_locked(std::shared_ptr<const SubmapGrid> patch);
+  struct LifelongBuildJob;
+  bool prepare_lifelong_patch_locked(
+    std::shared_ptr<const SubmapGrid> patch, LifelongBuildJob & job_out);
+  void enqueue_lifelong_job(LifelongBuildJob && job);
   void apply_ready_lifelong_patch_locked();
   void lifelong_worker_loop();
   void stop_lifelong_worker();

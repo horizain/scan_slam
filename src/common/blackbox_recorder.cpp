@@ -210,18 +210,26 @@ void BlackboxRecorder::record_fault(const FaultEvent& ev, bool trigger_bundle,
   if (!cfg_.enabled || ev.code == FaultCode::kNone) {
     return;
   }
-  std::lock_guard<std::mutex> rlk(ring_mtx_);
-  push_fault_locked(ev);
-  if (trigger_bundle) {
-    const BlackboxTrigger trig = (override_reason != BlackboxTrigger::kNone)
-                                     ? override_reason
-                                     : default_trigger_for_fault(ev.code);
-    const double trig_s =
-        (ev.stamp_s > 0.0) ? ev.stamp_s : (last_scan_stamp_s_ > -1e17 ? last_scan_stamp_s_ : 0.0);
-    start_capture(trig_s, trig, ev.severity);
-    if (capturing_post_ && cfg_.post_seconds <= 0.0) {
-      dispatch_snapshot();
+  CaptureCallback cb;
+  BlackboxTrigger cb_reason = BlackboxTrigger::kNone;
+  {
+    std::lock_guard<std::mutex> rlk(ring_mtx_);
+    push_fault_locked(ev);
+    if (trigger_bundle) {
+      const BlackboxTrigger trig = (override_reason != BlackboxTrigger::kNone)
+                                       ? override_reason
+                                       : default_trigger_for_fault(ev.code);
+      const double trig_s =
+          (ev.stamp_s > 0.0) ? ev.stamp_s : (last_scan_stamp_s_ > -1e17 ? last_scan_stamp_s_ : 0.0);
+      cb = start_capture(trig_s, trig, ev.severity);
+      cb_reason = trig;
+      if (capturing_post_ && cfg_.post_seconds <= 0.0) {
+        dispatch_snapshot();
+      }
     }
+  }
+  if (cb) {
+    cb(cb_reason);
   }
 }
 
@@ -359,7 +367,10 @@ void BlackboxRecorder::record_scan(double stamp_s, const Scan& scan, const CoreO
   if (!cfg_.enabled) {
     return;
   }
-  std::lock_guard<std::mutex> rlk(ring_mtx_);
+  CaptureCallback cb;
+  BlackboxTrigger cb_reason = BlackboxTrigger::kNone;
+  {
+    std::lock_guard<std::mutex> rlk(ring_mtx_);
   if (scan_ring_.empty()) {
     return;
   }
@@ -418,13 +429,18 @@ void BlackboxRecorder::record_scan(double stamp_s, const Scan& scan, const CoreO
       auto_reason = BlackboxTrigger::kSensorAnomaly;
     }
     if (auto_reason != BlackboxTrigger::kNone) {
-      start_capture(stamp_s, auto_reason, default_trigger_severity(auto_reason));
+      cb = start_capture(stamp_s, auto_reason, default_trigger_severity(auto_reason));
+      cb_reason = auto_reason;
     }
   }
   prev_state_ = out.state;
 
   if (capturing_post_ && (stamp_s - trigger_stamp_s_) >= cfg_.post_seconds) {
     dispatch_snapshot();
+  }
+  }
+  if (cb) {
+    cb(cb_reason);
   }
 }
 
@@ -482,10 +498,16 @@ void BlackboxRecorder::trigger(double stamp_s, BlackboxTrigger reason) {
   if (!cfg_.enabled || reason == BlackboxTrigger::kNone) {
     return;
   }
-  std::lock_guard<std::mutex> rlk(ring_mtx_);
-  start_capture(stamp_s, reason, default_trigger_severity(reason));
-  if (capturing_post_ && cfg_.post_seconds <= 0.0) {
-    dispatch_snapshot();
+  CaptureCallback cb;
+  {
+    std::lock_guard<std::mutex> rlk(ring_mtx_);
+    cb = start_capture(stamp_s, reason, default_trigger_severity(reason));
+    if (capturing_post_ && cfg_.post_seconds <= 0.0) {
+      dispatch_snapshot();
+    }
+  }
+  if (cb) {
+    cb(reason);
   }
 }
 
@@ -505,10 +527,10 @@ void BlackboxRecorder::checkpoint_global(double stamp_s, bool continue_capture) 
   }
 }
 
-void BlackboxRecorder::start_capture(double stamp_s, BlackboxTrigger reason,
-                                     FaultSeverity severity) {
+BlackboxRecorder::CaptureCallback BlackboxRecorder::start_capture(
+    double stamp_s, BlackboxTrigger reason, FaultSeverity severity) {
   if (capturing_post_) {
-    return;
+    return {};
   }
   if (stamp_s < last_dump_stamp_s_) {
     last_dump_stamp_s_ = -1e18;
@@ -521,15 +543,13 @@ void BlackboxRecorder::start_capture(double stamp_s, BlackboxTrigger reason,
       (static_cast<int>(severity) > static_cast<int>(last_dump_severity_) &&
        elapsed >= cfg_.critical_cooldown_s);
   if (elapsed < cfg_.cooldown_s && !escalate) {
-    return;
+    return {};
   }
   capturing_post_ = true;
   active_reason_ = reason;
   active_severity_ = severity;
   trigger_stamp_s_ = stamp_s;
-  if (capture_cb_) {
-    capture_cb_(reason);
-  }
+  return capture_cb_;
 }
 
 void BlackboxRecorder::dispatch_snapshot() {

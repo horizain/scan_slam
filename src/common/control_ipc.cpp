@@ -160,7 +160,8 @@ bool ControlIpcServer::start(const std::string& socket_path, HandlerFn handler, 
     err = "ControlIpcServer::start: empty socket_path or handler";
     return false;
   }
-  stop();
+  std::lock_guard<std::mutex> life_lk(lifecycle_mtx_);
+  stop_locked();
 
 #ifdef __unix__
   if (socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
@@ -212,9 +213,22 @@ bool ControlIpcServer::start(const std::string& socket_path, HandlerFn handler, 
 }
 
 void ControlIpcServer::stop() {
+  if (server_tid_.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+    stop_requested_.store(true, std::memory_order_release);
+    return;
+  }
+  std::lock_guard<std::mutex> life_lk(lifecycle_mtx_);
+  stop_locked();
+}
+
+void ControlIpcServer::stop_locked() {
   stop_requested_.store(true, std::memory_order_release);
   if (server_thread_.joinable()) {
+    if (server_thread_.get_id() == std::this_thread::get_id()) {
+      return;
+    }
     server_thread_.join();
+    server_tid_.store(std::thread::id{}, std::memory_order_release);
   }
   running_.store(false, std::memory_order_release);
 #ifdef __unix__
@@ -231,6 +245,7 @@ void ControlIpcServer::stop() {
 
 void ControlIpcServer::serve_loop() {
 #ifdef __unix__
+  server_tid_.store(std::this_thread::get_id(), std::memory_order_release);
   const ScopedThreadName scoped_name("sloc_ipc");
   constexpr int kPollSliceMs = 50;
   constexpr std::size_t kMaxReqBytes = 65536u;

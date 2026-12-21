@@ -443,41 +443,57 @@ void LocalizerPipeline::invalidate_lifelong_worker_locked()
   lifelong_ready_epoch_ = 0u;
 }
 
-void LocalizerPipeline::submit_lifelong_patch_locked(std::shared_ptr<const SubmapGrid> patch)
+bool LocalizerPipeline::prepare_lifelong_patch_locked(
+  std::shared_ptr<const SubmapGrid> patch, LifelongBuildJob & job_out)
 {
   if (!atlas_ || !patch || patch->empty()) {
-    return;
+    return false;
   }
   const int pool_levels = cfg_.use_global_search ?
     std::clamp(cfg_.map_max_pool_levels, 1, 16) : 1;
-  LifelongBuildJob job;
-  job.base_atlas = atlas_;
-  job.patch = std::move(patch);
-  job.likelihood_sigma = cfg_.likelihood_sigma;
-  job.pool_levels = pool_levels;
-  job.max_memory_mb = cfg_.map_max_memory_mb;
-  job.rebuild_ndt = (cfg_.matcher_name == "ndt");
-  job.ndt_voxel = cfg_.ndt_voxel;
+  job_out = LifelongBuildJob{};
+  job_out.base_atlas = atlas_;
+  job_out.patch = std::move(patch);
+  job_out.likelihood_sigma = cfg_.likelihood_sigma;
+  job_out.pool_levels = pool_levels;
+  job_out.max_memory_mb = cfg_.map_max_memory_mb;
+  job_out.rebuild_ndt = (cfg_.matcher_name == "ndt");
+  job_out.ndt_voxel = cfg_.ndt_voxel;
+  {
+    std::lock_guard<std::mutex> lk(lifelong_mtx_);
+    job_out.epoch = lifelong_epoch_;
+  }
+  return true;
+}
+
+void LocalizerPipeline::enqueue_lifelong_job(LifelongBuildJob && job)
+{
+  if (!job.base_atlas || !job.patch || job.patch->empty()) {
+    return;
+  }
   {
     std::unique_lock<std::mutex> lk(lifelong_mtx_);
+    if (lifelong_stop_ || job.epoch != lifelong_epoch_) {
+      return;
+    }
     if (!lifelong_worker_.joinable()) {
       lifelong_stop_ = false;
       lifelong_worker_ = std::thread(&LocalizerPipeline::lifelong_worker_loop, this);
     }
-    job.epoch = lifelong_epoch_;
     if (!lifelong_latest_atlas_ || lifelong_latest_epoch_ != lifelong_epoch_) {
-      lifelong_latest_atlas_ = atlas_;
+      lifelong_latest_atlas_ = job.base_atlas;
       lifelong_latest_epoch_ = lifelong_epoch_;
     }
     constexpr std::size_t kMaxLifelongQueueDepth = 16u;
     if (lifelong_queue_.size() >= kMaxLifelongQueueDepth) {
-      // 补丁可能来自不同区域，不允许以最新帧覆盖。只有在整批积压时才施加背压。
-      // 消费线程不获取 state_mtx_，取走队列即唤醒，重建地图期间可继续接收补丁。
+      // 补丁可能来自不同区域，不允许以最新帧覆盖；背压等待在 state_mtx_ 之外执行，
+      // 避免阻塞 pose()/diagnostics/IPC 读路径。
       ++lifelong_queue_waits_;
-      lifelong_cv_.wait(lk, [this]() {
-          return lifelong_stop_ || lifelong_queue_.size() < kMaxLifelongQueueDepth;
+      lifelong_cv_.wait(lk, [this, epoch = job.epoch]() {
+          return lifelong_stop_ || epoch != lifelong_epoch_ ||
+                 lifelong_queue_.size() < kMaxLifelongQueueDepth;
         });
-      if (lifelong_stop_) {
+      if (lifelong_stop_ || job.epoch != lifelong_epoch_) {
         return;
       }
     }

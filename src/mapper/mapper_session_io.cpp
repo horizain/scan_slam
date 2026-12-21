@@ -242,17 +242,24 @@ bool MapperCore::saveSession(const std::string& ssmap_path, std::string& err) {
     const double oy = sg.originY();
     const double sres = sg.resolution();
     const auto& p8 = sg.quantizedProbData();
+    const std::uint64_t expected_cells =
+        (w > 0 && h > 0) ? (static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h)) : 0u;
+    if (expected_cells == 0u || p8.size() != expected_cells) {
+      err = "MapperCore::saveSession: invalid or empty submap grid";
+      ok = false;
+      break;
+    }
     ok = write_pod(ofs, sid, crc) && write_pod(ofs, akf, crc) && write_pod(ofs, w, crc) &&
          write_pod(ofs, h, crc) && write_pod(ofs, ni, crc) &&
          write_pod(ofs, sm->anchor_pose_at_creation.x, crc) &&
          write_pod(ofs, sm->anchor_pose_at_creation.y, crc) &&
          write_pod(ofs, sm->anchor_pose_at_creation.theta, crc) && write_pod(ofs, ox, crc) &&
          write_pod(ofs, oy, crc) && write_pod(ofs, sres, crc);
-    if (ok && !p8.empty()) {
+    if (ok) {
       const auto p8_enc = rle_encode_bytes(p8.data(), p8.size());
       const std::uint32_t p8_enc_len = static_cast<std::uint32_t>(p8_enc.size());
-      ok = write_pod(ofs, p8_enc_len, crc);
-      if (ok && p8_enc_len > 0u) {
+      ok = (p8_enc_len > 0u) && write_pod(ofs, p8_enc_len, crc);
+      if (ok) {
         crc = ssmap_fnv1a(crc, p8_enc.data(), p8_enc.size());
         ok = static_cast<bool>(ofs.write(reinterpret_cast<const char*>(p8_enc.data()),
                                          static_cast<std::streamsize>(p8_enc.size())));
@@ -417,6 +424,8 @@ bool MapperCore::loadSessionSingleFile(const std::string& ssmap_path, std::strin
     loaded_graph.addEdge(e);
   }
 
+  constexpr std::uint64_t kMaxSessionDecodedBytes = 512ull * 1024ull * 1024ull;
+  std::uint64_t total_decoded_bytes = 0u;
   std::vector<SubmapRecord> loaded_sms;
   loaded_sms.reserve(n_sms);
   for (std::uint32_t i = 0; i < n_sms; ++i) {
@@ -440,6 +449,11 @@ bool MapperCore::loadSessionSingleFile(const std::string& ssmap_path, std::strin
       err = "MapperCore::loadSession: submap grid too large";
       return false;
     }
+    if (n_cells_u64 > kMaxSessionDecodedBytes - total_decoded_bytes) {
+      err = "MapperCore::loadSession: cumulative session payload too large";
+      return false;
+    }
+    total_decoded_bytes += n_cells_u64;
     const std::size_t n_bytes = static_cast<std::size_t>(n_cells_u64);
     const std::size_t max_rle_bytes = n_bytes * 2u + 16u;
     std::vector<std::uint8_t> p8(n_bytes);
@@ -479,6 +493,11 @@ bool MapperCore::loadSessionSingleFile(const std::string& ssmap_path, std::strin
         return false;
       }
       if (tsdf_len > 0u) {
+        if (static_cast<std::uint64_t>(tsdf_len) > kMaxSessionDecodedBytes - total_decoded_bytes) {
+          err = "MapperCore::loadSession: cumulative session payload too large";
+          return false;
+        }
+        total_decoded_bytes += static_cast<std::uint64_t>(tsdf_len);
         if (ver >= 3u) {
           std::uint32_t tsdf_enc_len = 0u;
           if (!read_pod(ifs, tsdf_enc_len, crc) || tsdf_enc_len == 0u ||

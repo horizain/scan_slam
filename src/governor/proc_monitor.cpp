@@ -18,6 +18,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
+#include <string_view>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -45,6 +47,28 @@ bool is_all_digits(const std::string & s)
   for (char ch : s) {
     if (!std::isdigit(static_cast<unsigned char>(ch))) {return false;}
   }
+  return true;
+}
+
+bool parse_nonneg_int(std::string_view s, int & out)
+{
+  while (!s.empty() &&
+    (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+  {
+    s.remove_prefix(1u);
+  }
+  while (!s.empty() &&
+    (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+  {
+    s.remove_suffix(1u);
+  }
+  if (s.empty()) {return false;}
+  int val = 0;
+  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+  if (ec != std::errc{} || ptr != s.data() + s.size() || val < 0) {
+    return false;
+  }
+  out = val;
   return true;
 }
 
@@ -464,7 +488,8 @@ SystemSnapshot ProcMonitor::sample(
   }
   for (const auto & ppath : candidate_pids) {
     const std::string pid_str = ppath.filename().string();
-    const int pid = std::stoi(pid_str);
+    int pid = 0;
+    if (!parse_nonneg_int(pid_str, pid)) {continue;}
     const std::string pcomm = read_first_line_trimmed(ppath / "comm");
     if (pcomm.empty()) {continue;}
     const bool proc_matched = matches_any(pcomm, match_patterns);
@@ -478,8 +503,8 @@ SystemSnapshot ProcMonitor::sample(
       for (const auto & tentry : fs::directory_iterator(task_dir, ec)) {
         if (!tentry.is_directory(ec)) {continue;}
         const std::string tid_str = tentry.path().filename().string();
-        if (!is_all_digits(tid_str)) {continue;}
-        const int tid = std::stoi(tid_str);
+        int tid = 0;
+        if (!parse_nonneg_int(tid_str, tid)) {continue;}
         const std::string tcomm = read_first_line_trimmed(tentry.path() / "comm");
         if (!proc_matched && !matches_any(tcomm, match_patterns)) {continue;}
         ThreadSample ts;
@@ -556,15 +581,21 @@ SystemProcessSnapshot ProcMonitor::sample_top_processes(
           if (!is_all_digits(tid_str)) {continue;}
           std::uint64_t ticks = 0;
           char st = '?';
-          if (read_thread_stat(tentry.path() / "stat", ticks, st)) {
-            base_ticks[std::stoi(tid_str)] = ticks;
+          int tid_val = 0;
+          if (parse_nonneg_int(tid_str, tid_val) &&
+            read_thread_stat(tentry.path() / "stat", ticks, st))
+          {
+            base_ticks[tid_val] = ticks;
           }
         }
       } else {
         std::uint64_t ticks = 0;
         char st = '?';
-        if (read_thread_stat(pentry.path() / "stat", ticks, st)) {
-          base_ticks[std::stoi(pid_str)] = ticks;
+        int pid_val = 0;
+        if (parse_nonneg_int(pid_str, pid_val) &&
+          read_thread_stat(pentry.path() / "stat", ticks, st))
+        {
+          base_ticks[pid_val] = ticks;
         }
       }
     }
@@ -582,8 +613,8 @@ SystemProcessSnapshot ProcMonitor::sample_top_processes(
   for (const auto & pentry : fs::directory_iterator(proc_root_, ec)) {
     if (!pentry.is_directory(ec)) {continue;}
     const std::string pid_str = pentry.path().filename().string();
-    if (!is_all_digits(pid_str)) {continue;}
-    const int pid = std::stoi(pid_str);
+    int pid = 0;
+    if (!parse_nonneg_int(pid_str, pid)) {continue;}
     const std::string pcomm = read_first_line_trimmed(pentry.path() / "comm");
     if (pcomm.empty()) {continue;}
     const double rss_mb = read_vm_rss_mb(pentry.path() / "status");
@@ -597,9 +628,9 @@ SystemProcessSnapshot ProcMonitor::sample_top_processes(
       for (const auto & tentry : fs::directory_iterator(task_dir, ec)) {
         if (!tentry.is_directory(ec)) {continue;}
         const std::string tid_str = tentry.path().filename().string();
-        if (!is_all_digits(tid_str)) {continue;}
+        int tid = 0;
+        if (!parse_nonneg_int(tid_str, tid)) {continue;}
         has_tasks = true;
-        const int tid = std::stoi(tid_str);
         std::uint64_t ticks = 0;
         char st = '?';
         if (!read_thread_stat(tentry.path() / "stat", ticks, st)) {continue;}
@@ -725,15 +756,16 @@ std::vector<int> parse_cpu_list(const std::string & spec)
   while (std::getline(ss, item, ',')) {
     const auto dash = item.find('-');
     if (dash == std::string::npos) {
-      if (!item.empty() && is_all_digits(item)) {
-        out.push_back(std::stoi(item));
+      int cpu = 0;
+      if (parse_nonneg_int(item, cpu)) {
+        out.push_back(cpu);
       }
     } else {
       const std::string a = item.substr(0, dash);
       const std::string b = item.substr(dash + 1);
-      if (is_all_digits(a) && is_all_digits(b)) {
-        const int lo = std::stoi(a);
-        const int hi = std::stoi(b);
+      int lo = 0;
+      int hi = 0;
+      if (parse_nonneg_int(a, lo) && parse_nonneg_int(b, hi) && lo <= hi) {
         for (int c = lo; c <= hi && c - lo < 256; ++c) {
           out.push_back(c);
         }
@@ -861,8 +893,11 @@ CoreAuditStatus ProcMonitor::audit_core_exclusivity(
     std::error_code ec;
     for (const auto & entry : fs::directory_iterator(sysfs_cpu_root_, ec)) {
       const std::string name = entry.path().filename().string();
-      if (name.size() > 3 && name.compare(0, 3, "cpu") == 0 && is_all_digits(name.substr(3))) {
-        online_cpus.push_back(std::stoi(name.substr(3)));
+      int cpu_idx = 0;
+      if (name.size() > 3 && name.compare(0, 3, "cpu") == 0 &&
+        parse_nonneg_int(std::string_view(name).substr(3), cpu_idx))
+      {
+        online_cpus.push_back(cpu_idx);
       }
     }
     std::sort(online_cpus.begin(), online_cpus.end());
@@ -895,8 +930,8 @@ CoreAuditStatus ProcMonitor::audit_core_exclusivity(
       for (const auto & entry : fs::directory_iterator(proc_root_, ec)) {
         if (!entry.is_directory(ec)) {continue;}
         const std::string name = entry.path().filename().string();
-        if (!is_all_digits(name)) {continue;}
-        const int other_pid = std::stoi(name);
+        int other_pid = 0;
+        if (!parse_nonneg_int(name, other_pid)) {continue;}
         if (other_pid == pid) {continue;}
         std::vector<int> other_cpus;
         std::uint64_t octx = 0u;
@@ -954,8 +989,8 @@ CoreAuditStatus ProcMonitor::audit_core_exclusivity(
     for (const auto & tentry : fs::directory_iterator(task_dir, ec)) {
       if (!tentry.is_directory(ec)) {continue;}
       const std::string tid_s = tentry.path().filename().string();
-      if (!is_all_digits(tid_s)) {continue;}
-      const int tid = std::stoi(tid_s);
+      int tid = 0;
+      if (!parse_nonneg_int(tid_s, tid)) {continue;}
       std::uint64_t tticks = 0u;
       int tcpu = -1;
       if (read_thread_ticks_and_cpu(tentry.path() / "stat", tticks, tcpu)) {
