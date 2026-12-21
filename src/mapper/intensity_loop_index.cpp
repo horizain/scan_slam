@@ -347,8 +347,7 @@ std::vector<IntensityLoopMatch> IntensityLoopIndex::query(
         }
         const double ct = std::cos(cand_T.theta);
         const double st = std::sin(cand_T.theta);
-        int inl = 0;
-        double wsum = 0.0;
+        std::vector<double> best_w_by_qi(query_feats.keypoints.size(), -1.0);
         for (const auto & cr : corrs) {
           const auto & qk = query_feats.keypoints[cr.qi];
           const auto & tk = tkps[cr.ti];
@@ -356,9 +355,16 @@ std::vector<IntensityLoopMatch> IntensityLoopIndex::query(
           const double py = cand_T.y + st * qk.x + ct * qk.y;
           const double dx = px - tk.x;
           const double dy = py - tk.y;
-          if (dx * dx + dy * dy <= inl2) {
+          if (dx * dx + dy * dy <= inl2 && cr.weight > best_w_by_qi[cr.qi]) {
+            best_w_by_qi[cr.qi] = cr.weight;
+          }
+        }
+        int inl = 0;
+        double wsum = 0.0;
+        for (double wq : best_w_by_qi) {
+          if (wq >= 0.0) {
             ++inl;
-            wsum += cr.weight;
+            wsum += wq;
           }
         }
         if (inl >= cfg_.min_inliers) {
