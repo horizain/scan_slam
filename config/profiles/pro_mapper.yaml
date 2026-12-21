@@ -3,7 +3,7 @@
 # 5 cm 分辨率、空间哈希多候选成对一致闭环与 48 张冻结子图 MapField LRU 缓存，
 # 后台闭环线程绑定多核并保持适中调度优先级，兼顾全局一致性与低尾延迟。
 
-scan_mapper:
+/**:
   ros__parameters:
     resolution: 0.05
     scan_subsample: 1

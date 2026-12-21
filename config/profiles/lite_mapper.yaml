@@ -3,7 +3,7 @@
 # 限制闭环候选与 MapField LRU 缓存上限（16 张）、关闭终态全帧重投影（改用子图级拼图），
 # 并将异步闭环线程隔离至空闲核并降权，保证前端建图与底盘控制实时性。
 
-scan_mapper:
+/**:
   ros__parameters:
     resolution: 0.05
     scan_subsample: 2

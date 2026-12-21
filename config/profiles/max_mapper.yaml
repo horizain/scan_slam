@@ -3,7 +3,7 @@
 # 2.5 cm 高分辨率，闭环匹配场解耦保持 5 cm（loop_map_resolution_m: 0.05）并配合
 # 1 B/格冻结子图压缩与 64 张 MapField LRU 缓存，兼顾 2.5 cm 细节精度与实时预算。
 
-scan_mapper:
+/**:
   ros__parameters:
     resolution: 0.025
     scan_subsample: 1

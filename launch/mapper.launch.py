@@ -29,6 +29,10 @@ def _resolve_profile_files(share_dir, profile_name):
     if not profile_name:
         return []
     profiles_dir = os.path.join(share_dir, 'config', 'profiles')
+    if profile_name == 'prod':
+        return [os.path.join(share_dir, 'config', 'mapper_prod.yaml')]
+    if profile_name == 'rk3399':
+        return [os.path.join(profiles_dir, 'rk3399.yaml')]
     if profile_name in ('lite', 'pro', 'max'):
         return [os.path.join(profiles_dir, f'{profile_name}_mapper.yaml')]
     return [profile_name]

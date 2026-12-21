@@ -2,7 +2,7 @@
 # 生产环境由 Nav2 lifecycle_manager 托管时保持 autostart: false；
 # 单机建图调试可在启动时覆盖 -p autostart:=true。
 
-scan_mapper:
+/**:
   ros__parameters:
     autostart: false
     enable_bond: false

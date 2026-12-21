@@ -65,8 +65,8 @@ private:
   static Pose2 odomToPose(const nav_msgs::msg::Odometry & msg);
 
   void declareParameters();
-  void readParameters();
-  MapperPipelineConfig buildPipelineConfig() const;
+  bool readParameters();
+  bool buildPipelineConfig(MapperPipelineConfig & out) const;
 
   struct SecondaryScanCache
   {
@@ -149,8 +149,10 @@ private:
   rclcpp::CallbackGroup::SharedPtr sensor_cb_group_;
   rclcpp::CallbackGroup::SharedPtr work_cb_group_;
   rclcpp::CallbackGroup::SharedPtr map_pub_cb_group_;
+  rclcpp::CallbackGroup::SharedPtr tf_cb_group_;
   rclcpp::CallbackGroup::SharedPtr watchdog_cb_group_;
 
+  mutable std::mutex ros_handles_mtx_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
