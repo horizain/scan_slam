@@ -1048,10 +1048,22 @@ MatchResult windowed_correlative_bnb(const MapField& field, const Pose2& prior, 
     A.flat_offs.reserve(valid_pts.size());
     bool first_pt = true;
     for (const auto& pt : valid_pts) {
-      const int cx = static_cast<int>(std::lround((cc * pt.x() - ss * pt.y()) * inv_res));
-      const int cy = static_cast<int>(std::lround((ss * pt.x() + cc * pt.y()) * inv_res));
+      if (!std::isfinite(pt.x()) || !std::isfinite(pt.y()) ||
+          std::abs(pt.x()) > 1e5 || std::abs(pt.y()) > 1e5) {
+        continue;
+      }
+      const std::int64_t cx64 =
+          static_cast<std::int64_t>(std::llround((cc * pt.x() - ss * pt.y()) * inv_res));
+      const std::int64_t cy64 =
+          static_cast<std::int64_t>(std::llround((ss * pt.x() + cc * pt.y()) * inv_res));
+      const int cx = static_cast<int>(std::clamp<std::int64_t>(cx64, -10000000, 10000000));
+      const int cy = static_cast<int>(std::clamp<std::int64_t>(cy64, -10000000, 10000000));
+      const std::int64_t off64 =
+          static_cast<std::int64_t>(cy) * static_cast<std::int64_t>(W) +
+          static_cast<std::int64_t>(cx);
       A.cells.push_back({cx, cy});
-      A.flat_offs.push_back(static_cast<std::int32_t>(cy * W + cx));
+      A.flat_offs.push_back(static_cast<std::int32_t>(
+          std::clamp<std::int64_t>(off64, -2000000000LL, 2000000000LL)));
       if (first_pt) {
         A.min_cx = A.max_cx = cx;
         A.min_cy = A.max_cy = cy;

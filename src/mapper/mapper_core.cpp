@@ -881,6 +881,7 @@ void MapperCore::reconcileFrontendTail(const Pose2& tail_corr, int optimized_kf)
   auto guard = tail.scale_guard;
   const double old_bias = gyro_bias_;
   const auto old_cov = P4_;
+  const int old_failures = consecutive_match_failures_;
   gyro_bias_ = tail.bias;
   P4_(3, 3) = tail.bias_variance;
   double imu_yaw = 0.;
@@ -915,6 +916,7 @@ void MapperCore::reconcileFrontendTail(const Pose2& tail_corr, int optimized_kf)
       // Keep the original rigid correction and the entire previous filter state.
       gyro_bias_ = old_bias;
       P4_ = old_cov;
+      consecutive_match_failures_ = old_failures;
       return;
     }
   }

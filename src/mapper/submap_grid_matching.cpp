@@ -71,7 +71,12 @@ void prepare_bit_reversed_scan(const std::vector<Vec2> & pts, SubmapCorrelativeS
       v >>= 1u;
     }
     if (rev < pts.size()) {
-      ws.ordered_pts.push_back(pts[rev]);
+      const auto & pt = pts[rev];
+      if (std::isfinite(pt.x()) && std::isfinite(pt.y()) &&
+        std::abs(pt.x()) <= 1e5 && std::abs(pt.y()) <= 1e5)
+      {
+        ws.ordered_pts.push_back(pt);
+      }
     }
   }
   ws.rot_gx_f.resize(ws.ordered_pts.size());
@@ -124,12 +129,17 @@ Pose2 correlative_window_search_u8(
         const double gx_d = (center.x + rx - origin_x) * inv_res;
         const double gy_d = (center.y + ry - origin_y) * inv_res;
         if (int_step) {
-          const int gx0 = static_cast<int>(std::floor(gx_d));
-          const int gy0 = static_cast<int>(std::floor(gy_d));
+          const std::int64_t gx0_64 = static_cast<std::int64_t>(std::floor(gx_d));
+          const std::int64_t gy0_64 = static_cast<std::int64_t>(std::floor(gy_d));
+          const int gx0 = static_cast<int>(std::clamp<std::int64_t>(gx0_64, -10000000, 10000000));
+          const int gy0 = static_cast<int>(std::clamp<std::int64_t>(gy0_64, -10000000, 10000000));
           ws.base_gx[static_cast<std::size_t>(i)] = gx0;
           ws.base_gy[static_cast<std::size_t>(i)] = gy0;
-          ws.flat_offs[static_cast<std::size_t>(i)] =
-            static_cast<std::int32_t>(gy0 * width + gx0);
+          const std::int64_t off64 =
+            static_cast<std::int64_t>(gy0) * static_cast<std::int64_t>(width) +
+            static_cast<std::int64_t>(gx0);
+          ws.flat_offs[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(
+            std::clamp<std::int64_t>(off64, -2000000000LL, 2000000000LL));
           min_gx = std::min(min_gx, gx0);
           max_gx = std::max(max_gx, gx0);
           min_gy = std::min(min_gy, gy0);
@@ -356,7 +366,7 @@ ScanDegeneracyInfo analyze_scan_1d_degeneracy(const Scan & scan)
   for (std::size_t i = 0; i + stride < scan.points.size(); ++i) {
     const Vec2 d = scan.points[i + stride] - scan.points[i];
     const double len = d.norm();
-    if (len < 0.08 || len > 1.20) {
+    if (!(len >= 0.08 && len <= 1.20)) {
       continue;
     }
     const Eigen::Vector2d n(-d.y() / len, d.x() / len);
@@ -515,6 +525,9 @@ MatchResult SubmapGrid::matchScan(
       int used_pts = 0;
 
       for (const auto & pt : scan.points) {
+        if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+          continue;
+        }
         const double rx = c * pt.x() - s * pt.y();
         const double ry = s * pt.x() + c * pt.y();
         const double wx = cur.x + rx;
@@ -587,6 +600,9 @@ MatchResult SubmapGrid::matchScan(
       const double cc = std::cos(cand.theta);
       const double cs = std::sin(cand.theta);
       for (const auto & pt : scan.points) {
+        if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+          continue;
+        }
         const double wx = cand.x + cc * pt.x() - cs * pt.y();
         const double wy = cand.y + cs * pt.x() + cc * pt.y();
         double d = 0.0;
@@ -629,6 +645,9 @@ MatchResult SubmapGrid::matchScan(
       double cost = 0.0;
 
       for (const auto & pt : scan.points) {
+        if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+          continue;
+        }
         const double rx = c * pt.x() - s * pt.y();
         const double ry = s * pt.x() + c * pt.y();
         const double wx = cur.x + rx;
@@ -672,6 +691,9 @@ MatchResult SubmapGrid::matchScan(
       const double cc = std::cos(cand.theta);
       const double cs = std::sin(cand.theta);
       for (const auto & pt : scan.points) {
+        if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+          continue;
+        }
         const double wx = cand.x + cc * pt.x() - cs * pt.y();
         const double wy = cand.y + cs * pt.x() + cc * pt.y();
         const double r = 1.0 - match_prob_world(wx, wy, nullptr);
@@ -698,6 +720,9 @@ MatchResult SubmapGrid::matchScan(
   const double c = std::cos(cur.theta);
   const double s = std::sin(cur.theta);
   for (const auto & pt : scan.points) {
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+      continue;
+    }
     const double wx = cur.x + c * pt.x() - s * pt.y();
     const double wy = cur.y + s * pt.x() + c * pt.y();
     const double p = probabilityAtWorld(wx, wy, nullptr);
@@ -840,6 +865,9 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
     int used_pts = 0;
 
     auto accum_beam = [&](double rx, double ry, double wx, double wy) {
+        if (!std::isfinite(wx) || !std::isfinite(wy)) {
+          return;
+        }
         double d = 0.0;
         Eigen::Vector2d grad;
         if (!tsdfAtWorld(wx, wy, d, &grad)) {
@@ -997,6 +1025,9 @@ SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
   const double s = std::sin(cur.theta);
   constexpr double kInvTwoSigma2 = 1.0 / (2.0 * 0.20 * 0.20);
   for (const auto & pt : scan.points) {
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+      continue;
+    }
     const double wx = cur.x + c * pt.x() - s * pt.y();
     const double wy = cur.y + s * pt.x() + c * pt.y();
     const double p = probabilityAtWorld(wx, wy, nullptr);
@@ -1125,6 +1156,9 @@ SubmapGrid::TsdfNormalEquations SubmapGrid::evaluateTsdfNormalEquations(
 
   for (std::size_t i = 0; i < scan.points.size(); i += step) {
     const auto & pt = scan.points[i];
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+      continue;
+    }
     const double rx = c * pt.x() - s * pt.y();
     const double ry = s * pt.x() + c * pt.y();
     const double wx = pose_in_sm.x + rx;

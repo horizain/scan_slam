@@ -19,6 +19,7 @@
 
 #include "gtest/gtest.h"
 #include "scan_slam/common/sim_world.hpp"
+#include "scan_slam/map/bev_feature_index.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
@@ -903,4 +904,63 @@ TEST(SubmapGridTest, DegeneracyAwareCorridorIeskfAndMatchScanNoFrontierDrag)
     EXPECT_GT(mr.covariance(0, 0), 10.0) << "res=" << res;
     EXPECT_LT(mr.covariance(1, 1), 0.05) << "res=" << res;
   }
+}
+
+TEST(SubmapGridTest, NonFiniteAndExtremeOutlierPointsDoNotPoisonMatching) {
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(777);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  SubmapGrid sm(0, Pose2(6.0, 5.0, 0.0), cfg);
+  for (int i = 0; i < 6; ++i) {
+    const Pose2 p(6.0 + 0.05 * i, 5.0, 0.0);
+    sm.insertScan(p, sim::make_scan(wh, p, scfg, rng));
+  }
+
+  const Pose2 gt(6.25, 5.05, 0.02);
+  Scan noisy = sim::make_scan(wh, gt, scfg, rng);
+  noisy.points.emplace_back(std::numeric_limits<double>::quiet_NaN(), 1.0);
+  noisy.points.emplace_back(1.0, std::numeric_limits<double>::infinity());
+  noisy.points.emplace_back(-std::numeric_limits<double>::infinity(), 0.5);
+  noisy.points.emplace_back(1.0e7, -1.0e7);
+
+  const Pose2 prior(6.21, 5.08, 0.04);
+  MatchOptions mopt;
+  mopt.window_lin = 0.25;
+  mopt.window_ang = 0.15;
+  const auto mr = sm.matchScan(prior, noisy, mopt);
+  EXPECT_TRUE(mr.valid);
+  EXPECT_TRUE(std::isfinite(mr.pose.x) && std::isfinite(mr.pose.y) && std::isfinite(mr.pose.theta));
+  EXPECT_TRUE(std::isfinite(mr.score) && std::isfinite(mr.inlier_ratio));
+  EXPECT_NEAR(mr.pose.x, gt.x, 0.04);
+  EXPECT_NEAR(mr.pose.y, gt.y, 0.04);
+
+  Eigen::Matrix4d P4 = Eigen::Matrix4d::Identity() * 0.01;
+  const auto ieskf = sm.matchScanIeskf(prior, P4, noisy, mopt, 0.015);
+  EXPECT_TRUE(ieskf.match.valid);
+  EXPECT_TRUE(std::isfinite(ieskf.match.pose.x) && std::isfinite(ieskf.match.score));
+
+  const auto eq = sm.evaluateTsdfNormalEquations(gt, noisy);
+  EXPECT_GT(eq.used_points, 20);
+  EXPECT_TRUE(eq.H.allFinite() && eq.b.allFinite() && std::isfinite(eq.cost));
+}
+
+TEST(SubmapGridTest, BevFeatureIndexDeduplicatesReindexedSubmap) {
+  BevFeatureIndex idx;
+  std::vector<BevKeypoint> kps(2);
+  kps[0].wx = 1.0;
+  kps[0].wy = 2.0;
+  kps[1].wx = -1.5;
+  kps[1].wy = 0.5;
+  idx.addSubmapFeatures(7, kps);
+  EXPECT_EQ(idx.numIndexedSubmaps(), 1);
+  idx.addSubmapFeatures(7, kps);
+  EXPECT_EQ(idx.numIndexedSubmaps(), 1);
+  idx.removeSubmap(7);
+  EXPECT_EQ(idx.numIndexedSubmaps(), 0);
 }

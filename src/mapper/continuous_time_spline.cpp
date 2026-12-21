@@ -166,8 +166,8 @@ ContinuousTimeResult ContinuousTimeSe2Spline::optimizeScan(
   auto eval_state = [&](const Eigen::VectorXd& xvec, double t_query, int& seg, double B[4],
                         double dB[4], double& px, double& py, double& pth, double& dpx, double& dpy,
                         double& dpth) {
-    const double s_rel =
-        std::clamp((t_query - t0) * inv_dt, 0.0, static_cast<double>(n_segs) - 1e-9);
+    const double raw_s = std::isfinite(t_query) ? ((t_query - t0) * inv_dt) : 0.0;
+    const double s_rel = std::clamp(raw_s, 0.0, static_cast<double>(n_segs) - 1e-9);
     seg = std::clamp(static_cast<int>(std::floor(s_rel)), 0, n_segs - 1);
     const double u = s_rel - static_cast<double>(seg);
     evalCubicBasis(u, inv_dt, B, dB);
@@ -569,8 +569,8 @@ ContinuousTimeResult ContinuousTimeSe2Spline::optimizeWindow(
   auto eval_state = [&](const Eigen::VectorXd& xvec, double t_query, int& seg, double B[4],
                         double dB[4], double& px, double& py, double& pth, double& dpx, double& dpy,
                         double& dpth) {
-    const double s_rel =
-        std::clamp((t_query - t0) * inv_dt, 0.0, static_cast<double>(n_segs) - 1e-9);
+    const double raw_s = std::isfinite(t_query) ? ((t_query - t0) * inv_dt) : 0.0;
+    const double s_rel = std::clamp(raw_s, 0.0, static_cast<double>(n_segs) - 1e-9);
     seg = std::clamp(static_cast<int>(std::floor(s_rel)), 0, n_segs - 1);
     const double u = s_rel - static_cast<double>(seg);
     evalCubicBasis(u, inv_dt, B, dB);

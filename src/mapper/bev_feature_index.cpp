@@ -335,6 +335,7 @@ void BevFeatureIndex::addSubmap(int submap_id, const SubmapGrid & grid)
 
 void BevFeatureIndex::addSubmapFeatures(int submap_id, std::vector<BevKeypoint> features)
 {
+  removeSubmap(submap_id);
   if (features.empty()) {
     return;
   }
