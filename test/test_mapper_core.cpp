@@ -2457,9 +2457,11 @@ TEST(MapperCoreTest, MultiEdgeLocalLoopAddsPairwiseConsistentExtraEdgeAndRejects
 TEST(MapperCoreTest, FinalReprojectionSharpeningAndThinningOptions)
 {
   MapperConfig defaults;
-  EXPECT_DOUBLE_EQ(defaults.reproj_occ_thresh, 0.60);
-  EXPECT_FALSE(defaults.reproj_enable_dynamic_filter);
-  EXPECT_DOUBLE_EQ(defaults.reproj_dynamic_min_static_ratio, 0.25);
+  EXPECT_DOUBLE_EQ(defaults.reproj_grazing_angle_deg, 70.0);
+  EXPECT_EQ(defaults.reproj_min_occ_hits, 3);
+  EXPECT_DOUBLE_EQ(defaults.reproj_occ_thresh, 0.70);
+  EXPECT_TRUE(defaults.reproj_enable_dynamic_filter);
+  EXPECT_DOUBLE_EQ(defaults.reproj_dynamic_min_static_ratio, 0.35);
   EXPECT_FALSE(defaults.reproj_thin_walls);
 
   const auto wh = sloc::sim::make_warehouse(0.05);
@@ -2482,6 +2484,12 @@ TEST(MapperCoreTest, FinalReprojectionSharpeningAndThinningOptions)
   MapperConfig base_cfg;
   base_cfg.enable_loop_closure = false;
   base_cfg.final_map_reproject = true;
+  base_cfg.reproj_occ_thresh = 0.60;
+  base_cfg.reproj_min_occ_hits = 2;
+  base_cfg.reproj_grazing_angle_deg = 75.0;
+  base_cfg.reproj_enable_dynamic_filter = false;
+  base_cfg.reproj_dynamic_min_static_ratio = 0.25;
+  base_cfg.reproj_thin_walls = false;
   MapperCore base_mapper(base_cfg);
   for (int i = 0; i < 12; ++i) {
     const Pose2 gt(2.0 + 0.25 * static_cast<double>(i), 2.0, 0.0);

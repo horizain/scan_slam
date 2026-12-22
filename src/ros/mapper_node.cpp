@@ -176,11 +176,11 @@ void MapperNode::declareParameters() {
   declare_parameter<bool>("final_map_reproject", false);
   declare_parameter<double>("reproj_max_free_ray_range", 8.0);
   declare_parameter<double>("reproj_max_hit_range", 9.5);
-  declare_parameter<double>("reproj_grazing_angle_deg", 75.0);
-  declare_parameter<int>("reproj_min_occ_hits", 2);
-  declare_parameter<double>("reproj_occ_thresh", 0.60);
-  declare_parameter<bool>("reproj_enable_dynamic_filter", false);
-  declare_parameter<double>("reproj_dynamic_min_static_ratio", 0.25);
+  declare_parameter<double>("reproj_grazing_angle_deg", 70.0);
+  declare_parameter<int>("reproj_min_occ_hits", 3);
+  declare_parameter<double>("reproj_occ_thresh", 0.70);
+  declare_parameter<bool>("reproj_enable_dynamic_filter", true);
+  declare_parameter<double>("reproj_dynamic_min_static_ratio", 0.35);
   declare_parameter<bool>("reproj_thin_walls", false);
   declare_parameter<bool>("enable_map_auto_align", false);
   declare_parameter<bool>("enable_imu_scale_guard", true);

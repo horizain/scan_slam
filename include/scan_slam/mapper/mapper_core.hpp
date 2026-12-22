@@ -160,12 +160,12 @@ struct MapperConfig {
   bool final_map_reproject{true};         // saveMapYaml 默认启用全关键帧终态重投影
   double reproj_max_free_ray_range{8.0};  // 终态重投影自由空间截断距离 (m)
   double reproj_max_hit_range{9.5};       // 终态重投影障碍命中截断距离 (m)
-  double reproj_grazing_angle_deg{75.0};  // 终态重投影掠射角剔除阈值 (deg, <=0 关闭)
-  int reproj_min_occ_hits{2};             // 终态重投影占据格最少命中帧数
-  double reproj_occ_thresh{0.60};         // 终态重投影占据概率阈值（0.70 更锐利）
-  bool reproj_enable_dynamic_filter{false};       // 终态重投影是否启用动态鬼影过滤
-  double reproj_dynamic_min_static_ratio{0.25};   // 终态动态过滤最低静态命中占比
-  bool reproj_thin_walls{false};          // 可选：导出前 Zhang-Suen 单像素细化（仅展示/存档用）
+  double reproj_grazing_angle_deg{70.0};  // 终态重投影掠射角剔除阈值 (deg, <=0 关闭；实机 A/B 优选)
+  int reproj_min_occ_hits{3};             // 终态重投影占据格最少命中帧数（实机 A/B 优选）
+  double reproj_occ_thresh{0.70};         // 终态重投影占据概率阈值（实机 A/B 优选）
+  bool reproj_enable_dynamic_filter{true};        // 终态重投影动态鬼影过滤（实机 A/B 优选）
+  double reproj_dynamic_min_static_ratio{0.35};   // 终态动态过滤最低静态命中占比（实机 A/B 优选）
+  bool reproj_thin_walls{false};          // 可选：导出前 Zhang-Suen 单像素细化（仅展示/存档用，默认关）
   bool enable_map_auto_align{false};      // 导出前自动按主墙轴拉平地图与位姿图
   PoseGraphOptions graph_opt{};
 
