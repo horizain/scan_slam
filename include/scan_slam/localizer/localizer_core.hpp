@@ -229,6 +229,8 @@ private:
     double ema_score{0.0};
     int eval_count{0};
     Pose2 seed_pose{};
+    Pose2 seed_odom{};
+    bool has_seed_odom{false};
     bool seeded_ambiguous{false};
     bool from_global_search{false};
     bool needs_confirmation{false};

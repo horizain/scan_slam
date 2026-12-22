@@ -575,6 +575,19 @@ bool LocalizerCore::try_promote_hypotheses(
         best_mr.pose.y - best_h.seed_pose.y);
       const double net_rot = std::abs(
         wrap_angle(best_mr.pose.theta - best_h.seed_pose.theta));
+      // 物理位移一致性硬约束：若多帧确认期间假设自身平移与轮式里程计实际位移明显失配
+      // （> max(0.30m, 0.50*odom_disp)），说明该假设位于 1D 走廊等滑移退化盆地，拒绝本次晋升。
+      if (has_odom_ && best_h.has_seed_odom && best_h.eval_count >= 2 &&
+        best_h.from_global_search)
+      {
+        const Pose2 odom_delta = best_h.seed_odom.inverse() * last_odom_;
+        const double odom_disp = odom_delta.trans().norm();
+        const double slip_m = std::abs(net_disp - odom_disp);
+        if (slip_m > std::max(0.30, 0.50 * odom_disp)) {
+          prune_dead_hypotheses();
+          return false;
+        }
+      }
       if (!first_fix_ && best_h.seeded_ambiguous &&
         (cfg_.cold_ambig_min_disp_m > 0.0 || cfg_.cold_ambig_min_rot_rad > 0.0))
       {
@@ -948,6 +961,8 @@ void LocalizerCore::seed_ambiguous_hypotheses(
     Hypothesis h;
     h.pose = d.pose;
     h.seed_pose = d.pose;
+    h.seed_odom = last_odom_;
+    h.has_seed_odom = has_odom_;
     h.log_weight = 6.0 * std::log(std::max(d.eff_score, 0.05) / p_bg);
     h.confirm_count = (d.eff_score >= cfg_.hyp_min_score &&
       d.inlier >= cfg_.hyp_min_inlier) ? 1 : 0;
