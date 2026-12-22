@@ -2453,3 +2453,76 @@ TEST(MapperCoreTest, MultiEdgeLocalLoopAddsPairwiseConsistentExtraEdgeAndRejects
   ASSERT_TRUE(single.found);
   EXPECT_TRUE(single.extra_edges.empty());
 }
+
+TEST(MapperCoreTest, FinalReprojectionSharpeningAndThinningOptions)
+{
+  MapperConfig defaults;
+  EXPECT_DOUBLE_EQ(defaults.reproj_occ_thresh, 0.60);
+  EXPECT_FALSE(defaults.reproj_enable_dynamic_filter);
+  EXPECT_DOUBLE_EQ(defaults.reproj_dynamic_min_static_ratio, 0.25);
+  EXPECT_FALSE(defaults.reproj_thin_walls);
+
+  const auto wh = sloc::sim::make_warehouse(0.05);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.015;
+  std::mt19937 rng(7);
+
+  auto count_occ = [](const OccupancyGrid & g) {
+    int n = 0;
+    for (const auto c : g.cells) {
+      if (c == 100) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  MapperConfig base_cfg;
+  base_cfg.enable_loop_closure = false;
+  base_cfg.final_map_reproject = true;
+  MapperCore base_mapper(base_cfg);
+  for (int i = 0; i < 12; ++i) {
+    const Pose2 gt(2.0 + 0.25 * static_cast<double>(i), 2.0, 0.0);
+    const Scan sc = sloc::sim::make_scan(wh, gt, scfg, rng);
+    (void)base_mapper.processScan(0.1 * static_cast<double>(i), sc, gt);
+  }
+  const OccupancyGrid base_map = base_mapper.buildGlobalMap(true);
+  const int base_occ = count_occ(base_map);
+  ASSERT_GT(base_occ, 50);
+
+  MapperConfig sharp_cfg = base_cfg;
+  sharp_cfg.reproj_occ_thresh = 0.70;
+  sharp_cfg.reproj_min_occ_hits = 3;
+  sharp_cfg.reproj_grazing_angle_deg = 70.0;
+  sharp_cfg.reproj_enable_dynamic_filter = true;
+  sharp_cfg.reproj_dynamic_min_static_ratio = 0.35;
+  MapperCore sharp_mapper(sharp_cfg);
+  rng.seed(7);
+  for (int i = 0; i < 12; ++i) {
+    const Pose2 gt(2.0 + 0.25 * static_cast<double>(i), 2.0, 0.0);
+    const Scan sc = sloc::sim::make_scan(wh, gt, scfg, rng);
+    (void)sharp_mapper.processScan(0.1 * static_cast<double>(i), sc, gt);
+  }
+  const OccupancyGrid sharp_map = sharp_mapper.buildGlobalMap(true);
+  const int sharp_occ = count_occ(sharp_map);
+  EXPECT_GT(sharp_occ, 0);
+  EXPECT_LE(sharp_occ, base_occ);
+
+  MapperConfig thin_cfg = sharp_cfg;
+  thin_cfg.reproj_thin_walls = true;
+  MapperCore thin_mapper(thin_cfg);
+  rng.seed(7);
+  for (int i = 0; i < 12; ++i) {
+    const Pose2 gt(2.0 + 0.25 * static_cast<double>(i), 2.0, 0.0);
+    const Scan sc = sloc::sim::make_scan(wh, gt, scfg, rng);
+    (void)thin_mapper.processScan(0.1 * static_cast<double>(i), sc, gt);
+  }
+  const OccupancyGrid thin_map = thin_mapper.buildGlobalMap(true);
+  const int thin_occ = count_occ(thin_map);
+  EXPECT_GT(thin_occ, 0);
+  EXPECT_LE(thin_occ, sharp_occ);
+  EXPECT_EQ(thin_map.width, sharp_map.width);
+  EXPECT_EQ(thin_map.height, sharp_map.height);
+}

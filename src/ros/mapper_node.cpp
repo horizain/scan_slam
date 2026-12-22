@@ -178,6 +178,10 @@ void MapperNode::declareParameters() {
   declare_parameter<double>("reproj_max_hit_range", 9.5);
   declare_parameter<double>("reproj_grazing_angle_deg", 75.0);
   declare_parameter<int>("reproj_min_occ_hits", 2);
+  declare_parameter<double>("reproj_occ_thresh", 0.60);
+  declare_parameter<bool>("reproj_enable_dynamic_filter", false);
+  declare_parameter<double>("reproj_dynamic_min_static_ratio", 0.25);
+  declare_parameter<bool>("reproj_thin_walls", false);
   declare_parameter<bool>("enable_map_auto_align", false);
   declare_parameter<bool>("enable_imu_scale_guard", true);
   declare_parameter<bool>("enable_joint_calib_opt", false);
@@ -356,6 +360,11 @@ bool MapperNode::buildPipelineConfig(MapperPipelineConfig& out) const {
   cfg.core.reproj_max_hit_range = get_parameter("reproj_max_hit_range").as_double();
   cfg.core.reproj_grazing_angle_deg = get_parameter("reproj_grazing_angle_deg").as_double();
   cfg.core.reproj_min_occ_hits = static_cast<int>(get_parameter("reproj_min_occ_hits").as_int());
+  cfg.core.reproj_occ_thresh = get_parameter("reproj_occ_thresh").as_double();
+  cfg.core.reproj_enable_dynamic_filter = get_parameter("reproj_enable_dynamic_filter").as_bool();
+  cfg.core.reproj_dynamic_min_static_ratio =
+      get_parameter("reproj_dynamic_min_static_ratio").as_double();
+  cfg.core.reproj_thin_walls = get_parameter("reproj_thin_walls").as_bool();
   cfg.core.enable_map_auto_align = get_parameter("enable_map_auto_align").as_bool();
   cfg.core.enable_imu_scale_guard = get_parameter("enable_imu_scale_guard").as_bool();
   cfg.core.graph_opt.enable_joint_calib_opt = get_parameter("enable_joint_calib_opt").as_bool();

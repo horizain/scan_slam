@@ -577,6 +577,81 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot& sn
   return grid;
 }
 
+namespace {
+
+void thinOccupiedWallsZhangSuen(OccupancyGrid& grid, int max_iters = 4) {
+  const int w = grid.width;
+  const int h = grid.height;
+  if (w < 3 || h < 3 || grid.cells.size() != static_cast<std::size_t>(w) * static_cast<std::size_t>(h)) {
+    return;
+  }
+  const std::size_t n = grid.cells.size();
+  std::vector<std::uint8_t> bw(n, 0u);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (grid.cells[i] == 100) {
+      bw[i] = 1u;
+    }
+  }
+  std::vector<std::size_t> to_clear;
+  to_clear.reserve(n / 16u);
+  for (int iter = 0; iter < max_iters; ++iter) {
+    bool changed = false;
+    for (int step = 0; step < 2; ++step) {
+      to_clear.clear();
+      for (int y = 1; y + 1 < h; ++y) {
+        const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        for (int x = 1; x + 1 < w; ++x) {
+          const std::size_t idx = row + static_cast<std::size_t>(x);
+          if (bw[idx] == 0u) {
+            continue;
+          }
+          const std::uint8_t p2 = bw[idx - static_cast<std::size_t>(w)];
+          const std::uint8_t p3 = bw[idx - static_cast<std::size_t>(w) + 1u];
+          const std::uint8_t p4 = bw[idx + 1u];
+          const std::uint8_t p5 = bw[idx + static_cast<std::size_t>(w) + 1u];
+          const std::uint8_t p6 = bw[idx + static_cast<std::size_t>(w)];
+          const std::uint8_t p7 = bw[idx + static_cast<std::size_t>(w) - 1u];
+          const std::uint8_t p8 = bw[idx - 1u];
+          const std::uint8_t p9 = bw[idx - static_cast<std::size_t>(w) - 1u];
+          const int nb = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+          if (nb < 2 || nb > 6) {
+            continue;
+          }
+          const int tr = (p2 == 0u && p3 == 1u) + (p3 == 0u && p4 == 1u) +
+                         (p4 == 0u && p5 == 1u) + (p5 == 0u && p6 == 1u) +
+                         (p6 == 0u && p7 == 1u) + (p7 == 0u && p8 == 1u) +
+                         (p8 == 0u && p9 == 1u) + (p9 == 0u && p2 == 1u);
+          if (tr != 1) {
+            continue;
+          }
+          const bool ok = (step == 0)
+                              ? ((p2 * p4 * p6) == 0 && (p4 * p6 * p8) == 0)
+                              : ((p2 * p4 * p8) == 0 && (p2 * p6 * p8) == 0);
+          if (ok) {
+            to_clear.push_back(idx);
+          }
+        }
+      }
+      if (!to_clear.empty()) {
+        for (const std::size_t idx : to_clear) {
+          bw[idx] = 0u;
+        }
+        changed = true;
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    if (grid.cells[i] == 100 && bw[i] == 0u) {
+      grid.cells[i] = 0;
+    }
+  }
+}
+
+}  // namespace
+
 OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const {
   const ScopedThreadName scoped_name("smap_mapbuild");
   if (keyframes_.empty() && finished_submaps_.empty()) {
@@ -585,7 +660,9 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const {
   // 历史会话仅有压缩子图，单独重投影本次扫描会丢失整个历史区域。
   if (force_reproject && keyframes_.size() == graph_.numNodes()) {
     SubmapConfig reproj_cfg = cfg_.submap;
-    reproj_cfg.enable_dynamic_filter = false;
+    reproj_cfg.enable_dynamic_filter = cfg_.reproj_enable_dynamic_filter;
+    reproj_cfg.dynamic_min_static_ratio =
+        std::clamp(cfg_.reproj_dynamic_min_static_ratio, 0.0, 1.0);
     reproj_cfg.dedup_log_odds_per_scan = true;
     reproj_cfg.use_tsdf_matching = false;
     if (reproj_cfg.max_free_ray_range <= 0.0 && cfg_.reproj_max_free_ray_range > 0.0) {
@@ -596,7 +673,8 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const {
     }
     reproj_cfg.hit_prob = std::max(reproj_cfg.hit_prob, 0.68);
     reproj_cfg.miss_prob = std::max(reproj_cfg.miss_prob, 0.42);
-    reproj_cfg.occ_thresh = std::max(reproj_cfg.occ_thresh, 0.60);
+    reproj_cfg.occ_thresh =
+        std::max(reproj_cfg.occ_thresh, std::clamp(cfg_.reproj_occ_thresh, 0.50, 0.99));
     if (keyframes_.size() >= 10u && cfg_.reproj_min_occ_hits > 1) {
       reproj_cfg.min_occ_hits = std::max(reproj_cfg.min_occ_hits, cfg_.reproj_min_occ_hits);
     }
@@ -657,7 +735,11 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const {
                                 : kf_scan;
       global_grid.insertScan(graph_.nodePose(kf.id), filtered);
     }
-    return global_grid.toOccupancyGrid();
+    OccupancyGrid grid = global_grid.toOccupancyGrid();
+    if (cfg_.reproj_thin_walls) {
+      thinOccupiedWallsZhangSuen(grid);
+    }
+    return grid;
   }
   return buildGlobalMapFromSnapshot(captureGlobalMapSnapshot());
 }

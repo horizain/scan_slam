@@ -121,6 +121,13 @@ struct EvalArgs
   int joint_calib_override{-1};  // -1 按 profile 默认，0 强制关闭，1 强制开启
   int ieskf_override{-1};        // -1 按 profile 默认，0 强制关闭，1 强制开启
   int local_smoother_override{-1};  // -1 按 profile 默认，0 强制关闭，1 强制开启
+  bool final_reproject{false};
+  double reproj_occ_thresh{-1.0};
+  int reproj_min_occ_hits{-1};
+  double reproj_grazing_angle_deg{-1.0};
+  bool reproj_dynamic_filter{false};
+  double reproj_dynamic_min_static_ratio{-1.0};
+  bool reproj_thin_walls{false};
 };
 
 double read_peak_rss_mb()
@@ -767,12 +774,29 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.local_smoother_override = 1;
     } else if (arg == "--no-local-smoother") {
       a.local_smoother_override = 0;
+    } else if (arg == "--final-reproject") {
+      a.final_reproject = true;
+    } else if (arg == "--reproj-occ-thresh") {
+      a.reproj_occ_thresh = std::stod(need_val(arg));
+    } else if (arg == "--reproj-min-hits") {
+      a.reproj_min_occ_hits = std::stoi(need_val(arg));
+    } else if (arg == "--reproj-grazing-deg") {
+      a.reproj_grazing_angle_deg = std::stod(need_val(arg));
+    } else if (arg == "--reproj-dynamic-filter") {
+      a.reproj_dynamic_filter = true;
+    } else if (arg == "--reproj-dynamic-min-static-ratio") {
+      a.reproj_dynamic_min_static_ratio = std::stod(need_val(arg));
+    } else if (arg == "--reproj-thin-walls") {
+      a.reproj_thin_walls = true;
     } else if (arg == "-h" || arg == "--help") {
       std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds|.slocraw> "
                 << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
                 << "[--profile lite|pro|max] [--sync] [--no-odom] "
                 << "[--joint-calib | --no-joint-calib] [--ieskf | --no-ieskf] "
                 << "[--local-smoother | --no-local-smoother] "
+                << "[--final-reproject] [--reproj-occ-thresh <p>] [--reproj-min-hits <n>] "
+                << "[--reproj-grazing-deg <deg>] [--reproj-dynamic-filter] "
+                << "[--reproj-dynamic-min-static-ratio <r>] [--reproj-thin-walls] "
                 << "[--gnc-tls | --no-gnc-tls] "
                 << "[--realtime | --rate <mult>] [--max-gap-s <sec>] [--drop-late] "
                 << "[--control-sock <path>] [--enable-governor] "
@@ -839,6 +863,27 @@ int main(int argc, char ** argv)
   }
   if (args.local_smoother_override >= 0) {
     pcfg.core.local_smoother.enabled = (args.local_smoother_override == 1);
+  }
+  if (args.final_reproject) {
+    pcfg.core.final_map_reproject = true;
+  }
+  if (args.reproj_occ_thresh > 0.0) {
+    pcfg.core.reproj_occ_thresh = args.reproj_occ_thresh;
+  }
+  if (args.reproj_min_occ_hits > 0) {
+    pcfg.core.reproj_min_occ_hits = args.reproj_min_occ_hits;
+  }
+  if (args.reproj_grazing_angle_deg >= 0.0) {
+    pcfg.core.reproj_grazing_angle_deg = args.reproj_grazing_angle_deg;
+  }
+  if (args.reproj_dynamic_filter) {
+    pcfg.core.reproj_enable_dynamic_filter = true;
+  }
+  if (args.reproj_dynamic_min_static_ratio >= 0.0) {
+    pcfg.core.reproj_dynamic_min_static_ratio = args.reproj_dynamic_min_static_ratio;
+  }
+  if (args.reproj_thin_walls) {
+    pcfg.core.reproj_thin_walls = true;
   }
   pcfg.enable_resource_governor = args.enable_governor;
   pcfg.control_socket_path = args.control_sock_path;
