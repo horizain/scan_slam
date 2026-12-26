@@ -51,8 +51,10 @@ struct ColdQuery {
   double margin{.08};
 };
 
-// Check the entire free portion of each beam before a single-frame cold fix.
-bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& scan);
+// A candidate can remain in competition without being safe to lock.
+// Pass the covariance at lock time to also check translation observability.
+bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& scan,
+                       const Cov3* lock_cov = nullptr);
 
 GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, double budget_ms,
                               bool* lacks_structure = nullptr);
@@ -64,6 +66,7 @@ struct ColdStartStep {
   enum Phase { kDisabled, kCollecting, kSearching, kConfirming };
   Phase phase{kDisabled};
   Pose2 prior{};
+  std::optional<double> stationary_stamp{};
 };
 
 // Accessed only under the pipeline state lock. Worker snapshots share immutable
@@ -74,6 +77,23 @@ class ColdStartRecovery {
                        const std::shared_ptr<const MapField>& field, AsyncGlobalWorker& worker,
                        double base_budget_ms, int& timeout_streak);
   void reset();
+  bool stationary(double stamp) const {
+    if (views_.size() != 1 || stamp != previous_stamp_ || stamp <= last_view_stamp_) return false;
+    return still_ || (settling_ && stamp - settling_->stamp >= .6);
+  }
+  bool stationary_since(double start, double stamp) const {
+    return stationary(stamp) && start < stamp &&
+           start >= (still_ ? last_view_stamp_ : settling_->stamp);
+  }
+  bool settling(double stamp) const {
+    return settling_ && stamp == previous_stamp_ && !stationary(stamp);
+  }
+  void mark_stationary_request() { request_odom_ = previous_; }
+  std::optional<Pose2> request_delta(double stamp) const {
+    if (!request_odom_ || stamp != previous_stamp_) return {};
+    return request_odom_->inverse() * previous_;
+  }
+  void note_timeout(const GlobalWorkerResult& reply, double base_budget_ms);
   // No budget means that a fresh multi-view query is waiting for this slot.
   std::optional<double> single_frame_budget(double stamp, double budget_ms) const;
 
@@ -87,12 +107,21 @@ class ColdStartRecovery {
   Pose2 previous_;
   double previous_stamp_{-1e18};
   double last_view_stamp_{-1e18};
+  std::optional<Pose2> request_odom_;
+  struct Settling {
+    Pose2 anchor;
+    double stamp;
+  };
+  std::optional<Settling> settling_;
+  bool still_{true};
+  double still_budget_ms_{0.};
   bool ready_{false};
   bool waiting_{false};
   bool active_{false};
   bool lacks_structure_{false};
   bool missed_confirmation_{false};
   double last_motion_stamp_{-1e18};
+  double defer_single_until_{-1e18};
   std::weak_ptr<const MapField> field_;
   struct Seed {
     Pose2 pose;

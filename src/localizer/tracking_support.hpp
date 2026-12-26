@@ -31,6 +31,12 @@ struct TrackingFit {
 
 bool agrees_with_wheel(const Pose2& pose, const Pose2& wheel);
 
+// Only for an established track. The failed IESKF estimate is a consistency
+// check, never the returned observation or covariance.
+std::optional<MatchResult> try_single_grid_fit(
+    const Matcher& matcher, const MapField& field, const Scan& scan, const Pose2& pred,
+    const FieldGnMatcher::IeskfResult& attempt, const MatchOptions& opt, const CoreConfig& cfg);
+
 std::optional<TrackingFit> fit_balanced(const MapField& field, const Pose2& prior, const Scan& scan,
                                         const CoreConfig& cfg, bool confirming);
 

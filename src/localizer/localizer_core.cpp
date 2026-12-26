@@ -548,7 +548,13 @@ CoreOutput LocalizerCore::on_scan(const Scan& scan) {
     used_ieskf = true;
   }
   if (!used_ieskf) {
-    mr = matcher_->match(*field_, pred, *active_scan, active_opt);
+    std::optional<MatchResult> fast;
+    if (try_ieskf && has_odom_ && !reject_streak_ && hypotheses_.empty() &&
+        !has_mahal_soft_cand_ && !has_external_anchor_) {
+      fast = detail::try_single_grid_fit(*matcher_, *field_, *active_scan, pred, ieskf_res,
+                                         active_opt, cfg_);
+    }
+    mr = fast ? *fast : matcher_->match(*field_, pred, *active_scan, active_opt);
   }
   auto is_mr_finite = [](const MatchResult& r) {
     return r.valid && is_finite_pose(r.pose) && std::isfinite(r.score) &&

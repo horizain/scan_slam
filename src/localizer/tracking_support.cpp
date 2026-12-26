@@ -181,6 +181,33 @@ bool agrees_with_wheel(const Pose2& pose, const Pose2& wheel) {
   return close_to(pose, wheel, .18, .065);
 }
 
+std::optional<MatchResult> try_single_grid_fit(
+    const Matcher& matcher, const MapField& field, const Scan& scan, const Pose2& pred,
+    const FieldGnMatcher::IeskfResult& attempt, const MatchOptions& opt, const CoreConfig& cfg) {
+  // Keep the entire coarse window and the final full-scan GN fit. The
+  // intermediate fine grid is expensive on dense scans, and redundant
+  // when both the wheel prediction and the filter point at the same peak.
+  const auto strong = [&](const MatchResult& m) {
+    return m.valid && is_finite_pose(m.pose) && is_valid_spd_cov3(m.covariance) &&
+           m.score >= std::max({.80, cfg.min_score, cfg.ieskf_fallback_min_score}) &&
+           m.inlier_ratio >= std::max({.70, cfg.min_inlier_ratio, cfg.ieskf_fallback_min_inlier}) &&
+           close_to(m.pose, pred, std::min(.10, opt.window_lin), std::min(.05, opt.window_ang));
+  };
+  if (!opt.correlative_two_stage || !cfg.use_visibility_check || !supports_cold_scan(scan) ||
+      attempt.converged || !strong(attempt.match) || !dynamic_cast<const ComposedMatcher*>(&matcher))
+    return {};
+  auto coarse = opt;
+  coarse.correlative_two_stage = false;
+  // Use one translation sample per cell, as in dense recovery. Keep the
+  // search window unchanged and bound the speculative GN iterations.
+  coarse.step_lin = std::max(coarse.step_lin, std::min(.05, field.grid().resolution));
+  coarse.step_ang = std::max(coarse.step_ang, .04);
+  coarse.max_iterations = std::min(coarse.max_iterations, 10);
+  const auto fit = matcher.match(field, pred, scan, coarse);
+  if (!strong(fit) || !close_to(fit.pose, attempt.match.pose, .06, .03)) return {};
+  return fit;
+}
+
 std::optional<TrackingFit> fit_balanced(const MapField& field, const Pose2& prior, const Scan& scan,
                                         const CoreConfig& cfg, bool confirming) {
   if (!supports_cold_scan(scan) || cfg.min_inlier_ratio > CoreConfig{}.min_inlier_ratio)

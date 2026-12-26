@@ -83,7 +83,8 @@ class AsyncGlobalWorker {
   std::uint64_t submit(double stamp_s, std::shared_ptr<const MapField> field, Scan scan,
                        double max_time_ms_override = -1.0,
                        std::shared_ptr<const SubmapAtlas> atlas = nullptr,
-                       std::shared_ptr<const detail::ColdQuery> cold = nullptr);
+                       std::shared_ptr<const detail::ColdQuery> cold = nullptr,
+                       bool stationary_retry = false);
 
   // 实时线程调用：非阻塞拉取最新完成的重定位结果（兼容任意类型）
   bool poll_result(GlobalWorkerResult& out);
@@ -124,6 +125,7 @@ class AsyncGlobalWorker {
     std::shared_ptr<const SubmapAtlas> atlas;
     Scan scan;
     std::shared_ptr<const detail::ColdQuery> cold;
+    bool stationary_retry{false};
   };
 
   void apply_thread_isolation();

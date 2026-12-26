@@ -193,7 +193,8 @@ void AsyncGlobalWorker::invalidate() {
 std::uint64_t AsyncGlobalWorker::submit(double stamp_s, std::shared_ptr<const MapField> field,
                                         Scan scan, double max_time_ms_override,
                                         std::shared_ptr<const SubmapAtlas> atlas,
-                                        std::shared_ptr<const detail::ColdQuery> cold) {
+                                        std::shared_ptr<const detail::ColdQuery> cold,
+                                        bool stationary_retry) {
   std::uint64_t id = 0;
   {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -214,6 +215,7 @@ std::uint64_t AsyncGlobalWorker::submit(double stamp_s, std::shared_ptr<const Ma
     pending_job_.atlas = std::move(atlas);
     pending_job_.scan = std::move(scan);
     pending_job_.cold = std::move(cold);
+    pending_job_.stationary_retry = stationary_retry;
     has_pending_ = true;
     busy_.store(true, std::memory_order_release);
   }
@@ -417,14 +419,20 @@ void AsyncGlobalWorker::worker_loop() {
         // the original scan for angular resolution and full candidate scoring.
         int stride = std::max(1, local_cfg.beams_subsample);
         if (limited) {
-          constexpr std::size_t kProposalBeams = 256;
+          // Only a stationary retry after a timed-out solve uses a
+          // sparser proposal. Keep full angular resolution, all modes,
+          // full-scan polishing and the live visibility check.
+          const std::size_t proposal_beams = job.stationary_retry ? 128 : 256;
           const auto n = job.scan.points.size();
-          const auto required = n / kProposalBeams + (n % kProposalBeams != 0);
+          const auto required = n / proposal_beams + (n % proposal_beams != 0);
           stride = std::max(stride, static_cast<int>(std::min<std::size_t>(
                                         required, std::numeric_limits<int>::max())));
         }
         const double before_build = remaining_ms();
-        bool use_bev = local_cfg.enable_bev_recall && (!limited || before_build > 0.0) &&
+        // Map BEV must run a full-map check anyway. Spend the backed-off
+        // retry on the full B&B search without the extra anchor searches.
+        bool use_bev = !job.stationary_retry && local_cfg.enable_bev_recall &&
+                       (!limited || before_build > 0.0) &&
                        MapBevIndex::eligible(job.scan, stride, local_cfg.bev_top_k, before_build);
         if (use_bev && cached_bev_field_.lock() != job.field) {
           cached_bev_field_.reset();

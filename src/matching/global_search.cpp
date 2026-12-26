@@ -551,7 +551,15 @@ void refine_and_dedup_bnb_hypotheses(const MapField& field, const OccupancyGrid&
   };
   std::vector<Refined> refined;
   refined.reserve(hyps.size());
-  std::vector<Eigen::Vector2d> rot_pts;
+  // The 25 translations for each heading differ by whole cells. Round
+  // interior points once. At half cells, edges and unknown cells preserve
+  // the original floating-point lookup (including thin-wall correction).
+  struct RotatedPoint {
+    double x, y;
+    int center;
+  };
+  const auto* like = field.likeData();
+  std::vector<RotatedPoint> rot_pts;
   rot_pts.reserve(valid_pts.size());
   // 按粗分降序排列，确保时间熔断触发时优先精修最高分候选
   std::sort(hyps.begin(), hyps.end(),
@@ -586,7 +594,19 @@ void refine_and_dedup_bnb_hypotheses(const MapField& field, const OccupancyGrid&
       const double ss = std::sin(th) * inv_res;
       rot_pts.clear();
       for (const auto& pt : valid_pts) {
-        rot_pts.emplace_back(g0x + cc * pt.x() - ss * pt.y(), g0y + ss * pt.x() + cc * pt.y());
+        const double x = g0x + cc * pt.x() - ss * pt.y();
+        const double y = g0y + ss * pt.x() + cc * pt.y();
+        int center = -1;
+        if (x >= 2 && y >= 2 && x < grid.width - 3 && y < grid.height - 3) {
+          const int ix = static_cast<int>(std::lround(x));
+          const int iy = static_cast<int>(std::lround(y));
+          // Dimensions are bounded by int16_t. This excludes rounding
+          // across a half-integer even after adding the largest offset.
+          if (std::abs(ix - x) < .5 - 1e-10 && std::abs(iy - y) < .5 - 1e-10) {
+            center = iy * grid.width + ix;
+          }
+        }
+        rot_pts.push_back({x, y, center});
       }
       for (int dy = -2; dy <= 2; ++dy) {
         const double dy_d = static_cast<double>(dy);
@@ -596,7 +616,13 @@ void refine_and_dedup_bnb_hypotheses(const MapField& field, const OccupancyGrid&
           double sc_sum = 0.0;
           bool pruned = false;
           for (std::size_t pi = 0; pi < n_valid; ++pi) {
-            sc_sum += field.surfaceLikelihoodAtF(rot_pts[pi].x() + dx_d, rot_pts[pi].y() + dy_d);
+            const auto& pt = rot_pts[pi];
+            const int cell = pt.center + dy * grid.width + dx;
+            if (pt.center >= 0 && grid.cells[cell] >= 0) {
+              sc_sum += like[cell];
+            } else {
+              sc_sum += field.surfaceLikelihoodAtF(pt.x + dx_d, pt.y + dy_d);
+            }
             if (((pi + 1u) & 15u) == 0u && best_sc > 0.0 &&
                 sc_sum + static_cast<double>(n_valid - 1u - pi) <= need_sum) {
               pruned = true;

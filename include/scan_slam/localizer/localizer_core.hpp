@@ -31,6 +31,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "scan_slam/common/intensity_layer.hpp"
@@ -367,6 +368,18 @@ private:
   bool has_mahal_soft_cand_{false};
   Pose2 mahal_soft_cand_pose_{};
 
+  struct StillRetry
+  {
+    GlobalResult search;
+    Pose2 winner;
+    double stamp;
+
+    bool agrees(const Pose2 & pose) const
+    {
+      return (pose.trans() - winner.trans()).norm() <= .12 &&
+             std::abs(wrap_angle(pose.theta - winner.theta)) <= .05;
+    }
+  };
   struct LocalRecovery
   {
     Pose2 pose;
@@ -374,6 +387,7 @@ private:
     int count{0};
     int warmup{0};
     bool rejected{false};
+    std::optional<StillRetry> still;
   };
   LocalRecovery local_recovery_;
   struct TrackingAnchor
@@ -405,7 +419,8 @@ private:
   };
   std::deque<RecoveryView> recovery_views_;
   void remember_recovery_view(const Scan & scan);
-  bool supports_new_basin(const Pose2 & pose, const Scan & scan) const;
+  bool supports_new_basin(
+    const Pose2 & pose, const Scan & scan, const Cov3 * lock_cov = nullptr) const;
 
   std::vector<Hypothesis> hypotheses_;
   std::deque<bool> anomaly_window_;

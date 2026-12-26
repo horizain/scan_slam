@@ -420,6 +420,240 @@ TEST_F(ColdStartTest, MotionBetweenSamplesKeepsASeedUntilTheNextView) {
   EXPECT_EQ(recovery.single_frame_budget(3.6, 4000.), 4000.);
 }
 
+TEST_F(ColdStartTest, StationarySearchRechecksLiveGeometryWithoutAnotherGlobalVote) {
+  const auto& v = query.views.front();
+  // A temporary obstacle shortens the longest tenth of the scan. Most
+  // endpoints still match, but long-range evidence contradicts the fix.
+  Scan blocked = *v.scan;
+  std::vector<double> ranges;
+  for (const auto& p : blocked.points) {
+    ranges.push_back(p.norm());
+  }
+  std::sort(ranges.begin(), ranges.end());
+  const auto cutoff = ranges[9 * ranges.size() / 10];
+  for (auto& p : blocked.points) {
+    if (p.norm() >= cutoff) {
+      p -= .6 * p.normalized();
+    }
+  }
+  for (int boundary = 0; boundary < 4; ++boundary) {
+    SCOPED_TRACE(boundary);
+    PipelineConfig cfg;
+    cfg.global_worker.max_time_ms = 0.;
+    cfg.global_worker.enable_bev_recall = false;
+    cfg.global_retry_cooldown_s = 15.;
+    cfg.enable_resource_governor = cfg.blackbox.enabled = false;
+    LocalizerPipeline pipe(cfg);
+    ASSERT_TRUE(pipe.load_map(room(false)));
+    ASSERT_TRUE(pipe.request_global(true, 10.));
+    ASSERT_FALSE(pipe.process_scan_with_odom(10., *v.scan, true, {}).accepted);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!pipe.diagnostics_snapshot().worker_completed &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(pipe.diagnostics_snapshot().worker_completed, 1u);
+    const auto rejected = pipe.process_scan_with_odom(10.1, blocked, true, {});
+    EXPECT_FALSE(rejected.accepted);
+    EXPECT_GE(rejected.score, .85);
+    EXPECT_FALSE(pipe.process_scan_with_odom(10.2, blocked, true, {}).accepted);
+    if (boundary == 3) {
+      for (int i = 1; i <= 6; ++i) {
+        EXPECT_FALSE(pipe.process_scan_with_odom(10.2 + .5 * i, blocked, true, {}).accepted);
+      }
+    }
+    const double stamp = boundary == 2 ? 12. : (boundary == 3 ? 13.3 : 10.3);
+    const Pose2 wheel(boundary == 1 ? .04 : 0., 0., 0.);
+    const auto fix = pipe.process_scan_with_odom(stamp, *v.scan, true, wheel);
+    EXPECT_EQ(fix.accepted, boundary == 0);
+    if (fix.accepted) {
+      EXPECT_LT((fix.pose.trans() - v.odom.trans()).norm(), .10);
+    }
+    EXPECT_EQ(pipe.diagnostics_snapshot().worker_completed, 1u);
+  }
+}
+
+TEST_F(ColdStartTest, StationaryRetryRequiresContinuousOdometryAndMeasuredContention) {
+  AsyncGlobalWorker worker;
+  ColdStartRecovery recovery;
+  const auto& scan = *query.views.front().scan;
+  int streak = 0;
+  const auto observe = [&](double t, Pose2 odom = {}) {
+    return recovery.update(scan, odom, CoreConfig{}, t, field, worker, 250., streak);
+  };
+  EXPECT_FALSE(observe(1.).stationary_stamp);
+  ASSERT_EQ(observe(1.1, {.01, 0., .01}).stationary_stamp, 1.1);
+  EXPECT_TRUE(recovery.stationary_since(1., 1.1));
+  EXPECT_FALSE(recovery.stationary_since(.9, 1.1));
+  GlobalWorkerResult reply;
+  reply.elapsed_ms = 320.;
+  reply.cpu_ms = 16.;
+  recovery.note_timeout(reply, 250.);
+  EXPECT_EQ(recovery.single_frame_budget(1.1, 500.), 500.);
+  reply.result.timed_out = true;
+  reply.cpu_ms = 0.;
+  recovery.note_timeout(reply, 250.);
+  EXPECT_EQ(recovery.single_frame_budget(1.1, 500.), 500.);
+  reply.cpu_ms = 80.;
+  recovery.note_timeout(reply, 250.);
+  EXPECT_EQ(recovery.single_frame_budget(1.1, 500.), 2000.);
+  reply.cpu_ms = 16.;
+  recovery.note_timeout(reply, 250.);
+  EXPECT_EQ(recovery.single_frame_budget(1.1, 500.), 8000.);
+  EXPECT_EQ(recovery.single_frame_budget(1.1, 0.), 0.);
+  EXPECT_EQ(recovery.single_frame_budget(1.2, 500.), 500.);
+  recovery.mark_stationary_request();
+  EXPECT_FALSE(observe(1.2, {.03, 0., .01}).stationary_stamp);
+  ASSERT_TRUE(recovery.request_delta(1.2));
+  EXPECT_NEAR(recovery.request_delta(1.2)->trans().norm(), .02, 1.e-6);
+  EXPECT_FALSE(recovery.request_delta(1.1));
+  EXPECT_FALSE(observe(1.3).stationary_stamp);
+  EXPECT_FALSE(recovery.stationary_since(1., 1.3));
+  EXPECT_EQ(recovery.single_frame_budget(1.3, 500.), 500.);
+  (void)observe(1.4, {.08, 0., 0.});
+  (void)observe(1.5);
+  EXPECT_FALSE(recovery.request_delta(1.5));
+  EXPECT_FALSE(observe(3.).stationary_stamp);
+  EXPECT_TRUE(observe(3.1).stationary_stamp);
+  EXPECT_FALSE(recovery.stationary_since(1., 3.1));
+  EXPECT_EQ(recovery.single_frame_budget(3.1, 500.), 500.);
+  EXPECT_FALSE(observe(3.2, {0., 0., .03}).stationary_stamp);
+  EXPECT_FALSE(observe(2.).stationary_stamp);
+}
+
+TEST_F(ColdStartTest, SettlingNeedsAFreshQuietIntervalAndCannotUndoAnExcursion) {
+  AsyncGlobalWorker worker;
+  ColdStartRecovery recovery;
+  const auto& scan = *query.views.front().scan;
+  int streak = 0;
+  const auto observe = [&](double t, double x, double yaw = 0.) {
+    return recovery.update(scan, {x, 0., yaw}, CoreConfig{}, t, field, worker, 250., streak);
+  };
+  (void)observe(1., 0.);
+  ASSERT_TRUE(observe(1.1, .005).stationary_stamp);
+  recovery.mark_stationary_request();
+  EXPECT_FALSE(observe(1.2, .032).stationary_stamp);
+  ASSERT_TRUE(recovery.settling(1.2));
+  GlobalWorkerResult timeout;
+  timeout.result.timed_out = true;
+  timeout.elapsed_ms = 300.;
+  timeout.cpu_ms = 30.;
+  recovery.note_timeout(timeout, 250.);
+  EXPECT_EQ(recovery.single_frame_budget(1.2, 500.), 500.);
+  for (int i = 1; i <= 5; ++i) {
+    EXPECT_FALSE(observe(1.2 + .1 * i, .035).stationary_stamp);
+  }
+  // No per-frame accumulation of a slow drift. Crossing 5 mm starts over.
+  EXPECT_FALSE(observe(1.8, .039).stationary_stamp);
+  for (int i = 1; i <= 5; ++i) {
+    EXPECT_FALSE(observe(1.8 + .1 * i, .040).stationary_stamp);
+  }
+  ASSERT_TRUE(observe(2.5, .040).stationary_stamp);
+  EXPECT_FALSE(recovery.settling(2.5));
+  EXPECT_EQ(recovery.single_frame_budget(2.5, 500.), 5000.);
+  EXPECT_FALSE(recovery.stationary_since(1.1, 2.5));
+  EXPECT_TRUE(recovery.stationary_since(1.9, 2.5));
+  ASSERT_TRUE(recovery.request_delta(2.5));
+  EXPECT_NEAR(recovery.request_delta(2.5)->x, .035, 1.e-9);
+  EXPECT_FALSE(observe(2.6, .040, .009).stationary_stamp);
+  EXPECT_FALSE(observe(3., .040, .009).stationary_stamp);
+  EXPECT_FALSE(observe(3.1, .08).stationary_stamp);
+  for (int i = 1; i <= 10; ++i) {
+    EXPECT_FALSE(observe(3.1 + .1 * i, .04).stationary_stamp);
+  }
+  EXPECT_FALSE(recovery.request_delta(4.1));
+}
+
+TEST_F(ColdStartTest, StationaryRetryKeepsBothModesOfRepeatedRooms) {
+  auto twins = std::make_shared<MapField>();
+  ASSERT_TRUE(twins->build(room(true), .20));
+  const auto& v = query.views.front();
+  AsyncGlobalWorker worker;
+  const auto id = worker.submit(1., twins, *v.scan, 8000., {}, {}, true);
+  GlobalWorkerResult reply;
+  ASSERT_TRUE(worker.wait_result(reply, 10000));
+  ASSERT_EQ(reply.request_id, id);
+  const auto& g = reply.result;
+  ASSERT_TRUE(g.valid);
+  ASSERT_FALSE(g.timed_out);
+  EXPECT_EQ(g.source, "bnb");
+  const auto near = [&](const Pose2& p, double x) {
+    return std::hypot(p.x - x, p.y - v.odom.y) < .15 &&
+           std::abs(wrap_angle(p.theta - v.odom.theta)) < .05;
+  };
+  for (const double x : {v.odom.x, v.odom.x + 16.}) {
+    EXPECT_TRUE(near(g.pose, x) ||
+                std::any_of(g.alternates.begin(), g.alternates.end(),
+                            [&](const Pose2& p) { return near(p, x); }));
+  }
+}
+
+TEST_F(ColdStartTest, SingleGridNeedsStrongConsistentMapAndWheelEstimates) {
+  const auto matcher = make_matcher("composed");
+  const auto& v = query.views.front();
+  const Pose2 prior = v.odom * Pose2(.01, -.01, .005);
+  CoreConfig cfg;
+  FieldGnMatcher::IeskfResult attempt;
+  attempt.match = FieldGnMatcher{}.match(*field, prior, *v.scan, cfg.match_opt);
+  const auto fit = [&]() {
+    return try_single_grid_fit(*matcher, *field, *v.scan, prior, attempt, cfg.match_opt, cfg);
+  };
+  const auto result = fit();
+  ASSERT_TRUE(result);
+  EXPECT_LT((result->pose.trans() - v.odom.trans()).norm(), .05);
+  attempt.converged = true;
+  EXPECT_FALSE(fit());
+  attempt.converged = false;
+  cfg.match_opt.correlative_two_stage = false;
+  EXPECT_FALSE(fit());
+  cfg.match_opt.correlative_two_stage = true;
+  cfg.use_visibility_check = false;
+  EXPECT_FALSE(fit());
+  cfg.use_visibility_check = true;
+  cfg.min_inlier_ratio = 1.1;
+  EXPECT_FALSE(fit());
+  cfg.min_inlier_ratio = .6;
+  attempt.match.pose.x += .20;
+  EXPECT_FALSE(fit());
+  attempt.match.pose = v.odom;
+  attempt.match.covariance(0, 0) = -1.;
+  EXPECT_FALSE(fit());
+  attempt.match.covariance = Cov3::Identity();
+  attempt.match.score = .60;
+  EXPECT_FALSE(fit());
+}
+
+TEST_F(ColdStartTest, VerifiedPriorSurvivesLiveMotionBetweenKeyframesButExpiresOnIdle) {
+  AsyncGlobalWorker worker;
+  ColdStartRecovery recovery;
+  CoreConfig cfg;
+  cfg.odom_jump_max_trans = .6;
+  int streak = 0;
+  for (int i = 0; i < 6; ++i) {
+    const auto& v = query.views[i];
+    const auto step = recovery.update(*v.scan, v.odom, cfg, 1. + .1 * i, field, worker, 0., streak);
+    EXPECT_NE(step.phase, ColdStartStep::kConfirming);
+    ASSERT_TRUE(idle(worker));
+  }
+  const auto& v = query.views[5];
+  const auto observe = [&](int i, double dx) {
+    const Pose2 odom = v.odom * Pose2(dx, 0., 0.);
+    return recovery.update(*v.scan, odom, cfg, 1.5 + .1 * i, field, worker, 0., streak);
+  };
+  for (int i = 1; i <= 14; ++i) {
+    const auto step = observe(i, .02 * i);
+    ASSERT_EQ(step.phase, ColdStartStep::kConfirming);
+    EXPECT_FALSE(step.stationary_stamp);
+    EXPECT_LT((step.prior.trans() - (v.odom * Pose2(.02 * i, 0., 0.)).trans()).norm(), .1);
+  }
+  for (int i = 15; i <= 25; ++i) {
+    const auto step = observe(i, .28);
+    if (i > 20) {
+      EXPECT_EQ(step.phase, ColdStartStep::kCollecting);
+    }
+  }
+}
+
 TEST_F(ColdStartTest, RepeatedAmbiguousViewsLeaveRoomForACompleteRetry) {
   // Both rooms explain all returns. No multi-view solve can verify a
   // unique pose, so the single-frame budget should stop being clamped
@@ -606,6 +840,226 @@ TEST_F(ColdStartTest, OppositeHeadingNeedsIndependentGlobalSupport) {
   EXPECT_EQ(out.state, LocState::TRACKING);
   EXPECT_LT((out.pose.trans() - truth.trans()).norm(), .20);
   EXPECT_LT(std::abs(wrap_angle(out.pose.theta - truth.theta)), .10);
+}
+
+TEST(ColdSearchBounds, SlippingWinnerMustReleaseTheGlobalSearch) {
+  struct SlidingMatcher : Matcher {
+    double offset = 0.;
+    MatchResult match(const MapField&, const Pose2& prior, const Scan&,
+                      const MatchOptions&) const override {
+      MatchResult result;
+      const bool rival = prior.x > 14.;
+      result.valid = !rival || offset <= .18;
+      result.pose = rival ? prior : Pose2(10. + offset, 1.5, 0.);
+      result.score = rival ? .92 : .94;
+      result.inlier_ratio = .95;
+      result.covariance = Cov3::Identity() * .001;
+      return result;
+    }
+  };
+  const auto grid = sim::make_corridor(.05);
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(grid, .20));
+  sim::ScanSimConfig sensor;
+  sensor.beams = 360;
+  sensor.range_max = 7.;
+  std::mt19937 rng(123);
+  const Pose2 truth(10., 1.5, 0.);
+  const auto scan = sim::make_scan(grid, truth, sensor, rng);
+  // Stationary wheels and equally fast *opposite* wheel motion both
+  // contradict the same sliding winner. Rotate the wheel frame by 90 deg.
+  for (auto [timeout, step] : {std::pair{0, 0.}, {50, 0.}, {50, -.16}, {50, .27}}) {
+    SCOPED_TRACE(step);
+    CoreConfig cfg;
+    cfg.use_map_prior = false;  // Use just the two injected candidates.
+    cfg.global_timeout_scans = timeout;
+    cfg.cold_ambig_min_disp_m = .50;
+    LocalizerCore core(cfg);
+    core.set_map(field);
+    auto matcher = std::make_shared<SlidingMatcher>();
+    core.set_matcher(matcher);
+    core.on_odom({0., 0., kPi / 2});
+    ASSERT_TRUE(core.request_global(true));
+    int calls = 0;
+    core.set_global_multi_fn([&](const Scan&) {
+      GlobalResult result;
+      result.valid = true;
+      result.source = "bnb";
+      result.pose = truth;
+      result.score = .94;
+      if (++calls == 1) {
+        result.alternates.emplace_back(17., 1.5, 0.);
+      } else {
+        matcher->offset = 0.;
+      }
+      return result;
+    });
+    EXPECT_FALSE(core.on_scan(scan).accepted);
+    core.on_odom({0., step, kPi / 2});
+    matcher->offset = .16;
+    EXPECT_FALSE(core.on_scan(scan).accepted);
+    core.on_odom({0., 2 * step, kPi / 2});
+    matcher->offset = .32;
+    const auto check = core.on_scan(scan);
+    if (step > 0.) {
+      // The fitted 32 cm trail the wheels by only 22 cm, but wheel
+      // translation has crossed the 50 cm revalidation baseline.
+      EXPECT_EQ(calls, 2);
+      EXPECT_TRUE(check.accepted);
+      EXPECT_NEAR(check.pose.x, truth.x, 1e-6);
+      continue;
+    }
+    EXPECT_FALSE(check.accepted);
+    // The runner-up missed just one scan. Do not discard its history
+    // together with the slipping winner or accept it on the same scan.
+    const auto remaining = core.hypothesis_poses();
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_NEAR(remaining.front().x, 17. + 2 * step, 1e-6);
+    CoreOutput out;
+    for (int i = 0; i < 5 && !out.accepted; ++i) {
+      out = core.on_scan(scan);
+      EXPECT_FALSE(out.diag.global_timeout_lost);
+    }
+    EXPECT_EQ(calls, 2);
+    ASSERT_TRUE(out.accepted);
+    EXPECT_NEAR(out.pose.x, truth.x, 1e-6);
+  }
+}
+
+TEST(ColdSearchBounds, ParallelWallsCannotProveAPreciseColdFix) {
+  const auto grid = sim::make_corridor(.05);
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(grid, .20));
+  sim::ScanSimConfig sensor;
+  sensor.beams = 1680;
+  sensor.range_max = 7.;
+  std::mt19937 rng(7);
+  const auto scan = sim::make_scan(grid, Pose2(10., 1.5, 0.), sensor, rng);
+  ASSERT_TRUE(supports_cold_scan(scan));
+  const Pose2 alias(19., 1.5, 0.);
+  ASSERT_TRUE(cold_pose_visible(*field, alias, scan));
+  // A direct winner and a queued, repeatedly confirmed candidate both
+  // have to establish translation independently of the overlap score.
+  for (const auto* source : {"bnb", "atlas_bev_hyp"}) {
+    SCOPED_TRACE(source);
+    CoreConfig cfg;
+    cfg.use_map_prior = false;  // Do not let generated twins mask the alias.
+    LocalizerCore core(cfg);
+    core.set_map(field);
+    core.set_matcher(make_matcher("composed"));
+    core.on_odom({});
+    ASSERT_TRUE(core.request_global(true));
+    int calls = 0;
+    core.set_global_multi_fn([&](const Scan&) {
+      ++calls;
+      GlobalResult result;
+      result.valid = true;
+      result.source = source;
+      result.pose = alias;
+      result.score = .99;
+      return result;
+    });
+    for (int i = 0; i < 6; ++i) {
+      const auto out = core.on_scan(scan);
+      EXPECT_FALSE(out.accepted);
+      EXPECT_NE(out.state, LocState::TRACKING);
+    }
+    EXPECT_GT(calls, 1);
+  }
+}
+
+TEST_F(ColdStartTest, DistinctWallsCanVerifyAnUncertainTranslation) {
+  const auto& view = query.views.front();
+  const Cov3 uncertain = Cov3::Identity() * .04;
+  EXPECT_TRUE(cold_pose_visible(*field, view.odom, *view.scan, &uncertain));
+}
+
+class PassageTest : public ::testing::Test {
+ protected:
+  // An asymmetric set of returns from two narrow doorways. Even a complete
+  // scan in this passage is too narrow to pass the junction width test.
+  void make_views(bool doorways) {
+    grid = sim::make_corridor(.05);
+    if (doorways) {
+      for (int i = 0; i < 24; ++i) {
+        for (int x : {201, 309}) {
+          grid.cells[i * grid.width + x] = 100;
+        }
+        for (int x : {227, 330}) {
+          grid.cells[(grid.height - i - 1) * grid.width + x] = 100;
+        }
+      }
+    }
+    ASSERT_TRUE(field->build(grid, .20));
+    sim::ScanSimConfig sensor;
+    sensor.beams = 2160;
+    sensor.range_max = 9.;
+    sensor.noise_std = .003;
+    std::mt19937 rng(954);
+    const Pose2 wheel_frame(-9., 2., .85);
+    for (int i = 0; i < 6; ++i) {
+      truth = Pose2(11.8 + .5 * i, 1.5, 0.);
+      auto scan = sim::make_scan(grid, truth, sensor, rng);
+      query.views.push_back({wheel_frame * truth, std::make_shared<Scan>(std::move(scan))});
+    }
+  }
+
+  OccupancyGrid grid;
+  std::shared_ptr<MapField> field = std::make_shared<MapField>();
+  Pose2 truth;
+  ColdQuery query;
+};
+
+TEST_F(PassageTest, RepeatedLandmarksNeedTwoIndependentMotionConsistentSearches) {
+  make_views(true);
+  AsyncGlobalWorker worker;
+  ColdStartRecovery recovery;
+  CoreConfig cfg;
+  cfg.odom_jump_max_trans = .6;
+  int streak = 0;
+  for (std::size_t i = 0; i < query.views.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto& view = query.views[i];
+    auto observe = [&]() {
+      return recovery.update(*view.scan, view.odom, cfg, 1. + .1 * i, field, worker, 0., streak);
+    };
+    const auto step = observe();
+    EXPECT_NE(step.phase, ColdStartStep::kConfirming);
+    ASSERT_TRUE(idle(worker));
+    const auto reply = observe();
+    if (i + 1 < query.views.size()) {
+      EXPECT_NE(reply.phase, ColdStartStep::kConfirming);
+    } else {
+      ASSERT_EQ(reply.phase, ColdStartStep::kConfirming);
+      EXPECT_LT((reply.prior.trans() - truth.trans()).norm(), .05);
+      EXPECT_LT(std::abs(wrap_angle(reply.prior.theta - truth.theta)), .03);
+    }
+  }
+}
+
+TEST_F(PassageTest, ParallelWallsAndDuplicatePassagesRemainAmbiguous) {
+  make_views(false);
+  EXPECT_FALSE(match_cold_views(*field, query, 0.).valid);
+  query.views.clear();
+  make_views(true);
+  ASSERT_TRUE(match_cold_views(*field, query, 0.).valid);
+  const auto copy = grid.cells;
+  grid.cells.insert(grid.cells.end(), copy.begin(), copy.end());
+  grid.height *= 2;
+  ASSERT_TRUE(field->build(grid, .20));
+  EXPECT_FALSE(match_cold_views(*field, query, 0.).valid);
+}
+
+TEST_F(PassageTest, RepeatedEndpointsCannotHideLiveRaysThroughWalls) {
+  make_views(true);
+  ASSERT_TRUE(match_cold_views(*field, query, 0.).valid);
+  auto current = std::make_shared<Scan>(*query.views.back().scan);
+  // None of these endpoints recur. The latest scan must still veto the fix.
+  for (int i = -50; i <= 50; ++i) {
+    current->points.insert(current->points.end(), 4, Vec2(i * .15, 5.));
+  }
+  query.views.back().scan = current;
+  EXPECT_FALSE(match_cold_views(*field, query, 0.).valid);
 }
 
 TEST(ColdSearchBounds, CoarseMapAndViewBudget) {
@@ -895,11 +1349,16 @@ TEST_F(ColdStartTest, IndependentSearchesMustAgreeAcrossTranslationAndReset) {
     seed = observe(3);
     EXPECT_EQ(seed.phase, ColdStartStep::kSearching);
   }
-  (void)observe(4);
+  // A half-metre view cannot supply the independent 0.9 m baseline.
+  // In particular it must not take the worker away from the next view.
+  const auto searches = worker.completed_count();
+  EXPECT_EQ(observe(4).phase, ColdStartStep::kSearching);
   ASSERT_TRUE(idle(worker));
+  EXPECT_EQ(worker.completed_count(), searches);
   seed = observe(5);
   EXPECT_EQ(seed.phase, ColdStartStep::kSearching);
   ASSERT_TRUE(idle(worker));
+  EXPECT_EQ(worker.completed_count(), searches + 1);
   seed = observe(5);
   ASSERT_EQ(seed.phase, ColdStartStep::kConfirming);
   EXPECT_LT((seed.prior.trans() - query.views[5].odom.trans()).norm(), .1);

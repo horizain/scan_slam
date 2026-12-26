@@ -56,6 +56,13 @@ void ColdStartRecovery::consume(const GlobalWorkerResult& reply, double base_bud
     return;
   }
   lacks_structure_ = reply.cold_lacks_structure;
+  // If even a two-second slot cannot deliver the base CPU budget,
+  // starting a single-frame retry just before the next view wastes
+  // that view. Re-evaluate on each worker reply, never on queue age.
+  const double slot_ms = 2000. * kViewIdleSeconds;
+  const bool starved = base_budget_ms > 0. && reply.cpu_ms > 0. &&
+                       reply.elapsed_ms * base_budget_ms > reply.cpu_ms * slot_ms;
+  defer_single_until_ = starved ? reply.stamp_s + .001 * slot_ms : -1e18;
   // Past the two additional translation intervals needed to verify a
   // seed, repeated failed views can starve a complete single-frame solve.
   // A valid seed still waiting for parallax retains priority.
@@ -102,6 +109,11 @@ void ColdStartRecovery::reset() {
   lacks_structure_ = false;
   missed_confirmation_ = false;
   last_motion_stamp_ = -1e18;
+  defer_single_until_ = -1e18;
+  request_odom_.reset();
+  settling_.reset();
+  still_ = true;
+  still_budget_ms_ = 0.;
   field_.reset();
 }
 
@@ -111,7 +123,20 @@ bool ColdStartRecovery::recent_motion(double stamp) const {
          stamp - last_view_stamp_ <= 2. * kViewIdleSeconds;
 }
 
+void ColdStartRecovery::note_timeout(const GlobalWorkerResult& reply, double base_budget_ms) {
+  // A low-priority worker may receive only a small fraction of its wall
+  // budget. Scale the next stationary retry by measured contention once,
+  // without compounding multipliers or allowing an unbounded wall deadline.
+  if (reply.result.timed_out && reply.cpu_ms > 0. && reply.elapsed_ms > 2. * reply.cpu_ms &&
+      base_budget_ms > 0. && std::isfinite(base_budget_ms)) {
+    still_budget_ms_ = std::min(8000., 2. * base_budget_ms * reply.elapsed_ms / reply.cpu_ms);
+  }
+}
+
 std::optional<double> ColdStartRecovery::single_frame_budget(double stamp, double budget_ms) const {
+  if (stationary(stamp) && budget_ms > 0.) {
+    return std::max(budget_ms, still_budget_ms_);
+  }
   if (!ready_ || stamp != previous_stamp_) {
     return budget_ms;
   }
@@ -124,6 +149,7 @@ std::optional<double> ColdStartRecovery::single_frame_budget(double stamp, doubl
   // entire turn. Bound only interleaved retries. A stationary robot retains
   // the full search budget, as do ordinary tracking and explicit hypotheses.
   if (recent_motion(stamp) && budget_ms > 0.) {
+    if (stamp < defer_single_until_) return std::nullopt;
     // Allow up to two view intervals when the moving window is failing.
     // This is a cap, never an increase of the caller's retry budget.
     if (missed_confirmation_) {
@@ -153,14 +179,44 @@ ColdStartStep ColdStartRecovery::update(const Scan& scan, const Pose2& odom, con
       (cfg.odom_jump_max_rot > 0 && std::abs(step.theta) > cfg.odom_jump_max_rot)) {
     reset();
   }
+  const double dt = stamp - previous_stamp_;
   field_ = field;
   previous_ = odom;
   previous_stamp_ = stamp;
   waiting_ = false;
   record_view(scan, odom, stamp);
+  // Preserve the submission pose beyond the odom ring buffer. A single
+  // completed solve can be propagated through a sub-cell settling motion,
+  // but a larger excursion (even if reversed) invalidates that request.
+  if (request_odom_) {
+    const auto delta = request_odom_->inverse() * odom;
+    if (delta.trans().norm() > std::min(.05, field->grid().resolution) ||
+        std::abs(delta.theta) > .02) {
+      request_odom_.reset();
+    }
+  }
+  // A robot braking in its first cell can cross the 2 cm stillness
+  // threshold once. Start a NEW quiet interval there. Do not restore an
+  // earlier candidate or re-arm after leaving the cell and coming back.
+  if (still_ || settling_) {
+    const auto delta = views_.front().odom.inverse() * odom;
+    const double travel = delta.trans().norm();
+    if (views_.size() != 1 || travel > std::min(.05, field->grid().resolution) ||
+        std::abs(delta.theta) > .02) {
+      still_ = false;
+      settling_.reset();
+    } else if (!still_ || travel > .02) {
+      still_ = false;
+      if (!settling_ || dt <= 0. || dt > .25 ||
+          (settling_->anchor.trans() - odom.trans()).norm() > .005 ||
+          std::abs(wrap_angle(settling_->anchor.theta - odom.theta)) > .005) {
+        settling_ = Settling{odom, stamp};
+      }
+    }
+  }
   // The robot can still be moving between sampled views. In particular,
   // slow travel should not give a long retry the slot just before the
-  // second observation. Do not keep a verified prior alive this way.
+  // second observation. A keyframe must still arrive within two seconds.
   if (last_view_stamp_ == stamp || step.trans().norm() > .01 || std::abs(step.theta) > .01) {
     last_motion_stamp_ = stamp;
   }
@@ -170,7 +226,11 @@ ColdStartStep ColdStartRecovery::update(const Scan& scan, const Pose2& odom, con
   ready_ = views_.size() >= kMinColdViews &&
            baseline.trans().norm() >= std::max(kColdBaselineM, cfg.cold_ambig_min_disp_m);
   if (!active_ && (!ready_ || submitted_.lock() == views_.back().scan)) {
-    return {ColdStartStep::kCollecting};
+    ColdStartStep result{ColdStartStep::kCollecting};
+    if (stationary(stamp)) {
+      result.stationary_stamp = stamp;
+    }
+    return result;
   }
   if (seed_ && seed_->view.expired()) {
     seed_.reset();
@@ -187,15 +247,22 @@ ColdStartStep ColdStartRecovery::update(const Scan& scan, const Pose2& odom, con
   if (seed_) {
     const Pose2 delta = seed_->odom.inverse() * odom;
     if (seed_->verified) {
-      // A verified prior still needs live motion. Do not keep presenting
-      // it forever when the robot stops before local confirmation.
-      if (stamp - last_view_stamp_ <= kViewIdleSeconds && delta.trans().norm() <= 1.5 &&
+      // At 0.25 m/s the next 45 cm keyframe takes 1.8 s. A late worker
+      // reply can arrive between keyframes while the wheels are moving.
+      // Keep the same distance and yaw caps and expire on idle odometry.
+      if (recent_motion(stamp) && delta.trans().norm() <= 1.5 &&
           std::abs(delta.theta) <= 1.) {
         return {ColdStartStep::kConfirming, seed_->pose * delta};
       }
       seed_.reset();
     } else if (delta.trans().norm() > 2.5) {
       seed_.reset();
+    } else if (recent_motion(stamp) &&
+               (seed_->odom.inverse() * views_.back().odom).trans().norm() <
+                   kConfirmationDistance) {
+      // A solve at this view cannot confirm the seed. Keep the worker
+      // available for the first viewpoint with sufficient parallax.
+      return {ColdStartStep::kSearching};
     }
   }
   if (ready_ && submitted_.lock() != views_.back().scan) {

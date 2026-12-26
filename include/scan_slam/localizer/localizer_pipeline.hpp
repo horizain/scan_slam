@@ -354,6 +354,7 @@ private:
   double last_pose_persist_s_{-1e18};
   double active_scan_stamp_s_{0.0};
   int global_timeout_streak_{0};
+  std::uint64_t stationary_request_id_{0};
   bool global_capture_active_{false};
   double last_global_checkpoint_s_{0.0};
   double last_global_fail_log_s_{-1e18};

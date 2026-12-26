@@ -151,11 +151,12 @@ void LocalizerCore::remember_recovery_view(const Scan & scan)
   recovery_views_.push_back({last_odom_, std::move(rays)});
 }
 
-bool LocalizerCore::supports_new_basin(const Pose2 & pose, const Scan & scan) const
+bool LocalizerCore::supports_new_basin(
+  const Pose2 & pose, const Scan & scan, const Cov3 * lock_cov) const
 {
   if (!cfg_.use_visibility_check || has_external_anchor_) {return true;}
   if (!first_fix_ && has_odom_ && detail::supports_cold_scan(scan) &&
-    !detail::cold_pose_visible(*field_, pose, scan))
+    !detail::cold_pose_visible(*field_, pose, scan, lock_cov))
   {
     return false;
   }
@@ -575,15 +576,31 @@ bool LocalizerCore::try_promote_hypotheses(
         best_mr.pose.y - best_h.seed_pose.y);
       const double net_rot = std::abs(
         wrap_angle(best_mr.pose.theta - best_h.seed_pose.theta));
-      // 物理位移一致性硬约束：若多帧确认期间假设自身平移与轮式里程计实际位移明显失配
-      // （> max(0.30m, 0.50*odom_disp)），说明该假设位于 1D 走廊等滑移退化盆地，拒绝本次晋升。
+      // A high-scoring sliding mode never satisfies prune_dead_hypotheses()
+      // and would prevent another search indefinitely. Drop only that mode.
+      // Other candidates still have to pass verification on a fresh scan.
+      double recheck_distance = net_disp;
       if (has_odom_ && best_h.has_seed_odom && best_h.eval_count >= 2 &&
         best_h.from_global_search)
       {
-        const Pose2 odom_delta = best_h.seed_odom.inverse() * last_odom_;
-        const double odom_disp = odom_delta.trans().norm();
-        const double slip_m = std::abs(net_disp - odom_disp);
-        if (slip_m > std::max(0.30, 0.50 * odom_disp)) {
+        const auto wheel_delta = best_h.seed_odom.inverse() * last_odom_;
+        const double odom_disp = wheel_delta.trans().norm();
+        double slip = std::abs(net_disp - odom_disp);
+        if (!first_fix_ && !has_external_anchor_) {
+          // A mode can slide backwards along a parallel wall and still
+          // match the distance travelled. Compare in the seed's map frame.
+          const Pose2 predicted = best_h.seed_pose * wheel_delta;
+          slip = (best_mr.pose.trans() - predicted.trans()).norm();
+          // A lagging local fit must not postpone global disambiguation.
+          recheck_distance = std::max(net_disp, odom_disp);
+        }
+        if (slip > std::max(0.30, 0.50 * odom_disp)) {
+          std::ostringstream msg;
+          msg << "req_id=" << best_h.source_request_id
+              << " reason=odom_slip travel_m=" << net_disp << " odom_m=" << odom_disp
+              << " residual_m=" << slip;
+          log_message(LogLevel::kInfo, "HYP_REJECT", msg.str());
+          hypotheses_.erase(hypotheses_.begin() + best_idx);
           prune_dead_hypotheses();
           return false;
         }
@@ -596,7 +613,7 @@ bool LocalizerCore::try_promote_hypotheses(
         // local refinement alone can silently discard the opposite corridor.
         if (has_odom_ && !has_external_anchor_ && best_h.from_global_search &&
           !best_h.needs_confirmation && recovery_views_.size() > 1 &&
-          cfg_.cold_ambig_min_disp_m > 0.0 && net_disp >= cfg_.cold_ambig_min_disp_m)
+          cfg_.cold_ambig_min_disp_m > 0.0 && recheck_distance >= cfg_.cold_ambig_min_disp_m)
         {
           clear_hypotheses();
           return false;
@@ -666,7 +683,8 @@ bool LocalizerCore::try_promote_hypotheses(
 
   if (!local_reanchored && !has_external_anchor_ &&
     (!first_fix_ || is_far_from_anchor(best_mr.pose)) &&
-    !supports_new_basin(best_mr.pose, scan))
+    !supports_new_basin(best_mr.pose, scan,
+      hypotheses_[best_idx].from_global_search ? &best_mr.covariance : nullptr))
   {
     clear_hypotheses();
     return false;
@@ -788,6 +806,57 @@ std::vector<LocalizerCore::GlobalEvalCand> LocalizerCore::evaluate_global_candid
       ec.frontier_visibility = obs.frontier_visibility;
     } else {
       continue;
+    }
+    if (i == 0 && local_recovery_.still) {
+      // A fresh scan must still support the original peak. Avoid matching
+      // the remaining modes on frames that cannot possibly lock it.
+      if (!ec.has_cov || !local_recovery_.still->agrees(ec.pose)) {return {};}
+      if (!supports_new_basin(ec.pose, active_scan, &ec.cov)) {
+        // Limit the correction from a well supported live fit before
+        // trying the original global seed. A deeply trimmed solve from
+        // the latter can drift along a wall. Neither fit gets to trade
+        // full-scan score or inliers for improved ray visibility.
+        const auto refit = [&](const Pose2 & seed, double trim, double huber, int iterations) {
+            auto opt = cand_opt;
+            opt.trim_dist = std::min(opt.trim_dist, trim);
+            opt.huber_delta = std::min(opt.huber_delta, huber);
+            opt.max_iterations = std::min(opt.max_iterations, iterations);
+            const auto fit = FieldGnMatcher{}.match(*field_, seed, active_scan, opt);
+            if (!fit.valid || !is_finite_pose(fit.pose) || !is_valid_spd_cov3(fit.covariance) ||
+              (ec.pose.trans() - fit.pose.trans()).norm() > .05 ||
+              std::abs(wrap_angle(ec.pose.theta - fit.pose.theta)) > .03 ||
+              !local_recovery_.still->agrees(fit.pose))
+            {
+              return false;
+            }
+            const auto obs = evaluate_observation(
+              *field_, fit.pose, active_scan, fit.score, fit.inlier_ratio, opt.inlier_gate, true);
+            if (!(obs.global_rank_score() >= ec.eff_score && obs.geom_inlier >= ec.inlier) ||
+              !supports_new_basin(fit.pose, active_scan, &fit.covariance))
+            {
+              return false;
+            }
+            ec.pose = fit.pose;
+            ec.eff_score = obs.global_rank_score();
+            ec.inlier = obs.geom_inlier;
+            ec.wall_visibility = obs.wall_visibility;
+            ec.frontier_visibility = obs.frontier_visibility;
+            ec.cov = fit.covariance;
+            return true;
+          };
+        // A tight trim can discard a distant wall that constrains
+        // translation. Try two bounded steps with those returns, or a
+        // single step from the search seed before it drifts. Only the
+        // solver weights change. Every proposal still needs the same
+        // full-scan score, inliers, covariance and visibility checks.
+        const double support = std::min(.20, 2. * cand_opt.inlier_gate);
+        if (!refit(ec.pose, .08, .07, 5) && !refit(ec.pose, .10, .05, 2) &&
+          !refit(p0, .10, .03, cand_opt.max_iterations) &&
+          !refit(ec.pose, support, .05, 2) && !refit(p0, .08, .07, 1))
+        {
+          return {};
+        }
+      }
     }
     if (ec.eff_score > 0.10) {
       cands.push_back(ec);
@@ -1223,11 +1292,14 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
   } else if (unverified_travel_m_ >= 0.0) {
     unverified_travel_m_ += std::hypot(delta.x, delta.y);
   }
+  std::optional<double> stationary_stamp;
   if (!first_fix_ && has_odom_ && cfg_.use_visibility_check && !has_external_anchor_ &&
     cold_start_fn_ && std::all_of(hypotheses_.begin(), hypotheses_.end(),
     [](const Hypothesis & h) {return h.from_global_search;}))
   {
     const auto step = cold_start_fn_(active_scan, last_odom_, cfg_);
+    stationary_stamp = step.stationary_stamp;
+    if (!stationary_stamp) {local_recovery_.still.reset();}
     const bool checking = step.phase == detail::ColdStartStep::kConfirming;
     if (checking || step.phase == detail::ColdStartStep::kSearching) {
       if (checking) {
@@ -1290,12 +1362,25 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
   if (global_multi_fn_ || builtin_global_enabled_) {
     const double eff_ang_step = (builtin_ang_step_ > 0.0) ?
       builtin_ang_step_ : compute_adaptive_ang_step(*field_, active_scan);
-    const GlobalResult gres = global_multi_fn_ ?
-      global_multi_fn_(active_scan) :
-      global_correlative(
-        *field_, active_scan,
-        builtin_beams_sub_, eff_ang_step, builtin_n_hyps_,
+    // Recheck the complete set of modes on fresh scans before submitting
+    // another search. This never contributes an independent global vote.
+    auto & still = local_recovery_.still;
+    if (still && (!stationary_stamp || *stationary_stamp <= still->stamp ||
+      *stationary_stamp - still->stamp > 3.0))
+    {
+      still.reset();
+    }
+    const bool retry = still.has_value();
+    GlobalResult gres;
+    if (retry) {
+      gres = still->search;
+    } else if (global_multi_fn_) {
+      gres = global_multi_fn_(active_scan);
+    } else {
+      gres = global_correlative(
+        *field_, active_scan, builtin_beams_sub_, eff_ang_step, builtin_n_hyps_,
         builtin_max_time_ms_);
+    }
     if (gres.valid && is_finite_pose(gres.pose)) {
       const std::vector<GlobalEvalCand> dedup = evaluate_global_candidates(gres, active_scan);
       if (!dedup.empty()) {
@@ -1324,7 +1409,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
 
         {
           std::ostringstream msg;
-          msg << "req_id=" << gres.request_id
+          msg << "req_id=" << gres.request_id << " stationary_retry=" << retry
               << " source=" << (gres.source.empty() ? "unknown" : gres.source)
               << " timed_out=" << gres.timed_out << " expanded=" << gres.expanded_nodes
               << " raw_score=" << gres.score << " candidates=" << dedup.size()
@@ -1342,6 +1427,20 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
           cfg_.global_jump_min_dist ||
           std::abs(wrap_angle(best.pose.theta - last_pose_.theta)) > 0.8);
         const bool uncertain = gres.timed_out || ambiguous || soft_hyp_only;
+        const bool strong_still = stationary_stamp && !uncertain && !below_min_floor &&
+          (gres.source == "bnb" || gres.source == "map_bev") && best.has_cov &&
+          dynamic_cast<const ComposedMatcher *>(matcher_.get()) &&
+          (gres.pose.trans() - best.pose.trans()).norm() <= .12 &&
+          std::abs(wrap_angle(gres.pose.theta - best.pose.theta)) <= .05 &&
+          best.eff_score >= std::max(.85, cfg_.hyp_min_score) &&
+          best.inlier >= std::max(.80, cfg_.hyp_min_inlier) &&
+          !best.from_twin && (dedup.size() == 1 ||
+          best.eff_score - dedup[1].eff_score > cfg_.hyp_ambiguity_margin);
+        if (retry && (!strong_still || !still->agrees(best.pose))) {
+          still.reset();
+          apply_global_timeout_if_needed(out);
+          return true;
+        }
         if ((jump || (has_odom_ && uncertain)) &&
           try_guard_global_jump(best, active_scan, uncertain, out))
         {
@@ -1358,10 +1457,13 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
           std::abs(wrap_angle(best.pose.theta - gres.pose.theta)) > 0.5 * kPi;
         const bool unsupported = (!first_fix_ || jump) && !has_external_anchor_ &&
           ((cold_search && gres.timed_out) || reversed ||
-          !supports_new_basin(best.pose, active_scan));
+          !supports_new_basin(best.pose, active_scan, uncertain ? nullptr : &best.cov));
         const bool weak_jump = jump && has_odom_ && !has_external_anchor_ &&
           (uncertain || best.eff_score < 0.85 || best.inlier < 0.75);
         if (timed_out_ambiguous || unsupported || weak_jump || (!uncertain && below_min_floor)) {
+          if (unsupported && !reversed && strong_still && !retry) {
+            still = StillRetry{std::move(gres), best.pose, *stationary_stamp};
+          }
           local_recovery_.rejected = true;
           clear_hypotheses();
           if (has_odom_ && !first_fix_) {

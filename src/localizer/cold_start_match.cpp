@@ -13,15 +13,18 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <utility>
 #include <vector>
 
 #include "cold_start.hpp"
 #include "localizer_core_internal.hpp"
+#include "scan_slam/common/logging.hpp"
 
 namespace sloc::detail {
 
@@ -68,6 +71,7 @@ void thin(std::vector<T>& samples, std::size_t limit) {
 struct Evidence {
   Scan surface;
   std::vector<Ray> distant;
+  double ray_length{0.};
 };
 
 void add_view(const Pose2& pose, const Scan& scan, std::map<Cell, Ray>& voxels,
@@ -110,6 +114,7 @@ Evidence collect(const ColdViews& views) {
   result.surface.points.reserve(unique.size());
   result.surface.origins.reserve(unique.size());
   for (const auto& ray : unique) {
+    result.ray_length += ray.range;
     result.surface.points.push_back(ray.end);
     result.surface.origins.push_back(ray.origin);
   }
@@ -163,6 +168,7 @@ double gaussian(double distance, double sigma) {
   return std::exp(-.5 * r * r);
 }
 
+constexpr int kBlock = 32;
 struct Span {
   int y;
   int begin;
@@ -178,6 +184,11 @@ int row_pitch(int w) { return 3 * w; }
 // rows. Reordering rows is exact because only integer sums are accumulated.
 // Each pair is at most 200 and fits in a byte. Widen before combining
 // pairs so all 128 samples (at most 12800) fit in a signed 16-bit sum.
+// GCC can vectorize the same integer loop at both widths. Dispatch at
+// runtime on glibc x86 hosts. Other targets keep the native loop.
+#if defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((target_clones("avx2", "default")))
+#endif
 void correlate(const Raster& field, int w, int h, const std::vector<Span>& spans,
                const std::vector<Vec2>& points, double angle, double resolution, Sums& sums) {
   const double c = std::cos(angle) / resolution, s = std::sin(angle) / resolution;
@@ -207,7 +218,6 @@ void correlate(const Raster& field, int w, int h, const std::vector<Span>& spans
     }
     const auto* origin = field.data() + span.y * pitch + w;
     auto* dst = sums.data() + span.y * w;
-    constexpr int kBlock = 32;
     if (w < kBlock) {
       std::fill(dst + span.begin, dst + span.end, 0);
       for (auto j = first; j < last; ++j) {
@@ -218,7 +228,8 @@ void correlate(const Raster& field, int w, int h, const std::vector<Span>& spans
       }
       continue;
     }
-    for (int x = span.begin; x < span.end; x += kBlock) {
+    {
+      const int x = span.begin;
       // Keep every load within one guarded row, including the final tile.
       const int start = std::min(x, w - kBlock);
       std::int16_t sum[kBlock]{};
@@ -281,12 +292,11 @@ std::vector<Pose2> proposals(const MapField& field, const Scan& surface,
       const double sdf = field.cellSdf(xx, yy);
       if (cell >= 0 && cell <= 65 && sdf > .22) {
         valid.push_back(n);
-        // Only correlate translations that could contain a free sensor
-        // origin. Keep the inner loop contiguous for vectorized row adds.
-        if (spans.empty() || spans.back().y != y) {
-          spans.push_back({y, x, x + 1});
+        // Start a tile at the first uncovered free origin. Never spend
+        // an entire vector block on a gap between two rooms.
+        if (spans.empty() || spans.back().y != y || x >= spans.back().end) {
+          spans.push_back({y, x, std::min(w, x + kBlock)});
         }
-        spans.back().end = x + 1;
       }
       double distance = std::max(0., sdf);
       if (cell < 0) {
@@ -307,15 +317,23 @@ std::vector<Pose2> proposals(const MapField& field, const Scan& surface,
             }
           }
         }
+        // Compare bounded integer distances first. Only the closest wall
+        // contributes, so dense walls need at most one square root per cell.
+        int nearest = 2 * r * r + 1;
         for (int i = left; i <= right; ++i) {
-          if (!occupied[i - band_begin]) {
+          const int dx = i - xx;
+          if (!occupied[i - band_begin] || dx * dx >= nearest) {
             continue;
           }
           for (int j = bottom; j <= top; ++j) {
             if (g.occupied(i, j)) {
-              distance = std::min(distance, g.resolution * std::hypot(i - xx, j - yy));
+              const int dy = j - yy;
+              nearest = std::min(nearest, dx * dx + dy * dy);
             }
           }
+        }
+        if (nearest <= 2 * r * r) {
+          distance = std::min(1., g.resolution * std::sqrt(static_cast<double>(nearest)));
         }
       }
       const int index = y * pitch + w + x;
@@ -364,9 +382,14 @@ std::vector<Pose2> proposals(const MapField& field, const Scan& surface,
         scores.emplace_back(score, n);
       }
     }
-    std::sort(scores.rbegin(), scores.rend());
+    // Preserve descending (score, cell) order including ties. The unused
+    // tail need not be sorted once we have 36 spatially distinct peaks.
+    std::make_heap(scores.begin(), scores.end());
     const auto begin = peaks.size();
-    for (const auto& [score, n] : scores) {
+    while (!scores.empty()) {
+      std::pop_heap(scores.begin(), scores.end());
+      const auto [score, n] = scores.back();
+      scores.pop_back();
       const auto xy = g.gridToWorld((n % w) * stride + stride / 2, (n / w) * stride + stride / 2);
       Pose2 p(xy.x(), xy.y(), wrap_angle(a));
       if (std::none_of(peaks.begin() + begin, peaks.end(),
@@ -440,8 +463,99 @@ Trace trace(const MapField& f, const Vec2& o, const Vec2& end) {
   return {hit, unknown, blocked};
 }
 
+// A short moving window can leave an unmapped side opening long before it
+// leaves the full history. Keep only returns seen again in the latest scan.
+// A repeated beam at the same wheel pose is not independent evidence.
+Scan passage_surface(const ColdViews& views, Vec2& axis, double& ray_length) {
+  constexpr std::size_t kRecent = kMinColdViews + 1;
+  const auto first = views.size() - std::min(kRecent, views.size());
+  const auto base = views.back().odom.inverse();
+  const Vec2 delta = (base * views[first].odom).trans();
+  if (delta.norm() < kColdBaselineM) {
+    return {};
+  }
+  axis = delta.normalized();
+  std::map<Cell, Ray> history, latest;
+  for (auto i = first; i + 1 < views.size(); ++i) {
+    const auto pose = base * views[i].odom;
+    if (pose.trans().norm() >= .4) {
+      add_view(pose, *views[i].scan, history, nullptr);
+    }
+  }
+  add_view({}, *views.back().scan, latest, nullptr);
+  Scan surface;
+  Vec2 lo = Vec2::Constant(std::numeric_limits<double>::infinity()), hi = -lo;
+  for (const auto& [cell, ray] : latest) {
+    if (!history.count(cell)) {
+      continue;
+    }
+    const Vec2 pt(axis.dot(ray.end), axis.x() * ray.end.y() - axis.y() * ray.end.x());
+    hi = hi.cwiseMax(pt);
+    lo = lo.cwiseMin(pt);
+    ray_length += ray.range;
+    surface.points.push_back(ray.end);
+    surface.origins.push_back(ray.origin);
+  }
+  // A long narrow return pattern can contain several door jambs even
+  // though it cannot meet the junction width test used by has_structure.
+  const Vec2 extent = hi - lo;
+  if (surface.points.size() < 64 || surface.points.size() > 768 || extent.x() < 6. ||
+      extent.y() > 3.5) {
+    return {};
+  }
+  return surface;
+}
+
+// Coarse non-maximum suppression may have merged several positions along
+// the passage. Refine along motion using all the recurrent endpoints.
+Pose2 refine_passage(const MapField& field, const Scan& surface, const Pose2& p, const Vec2& axis) {
+  const auto& grid = field.grid();
+  const Eigen::Rotation2Dd rot(p.theta);
+  const Vec2 step = .1 * (rot * axis);
+  constexpr int kRadius = 5;  // half a metre on either side
+  std::array<double, 2 * kRadius + 1> scores{};
+  for (const auto& end : surface.points) {
+    const Vec2 pt = p.trans() + rot * end;
+    for (int i = -kRadius; i <= kRadius; ++i) {
+      const Vec2 q = pt + i * step;
+      const auto xy = grid.worldToGridF(q.x(), q.y());
+      scores[i + kRadius] +=
+          gaussian(field.sdf(xy.x(), xy.y()), .10) * field.surfaceLikelihoodAtF(xy.x(), xy.y());
+    }
+  }
+  const auto best = std::max_element(scores.begin(), scores.end()) - scores.begin();
+  const Vec2 xy = p.trans() + (best - kRadius) * step;
+  return {xy.x(), xy.y(), p.theta};
+}
+
+// Test both translations without refitting. Two separated landmarks must
+// disappear in *both* directions. Parallel walls, a single opening or a
+// coincident map boundary cannot provide that evidence on their own.
+bool constrained_passage(const MapField& field, const Pose2& p, const std::vector<Vec2>& visible,
+                         const Vec2& axis) {
+  const auto& grid = field.grid();
+  const Eigen::Rotation2Dd rot(p.theta);
+  double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+  int neg = 0, pos = 0;
+  for (const auto& point : visible) {
+    const auto lost = [&](double shift) {
+      const Vec2 w = p.trans() + rot * (point + shift * axis);
+      const auto q = grid.worldToGridF(w.x(), w.y());
+      return std::abs(field.sdf(q.x(), q.y())) > std::max(.15, 2. * grid.resolution);
+    };
+    const bool minus = lost(-.5), plus = lost(.5);
+    neg += minus;
+    pos += plus;
+    if (minus && plus) {
+      lo = std::min(lo, point.dot(axis));
+      hi = std::max(hi, point.dot(axis));
+    }
+  }
+  return neg >= 4 && pos >= 4 && hi - lo >= 2. * kColdBaselineM;
+}
+
 double verify(const MapField& field, const Evidence& e, const Pose2& p, double initial_heading,
-              bool& supported) {
+              bool& supported, const Vec2* passage = nullptr) {
   const auto& grid = field.grid();
   auto cell = grid.worldToGridIndex(p.x, p.y);
   if (!grid.inside(cell.x(), cell.y()) || grid.occupied(cell.x(), cell.y()) ||
@@ -452,6 +566,9 @@ double verify(const MapField& field, const Evidence& e, const Pose2& p, double i
   const auto world = [&](const Vec2& v) -> Vec2 { return p.trans() + rot * v; };
   std::vector<Vec2> visible;
   visible.reserve(e.surface.points.size());
+  // A rigid transform preserves each ray length. Reject only when even
+  // an entirely clear remainder cannot satisfy the existing hard limits.
+  const double upper = e.ray_length + 1.e-6;
   double total = 0, blocked = 0, unknown = 0, hits = 0;
   for (std::size_t i = 0; i < e.surface.points.size(); i++) {
     const Vec2 a = world(e.surface.origins[i]), b = world(e.surface.points[i]);
@@ -463,11 +580,20 @@ double verify(const MapField& field, const Evidence& e, const Pose2& p, double i
     total += r;
     blocked += tr.blocked;
     unknown += tr.unknown;
+    if (unknown > .04 * upper || blocked > kMaxBlockedFraction * upper) {
+      return -1.;
+    }
     hits += tr.hit * std::max(0., 1. - tr.unknown / std::min(1., r) - tr.blocked / r);
   }
   hits /= e.surface.points.size();
   if (hits < .30 || unknown > .04 * total || blocked > kMaxBlockedFraction * total) {
     return -1.;
+  }
+  if (passage) {
+    supported = unknown <= .02 * total && blocked <= .05 * total &&
+                visible.size() >= .70 * e.surface.points.size() &&
+                constrained_passage(field, p, visible, *passage);
+    return hits - (1.5 * blocked + 4. * unknown) / total;
   }
   // Long views into side branches constrain corridor aliases. Range leverage
   // is the squared transverse component of the unit ray times its length.
@@ -495,9 +621,38 @@ double verify(const MapField& field, const Evidence& e, const Pose2& p, double i
   return hits - (1.5 * blocked + 4. * unknown) / total + .65 * transverse;
 }
 
+// A long pair of parallel walls can have excellent overlap even when the
+// true section of corridor is missing from the map. Test the same visible
+// endpoints at a half-metre displacement in every direction. No refitting:
+// if 90% still hit, the scan does not distinguish the two translations.
+bool distinguishes_translation(const MapField& field, const std::vector<Vec2>& hits) {
+  if (hits.size() < 16) {
+    return false;
+  }
+  const auto& grid = field.grid();
+  constexpr int kDirections = 72;  // <= 2.2 cm lateral error at 0.5 m
+  const double gate = std::max(.15, 2. * grid.resolution);
+  for (int i = 0; i < kDirections; ++i) {
+    const double angle = kTwoPi * i / kDirections;
+    const Vec2 delta = .5 * Vec2(std::cos(angle), std::sin(angle));
+    std::size_t lost = 0;
+    for (const auto& p : hits) {
+      const auto q = grid.worldToGridF(p.x() + delta.x(), p.y() + delta.y());
+      if (std::abs(field.sdf(q.x(), q.y())) > gate && ++lost * 10 > hits.size()) {
+        break;
+      }
+    }
+    if (lost * 10 <= hits.size()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
-bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& scan) {
+bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& scan,
+                       const Cov3* lock_cov) {
   if (!field.valid() || !is_finite_pose(pose)) {
     return false;
   }
@@ -521,7 +676,17 @@ bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& sca
              unknown <= .4 * total;
     }
   };
-  const auto inspect = [&](const Vec2& offset) {
+  // Only ask for additional evidence when the 2-sigma position uncertainty
+  // spans a map cell. A missing/invalid covariance cannot certify precision.
+  bool check_translation = false;
+  if (lock_cov) {
+    const auto& c = *lock_cov;
+    const double max_var = .5 * (c(0, 0) + c(1, 1) +
+                                 std::hypot(c(0, 0) - c(1, 1), c(0, 1) + c(1, 0)));
+    check_translation = !is_valid_spd_cov3(c) || 4. * max_var >= grid.resolution * grid.resolution;
+  }
+  std::vector<Vec2> hits;
+  const auto inspect = [&](const Vec2& offset, bool collect_hits = false) {
     Visibility v;
     std::size_t i = 0;
     for (const auto& entry : voxels) {
@@ -529,10 +694,14 @@ bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& sca
         continue;
       }
       const auto& ray = entry.second;
-      const auto tr = trace(field, offset + rot * ray.origin, offset + rot * ray.end);
+      const Vec2 endpoint = offset + rot * ray.end;
+      const auto tr = trace(field, offset + rot * ray.origin, endpoint);
       ++v.count;
       if (tr.hit > .45 && tr.blocked < .4) {
         ++v.visible;
+        if (collect_hits && tr.unknown < .25) {
+          hits.push_back(endpoint);
+        }
       } else if (tr.blocked > .5) {
         ++v.occluded;
       }
@@ -542,11 +711,15 @@ bool cold_pose_visible(const MapField& field, const Pose2& pose, const Scan& sca
     }
     return v;
   };
-  const auto v = inspect(pose.trans());
+  const auto v = inspect(pose.trans(), check_translation);
   // Long rays down a hallway can dominate path length while a large
   // share of short rays go through a partition. Require two independent
   // visible endpoints per clearly occluded endpoint as well.
   if (!(v.total > 0.) || v.blocked > kMaxBlockedFraction * v.total || v.visible < 2 * v.occluded) {
+    return false;
+  }
+  if (check_translation && !distinguishes_translation(field, hits)) {
+    log_message(LogLevel::kInfo, "GLOBAL_VERIFY", "reason=unconstrained_translation");
     return false;
   }
   if (v.unknown <= .06 * v.total || v.clear(.8)) {
@@ -597,57 +770,88 @@ GlobalResult match_cold_views(const MapField& field, const ColdQuery& query, dou
   if ((views.front().odom.inverse() * views.back().odom).trans().norm() < kColdBaselineM) {
     return result;
   }
+  // Both searches share the original deadline. A supported but ambiguous
+  // winner in the full history must never be overruled by a shorter window.
+  const auto search = [&](const Evidence& e, const Vec2* passage) {
+    auto modes = proposals(field, e.surface, limit);
+    if (timed_out() || modes.size() < 2) {
+      return false;
+    }
+    ComposedMatcher matcher(std::make_shared<CorrelativeMatcher>(),
+                            std::make_shared<FieldGnMatcher>());
+    MatchOptions opt;
+    opt.correlative_two_stage = false;
+    opt.window_ang = .06;
+    opt.window_lin = kColdGridStepM;
+    opt.step_lin = .05;
+    opt.trim_dist = .16;
+    opt.huber_delta = .05;
+    const double heading = wrap_angle(views.front().odom.theta - views.back().odom.theta);
+    std::vector<Peak> ranked;
+    ranked.reserve(modes.size());
+    for (const auto& seed : modes) {
+      if (timed_out()) {
+        return false;
+      }
+      const auto m = matcher.match(field, seed, e.surface, opt);
+      if (!m.valid || !is_finite_pose(m.pose) || distinct(m.pose, seed, .75, .17)) {
+        continue;
+      }
+      bool supported = false;
+      const auto pose = passage ? refine_passage(field, e.surface, m.pose, *passage) : m.pose;
+      const double score = verify(field, e, pose, heading, supported, passage);
+      ranked.push_back({score, pose, supported});
+    }
+    if (timed_out() || ranked.size() < 2) {
+      return false;
+    }
+    const auto& best =
+        *std::max_element(ranked.begin(), ranked.end(),
+                          [](const Peak& a, const Peak& b) { return a.score < b.score; });
+    double other = 0;
+    for (const auto& mode : ranked) {
+      if (distinct(best.pose, mode.pose, .8, .35)) {
+        other = std::max(other, mode.score);
+      }
+    }
+    result.pose = best.pose;
+    result.score = std::clamp(best.score, 0., 1.);
+    result.valid = best.supported && best.score >= (passage ? .70 : .35) &&
+                   best.score - other >= std::max(.08, query.margin);
+    return best.supported;
+  };
   const auto e = collect(views);
   const bool usable = e.distant.size() >= 16 && has_structure(e.surface.points, .01);
-  if (timed_out() || !usable) {
-    if (lacks_structure) {
-      *lacks_structure = !result.timed_out && !usable;
-    }
+  if (timed_out()) {
     return result;
   }
-  auto modes = proposals(field, e.surface, limit);
-  if (timed_out() || modes.size() < 2) {
+  if (usable && (search(e, nullptr) || result.timed_out)) {
     return result;
   }
-  ComposedMatcher matcher(std::make_shared<CorrelativeMatcher>(),
-                          std::make_shared<FieldGnMatcher>());
-  MatchOptions opt;
-  opt.correlative_two_stage = false;
-  opt.window_ang = .06;
-  opt.window_lin = kColdGridStepM;
-  opt.step_lin = .05;
-  opt.trim_dist = .16;
-  opt.huber_delta = .05;
-  const double heading = wrap_angle(views.front().odom.theta - views.back().odom.theta);
-  std::vector<Peak> ranked;
-  ranked.reserve(modes.size());
-  for (const auto& seed : modes) {
-    if (timed_out()) {
-      return result;
-    }
-    const auto m = matcher.match(field, seed, e.surface, opt);
-    if (!m.valid || !is_finite_pose(m.pose) || distinct(m.pose, seed, .75, .17)) {
-      continue;
-    }
-    bool supported = false;
-    const double score = verify(field, e, m.pose, heading, supported);
-    ranked.push_back({score, m.pose, supported});
-  }
-  if (timed_out() || ranked.size() < 2) {
-    return result;
-  }
-  const auto& best = *std::max_element(
-      ranked.begin(), ranked.end(), [](const Peak& a, const Peak& b) { return a.score < b.score; });
-  double other = 0;
-  for (const auto& mode : ranked) {
-    if (distinct(best.pose, mode.pose, .8, .35)) {
-      other = std::max(other, mode.score);
+  Vec2 axis;
+  Evidence recent;
+  recent.surface = passage_surface(views, axis, recent.ray_length);
+  if (!timed_out() && !recent.surface.points.empty()) {
+    search(recent, &axis);
+    if (result.valid) {
+      // Recheck the unfiltered current view. A reverse match can explain
+      // repeated wall returns while contradicting the rest of the scan.
+      bool supported = false;
+      const auto current = collect({views.back()});
+      const double score = verify(field, current, result.pose, 0., supported, &axis);
+      result.valid =
+          supported && score >= .60 && cold_pose_visible(field, result.pose, *views.back().scan);
+      if (timed_out()) {
+        result.valid = false;
+      }
+      if (result.valid) {
+        log_message(LogLevel::kDebug, "COLD_PASSAGE", "verified recurrent endpoints");
+      }
     }
   }
-  result.pose = best.pose;
-  result.score = std::clamp(best.score, 0., 1.);
-  result.valid =
-      best.supported && best.score >= .35 && best.score - other >= std::max(.08, query.margin);
+  if (lacks_structure) {
+    *lacks_structure = !result.timed_out && !usable && !result.valid;
+  }
   return result;
 }
 

@@ -929,14 +929,33 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
   if (cfg_.global_async && global_worker_) {
     GlobalWorkerResult wres;
     if (global_worker_->poll_normal_result(wres)) {
+      const bool extended = wres.request_id == stationary_request_id_;
+      const auto delta = cold_start_->request_delta(cur_stamp_s);
+      if (extended && !delta) {
+        retry_gate_.reset();
+        return out;
+      }
       global_timeout_streak_ =
           detail::timeout_streak_after_result(global_timeout_streak_, wres.result);
+      if (wres.result.timed_out) {
+        const bool stationary = cold_start_->stationary_since(wres.stamp_s, cur_stamp_s);
+        // During braking only retain the CPU estimate. A larger budget
+        // cannot be used until a fresh quiet interval has been observed.
+        if (stationary || cold_start_->settling(cur_stamp_s))
+          cold_start_->note_timeout(wres, cfg_.global_worker.max_time_ms);
+        if (stationary && global_timeout_streak_ == 1) retry_gate_.reset();
+      }
+      const double next_budget_ms = cold_start_->single_frame_budget(
+          cur_stamp_s, effective_global_budget_ms_locked()).value_or(0.);
       if (wres.result.valid) {
         g = std::move(wres.result);
         g.request_id = wres.request_id;
         Pose2 odom_delta{};
         bool has_delta = false;
-        {
+        if (extended) {
+          odom_delta = *delta;
+          has_delta = true;
+        } else {
           std::lock_guard<std::mutex> slk(sensor_mtx_);
           has_delta = odom_sync_.compute_delta(wres.stamp_s, cur_stamp_s, odom_delta);
         }
@@ -955,7 +974,7 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
                    << g.pose.theta << " alternates=" << g.alternates.size()
                    << " age_s=" << cur_stamp_s - wres.stamp_s
                    << " timeout_streak=" << global_timeout_streak_
-                   << " next_budget_ms=" << effective_global_budget_ms_locked();
+                   << " next_budget_ms=" << next_budget_ms;
         log_message(LogLevel::kInfo, "GLOBAL_RESULT", result_log.str());
       } else {
         if (wres.result.timed_out) {
@@ -970,7 +989,6 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
                               static_cast<double>(wres.result.expanded_nodes),
                               "async global search returned invalid result"),
                    true);
-        const double next_budget_ms = effective_global_budget_ms_locked();
         if (cur_stamp_s < last_global_fail_log_s_ ||
             (cur_stamp_s - last_global_fail_log_s_) >= 1.0) {
           last_global_fail_log_s_ = cur_stamp_s;
@@ -997,7 +1015,17 @@ GlobalResult LocalizerPipeline::run_global_locked(const Scan& scan, double cur_s
                                               global_worker_->is_busy(),
                                               cfg_.global_retry_cooldown_s,
                                               cfg_.global_retry_move_m)) {
-        global_worker_->submit(cur_stamp_s, field_, scan, *budget, atlas_);
+        // A stationary retry has already exhausted its first search. The
+        // BEV anchors also require a full-map check, even without contention.
+        const bool stationary_retry = cold_start_->stationary(cur_stamp_s) &&
+                                      cfg_.global_worker.max_time_ms > 0. &&
+                                      *budget > cfg_.global_worker.max_time_ms;
+        const auto id = global_worker_->submit(cur_stamp_s, field_, scan, *budget, atlas_, {},
+                                               stationary_retry);
+        if (*budget > effective_global_budget_ms_locked()) {
+          stationary_request_id_ = id;
+          cold_start_->mark_stationary_request();
+        }
         retry_gate_.mark_submitted(cur_stamp_s, has_cur, cur_odom);
       }
       return out;

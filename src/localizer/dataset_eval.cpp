@@ -20,6 +20,7 @@
 // 按真实时间戳交错推进里程计、IMU 与激光帧，并支持 --control-sock 接入 TUI 实时观测。
 // ============================================================================
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -28,6 +29,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -67,6 +69,10 @@ void print_usage(const char * prog)
     << "  --init-theta <rad>        Initial pose theta\n"
     << "  --global-init             Start with global relocalization instead of initial pose\n"
     << "  --start-frame <idx>       Start replay at scan index <idx> (default 0)\n"
+    << "  --max-frames <count>      Limit the input window to this many scans\n"
+    << "  --global-budget-ms <ms>   Global search budget in ms (0 for unbounded replay)\n"
+    << "  --global-timeout-scans <n>   Scans before GLOBAL transitions to LOST (0 disables)\n"
+    << "  --recover-confirm-frames <n> Successful frames required for tracking recovery\n"
     << "  --ieskf                   Enable 2D IESKF fast-path tracking\n"
     << "  --no-ieskf                Disable 2D IESKF fast-path tracking (default)\n"
     << "  --lifelong                Enable sliding temporary session submap for changes\n"
@@ -105,6 +111,8 @@ int main(int argc, char ** argv)
   bool enable_lifelong = false;
   bool enable_log_stderr = false;
   std::size_t start_frame = 0u;
+  std::size_t max_frames = 0u;
+  sloc::PipelineConfig pcfg;
   bool enable_governor = false;
   int async_override = -1;  // -1: auto (true if paced else false), 0: sync, 1: async
   sloc::ReplayPacerConfig pacer_cfg;
@@ -152,14 +160,32 @@ int main(int argc, char ** argv)
       enable_lifelong = true;
     } else if (arg == "--log-stderr") {
       enable_log_stderr = true;
-    } else if (arg == "--start-frame") {
+    } else if (arg == "--start-frame" || arg == "--max-frames" ||
+      arg == "--global-budget-ms" || arg == "--global-timeout-scans" ||
+      arg == "--recover-confirm-frames")
+    {
       std::string v;
       if (!need_val(v)) {print_usage(argv[0]); return 2;}
-      try {
-        start_frame = static_cast<std::size_t>(std::stoull(v));
-      } catch (...) {
-        std::cerr << "Invalid --start-frame value: " << v << "\n";
+      std::size_t value = 0;
+      const auto parsed = std::from_chars(v.data(), v.data() + v.size(), value);
+      if (parsed.ec != std::errc{} || parsed.ptr != v.data() + v.size() ||
+        ((arg == "--max-frames" || arg == "--recover-confirm-frames") && value == 0u) ||
+        ((arg == "--global-timeout-scans" || arg == "--recover-confirm-frames") &&
+        value > static_cast<std::size_t>(std::numeric_limits<int>::max())))
+      {
+        std::cerr << "Invalid " << arg << " value: " << v << "\n";
         return 2;
+      }
+      if (arg == "--start-frame") {
+        start_frame = value;
+      } else if (arg == "--max-frames") {
+        max_frames = value;
+      } else if (arg == "--global-timeout-scans") {
+        pcfg.core.global_timeout_scans = static_cast<int>(value);
+      } else if (arg == "--recover-confirm-frames") {
+        pcfg.core.recover_confirm_frames = static_cast<int>(value);
+      } else {
+        pcfg.global_worker.max_time_ms = static_cast<double>(value);
       }
     } else if (arg == "--realtime") {
       pacer_cfg.rate = 1.0;
@@ -211,7 +237,6 @@ int main(int argc, char ** argv)
   sloc::ReplayPacer pacer(pacer_cfg);
   const bool use_async = (async_override >= 0) ? (async_override == 1) : pacer.enabled();
 
-  sloc::PipelineConfig pcfg;
   pcfg.blackbox.enabled = false;
   pcfg.enable_resource_governor = enable_governor;
   pcfg.core.enable_ieskf_tracking = enable_ieskf;
@@ -255,12 +280,14 @@ int main(int argc, char ** argv)
     return 1;
   }
 
-  if (start_frame >= ds.scans.size() && !ds.scans.empty()) {
+  if (start_frame >= ds.scans.size()) {
     std::cerr << "--start-frame " << start_frame << " out of range (scans="
               << ds.scans.size() << ")\n";
     return 2;
   }
-  const double start_stamp_s = ds.scans.empty() ? 0.0 : ds.scans[start_frame].stamp_s;
+  const auto end_frame = max_frames == 0u ? ds.scans.size() :
+    start_frame + std::min(max_frames, ds.scans.size() - start_frame);
+  const double start_stamp_s = ds.scans[start_frame].stamp_s;
   if (global_init) {
     (void)pipe.request_global(true, start_stamp_s);
   } else if (has_init_pose) {
@@ -285,7 +312,8 @@ int main(int argc, char ** argv)
       << "score,inlier_ratio,raw_score,raw_inlier,wall_visibility,frontier_visibility,"
       << "short_ratio,frontier_ratio,mahal_dist,match_cpu_ms,gyro_bias,"
       << "reject_streak,reject_flags,state,accepted,fine_on,odom_jump,kidnap_triggered,"
-      << "ekf_solve_failed,ekf_update_clamped,gyro_bias_saturated,global_timeout_lost\n";
+      << "ekf_solve_failed,ekf_update_clamped,gyro_bias_saturated,global_timeout_lost,"
+      << "record_lag_ms,scan_wall_ms,ieskf_fallback_frames\n";
     csv_ofs << std::fixed << std::setprecision(6);
   }
 
@@ -311,9 +339,9 @@ int main(int argc, char ** argv)
   double score_sum = 0.0;
   double inlier_sum = 0.0;
   std::vector<double> cpu_ms_list;
-  cpu_ms_list.reserve(ds.scans.size() - start_frame);
+  cpu_ms_list.reserve(end_frame - start_frame);
 
-  for (std::size_t si = start_frame; si < ds.scans.size(); ++si) {
+  for (std::size_t si = start_frame; si < end_frame; ++si) {
     const auto & sc = ds.scans[si];
     // Chronologically interleave Odom and IMU samples arriving up to sc.stamp_s.
     while (true) {
@@ -333,16 +361,19 @@ int main(int argc, char ** argv)
       }
     }
 
-    if (si + 1u < ds.scans.size() && pacer.should_drop_scan(ds.scans[si + 1u].stamp_s)) {
+    if (si + 1u < end_frame && pacer.should_drop_scan(ds.scans[si + 1u].stamp_s)) {
       continue;
     }
-    (void)pacer.wait_for(sc.stamp_s, true);
+    const double lag_ms = pacer.wait_for(sc.stamp_s, true);
+    const auto scan_start = std::chrono::steady_clock::now();
 
     double scan_ms = 0.0;
     const sloc::CoreOutput out = sc.have_odom ?
       pipe.process_scan_with_odom(sc.stamp_s, sc.scan, true, sc.odom_pose, false, &scan_ms) :
       pipe.process_scan(sc.stamp_s, sc.scan, sc.rel_times_s);
     const auto diag = pipe.diagnostics_snapshot(&out);
+    const auto scan_wall_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - scan_start).count();
 
     ++n_frames;
     if (out.accepted) {++n_accepted;}
@@ -381,7 +412,8 @@ int main(int argc, char ** argv)
         << (out.diag.ekf_solve_failed ? 1 : 0) << ','
         << (out.diag.ekf_update_clamped ? 1 : 0) << ','
         << (out.diag.gyro_bias_saturated ? 1 : 0) << ','
-        << (out.diag.global_timeout_lost ? 1 : 0) << '\n';
+        << (out.diag.global_timeout_lost ? 1 : 0) << ','
+        << lag_ms << ',' << scan_wall_ms << ',' << diag.ieskf_fallback_frames << '\n';
     }
   }
 
@@ -468,6 +500,10 @@ int main(int argc, char ** argv)
         << "  \"lifelong_session_frames\": " << final_diag.lifelong_session_frames << ",\n"
         << "  \"atlas_submap_count\": " << final_diag.atlas_submap_count << ",\n"
         << "  \"start_frame\": " << start_frame << ",\n"
+        << "  \"global_async\": " << (use_async ? "true" : "false") << ",\n"
+        << "  \"global_budget_ms\": " << pcfg.global_worker.max_time_ms << ",\n"
+        << "  \"global_timeout_scans\": " << pcfg.core.global_timeout_scans << ",\n"
+        << "  \"recover_confirm_frames\": " << pcfg.core.recover_confirm_frames << ",\n"
         << "  \"first_tracking_frame\": " << first_tracking_frame << ",\n"
         << "  \"first_tracking_wall_ms\": " << first_tracking_wall_ms << ",\n"
         << "  \"playback_rate\": " << pacer.rate() << ",\n"
