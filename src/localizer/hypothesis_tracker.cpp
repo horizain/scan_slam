@@ -850,7 +850,13 @@ std::vector<LocalizerCore::GlobalEvalCand> LocalizerCore::evaluate_global_candid
         // solver weights change. Every proposal still needs the same
         // full-scan score, inliers, covariance and visibility checks.
         const double support = std::min(.20, 2. * cand_opt.inlier_gate);
+        // Re-use only the pose of the original verified peak, never its
+        // score or covariance. A fresh two-step solve on a cell-wide band
+        // can recover a corner that was lost in the live coarse fit.
+        const auto & winner = local_recovery_.still->winner;
+        const double band = std::min(.05, field_->grid().resolution);
         if (!refit(ec.pose, .08, .07, 5) && !refit(ec.pose, .10, .05, 2) &&
+          !refit(winner, band, .03, 2) && !refit(p0, .10, .05, 2) &&
           !refit(p0, .10, .03, cand_opt.max_iterations) &&
           !refit(ec.pose, support, .05, 2) && !refit(p0, .08, .07, 1))
         {

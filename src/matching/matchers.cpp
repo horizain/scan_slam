@@ -302,6 +302,70 @@ inline int normal_to_octant_bin(double nx, double ny)
   return 7;
 }
 
+// Dense recovery uses a +/- four-cell window at a one-cell stride.
+// Accumulate all translations with one visit per endpoint, instead of
+// rebuilding an index for every row and gathering one column at a time.
+constexpr int kPatch = 9;
+constexpr double kCellEps = 1e-6;
+struct PatchScores
+{
+  std::array<std::array<std::uint32_t, kPatch>, kPatch> sums{};
+  // A row with no endpoints is skipped even when all other scores are
+  // nearly zero. Retaining it would change the covariance of weak fits.
+  std::array<bool, kPatch> present{};
+};
+
+PatchScores score_cell_patch(
+  const std::uint8_t * likelihood, int width, int height,
+  const std::vector<Vec2> & cells, double first_x, double last_x,
+  const std::array<double, kPatch> & x_offsets,
+  const std::array<double, kPatch> & y_offsets)
+{
+  PatchScores patch{};
+  const double limit = width - .5;
+  for (const auto & cell : cells) {
+    const double x = cell.x(), y = cell.y();
+    const bool inner = x + first_x > -.5 + kCellEps && x + last_x < limit - kCellEps;
+    if (inner) {
+      // Match the integer-stride lookup's first-column rounding exactly.
+      const int left = static_cast<int>(x + first_x + .5);
+      const double top = y + y_offsets.front();
+      const auto add_row = [&](int i, int row) {
+          patch.present[i] = true;
+          const auto * src = likelihood + static_cast<std::size_t>(row) * width + left;
+          for (int j = 0; j < kPatch; ++j) {
+            patch.sums[i][j] += src[j];
+          }
+        };
+      // Offsets are within kCellEps/4 of integer grid spacing. Near a rounding
+      // boundary or the edge of the image, use the original row lookup.
+      if (top >= 0. && top < height - kPatch &&
+        std::abs(top - std::round(top)) < .5 - kCellEps)
+      {
+        const int first = static_cast<int>(top + .5);
+        for (int i = 0; i < kPatch; ++i) {add_row(i, first + i);}
+      } else {
+        for (int i = 0; i < kPatch; ++i) {
+          const auto row = std::lround(y + y_offsets[i]);
+          if (row >= 0 && row < height) {add_row(i, static_cast<int>(row));}
+        }
+      }
+    } else if (x + last_x > -.5 - kCellEps && x + first_x < limit + kCellEps) {
+      for (int i = 0; i < kPatch; ++i) {
+        const auto row = std::lround(y + y_offsets[i]);
+        if (row < 0 || row >= height) {continue;}
+        patch.present[i] = true;
+        const auto * src = likelihood + static_cast<std::size_t>(row) * width;
+        for (int j = 0; j < kPatch; ++j) {
+          const auto col = std::lround(x + x_offsets[j]);
+          if (col >= 0 && col < width) {patch.sums[i][j] += src[col];}
+        }
+      }
+    }
+  }
+  return patch;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -454,6 +518,19 @@ MatchResult CorrelativeMatcher::match(
     fill_center_out(n_a, ws.ai_order);
     fill_center_out(n_y, ws.yi_order);
 
+    bool use_patch = round == 0 && like_u8 && n_x == kPatch && n >= 512 &&
+      n <= 4096 && step_g_d == 1.0 && std::abs(offx_hi - offx_lo - (kPatch - 1)) < kCellEps / 4;
+    std::array<double, kPatch> x_offsets{}, y_offsets{};
+    if (use_patch) {
+      for (int i = 0; i < kPatch; ++i) {
+        const double shift = (i - kPatch / 2) * lin_step;
+        x_offsets[i] = (cx + shift - prior.x) * inv_res;
+        y_offsets[i] = (cy + shift - prior.y) * inv_res;
+        if (!(std::abs(y_offsets[i] - y_offsets[0] - i) < kCellEps / 4)) {
+          use_patch = false;
+        }
+      }
+    }
     for (int ai : ws.ai_order) {
       const double th =
         wrap_angle(cth - 0.5 * (n_a - 1) * ang_step + ai * ang_step);
@@ -465,18 +542,23 @@ MatchResult CorrelativeMatcher::match(
         const double wy = prior.y + s * p.x() + c * p.y();
         cells.push_back(grid->worldToGridF(wx, wy));
       }
+      PatchScores patch{};
+      if (use_patch) {
+        patch = score_cell_patch(
+          like_u8, grid_w, grid_h, cells, offx_lo, offx_hi, x_offsets, y_offsets);
+      }
       for (int yi : ws.yi_order) {
+        if (use_patch && !patch.present[yi]) {continue;}
         const double local_dy = (yi - 0.5 * (n_y - 1)) * lin_step;
         const double cand_y = cy + local_dy;
         const double dy = cand_y - prior.y;
         const double offy = dy * inv_res;
-        if (round == 0 && like_u8 != nullptr) {
+        if (!use_patch && round == 0 && like_u8 != nullptr) {
           inner_rows_u8.clear();
           inner_ptrs_u8.clear();
           inner_xs.clear();
           edge_rows_u8.clear();
           edge_xs.clear();
-          constexpr double kSafeEps = 1e-6;
           for (const auto & cel : cells) {
             const int iy = static_cast<int>(std::lround(cel.y() + offy));
             if (iy < 0 || iy >= grid_h) {continue;}
@@ -484,12 +566,12 @@ MatchResult CorrelativeMatcher::match(
               static_cast<std::size_t>(iy) * static_cast<std::size_t>(grid_w);
             const double cx_f = cel.x();
             const bool is_inner =
-              cx_f + offx_lo > -0.5 + kSafeEps &&
-              cx_f + offx_hi < max_x_bound - kSafeEps;
+              cx_f + offx_lo > -0.5 + kCellEps &&
+              cx_f + offx_hi < max_x_bound - kCellEps;
             const bool is_edge =
               !is_inner &&
-              cx_f + offx_hi > -0.5 - kSafeEps &&
-              cx_f + offx_lo < max_x_bound + kSafeEps;
+              cx_f + offx_hi > -0.5 - kCellEps &&
+              cx_f + offx_lo < max_x_bound + kCellEps;
             if (is_inner) {
               inner_rows_u8.push_back(row);
               inner_xs.push_back(cx_f);
@@ -502,7 +584,7 @@ MatchResult CorrelativeMatcher::match(
               edge_xs.push_back(cx_f);
             }
           }
-        } else if (round == 0 && like_ptr != nullptr) {
+        } else if (!use_patch && round == 0 && like_ptr != nullptr) {
           inner_rows.clear();
           inner_xs.clear();
           edge_rows.clear();
@@ -611,7 +693,12 @@ MatchResult CorrelativeMatcher::match(
           const double offx = dx * inv_res;
           double sc = 0.0;
           bool pruned = false;
-          if (round == 0 && like_u8 != nullptr) {
+          if (use_patch) {
+            // Keep the same tie order and motion prior. Any extra scores
+            // omitted by scalar pruning are at least .28 below the peak,
+            // hence below the 1e-9 softmax cutoff for covariance.
+            sc = patch.sums[yi][xi] * inv_n255;
+          } else if (round == 0 && like_u8 != nullptr) {
             const std::uint32_t min_keep_sum = calc_min_keep_sum();
             if (static_cast<std::uint32_t>(n_tot_u8) * 255u <= min_keep_sum) {
               continue;

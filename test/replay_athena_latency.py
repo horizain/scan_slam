@@ -76,6 +76,7 @@ def summarize(directory, reference, moving, rounds, starts=None, require_all=Fal
         starts = sorted(replay.MOVING) if moving else STILL
     cpu, wall, lag, fallback = [], [], [], []
     jobs, tracking = [], []
+    pre_cpu, first_cpu = [], []
     pre_wall, first_wall, post_wall = [], [], []
     dropped = worker_dropped = 0
     counts = dict(ok=0, miss=0, alias=0)
@@ -102,6 +103,10 @@ def summarize(directory, reference, moving, rounds, starts=None, require_all=Fal
             previous = 0
             for i, row in enumerate(rows):
                 cpu.append(float(row['match_cpu_ms']))
+                if i < first:
+                    pre_cpu.append(cpu[-1])
+                elif i == first:
+                    first_cpu.append(cpu[-1])
                 if 'scan_wall_ms' in row:
                     wall.append(float(row['scan_wall_ms']))
                     phase = pre_wall if i < first else first_wall if i == first else post_wall
@@ -131,15 +136,18 @@ def summarize(directory, reference, moving, rounds, starts=None, require_all=Fal
         print(f'global jobs={len(jobs)} worker CPU/window (ms)='
               f'{sum(jobs) / sum(counts.values()):.3f} '
               f'match+worker CPU/frame (ms)={(sum(cpu) + sum(jobs)) / len(cpu):.3f}')
-    for label, values in [('match CPU', cpu), ('tracking CPU after lock', tracking),
+    for label, values in [('match CPU', cpu), ('CPU before lock', pre_cpu),
+                          ('CPU at lock', first_cpu), ('tracking CPU after lock', tracking),
                           ('fallback CPU', fallback),
                           ('scan wall', wall), ('arrival lag', lag),
                           ('wall before lock', pre_wall), ('wall at lock', first_wall),
                           ('wall after lock', post_wall)]:
         if values:
-            p99 = sorted(values)[math.ceil(.99 * len(values)) - 1]
+            ordered = sorted(values)
+            p95 = ordered[math.ceil(.95 * len(ordered)) - 1]
+            p99 = ordered[math.ceil(.99 * len(ordered)) - 1]
             print(f'{label} (ms) n={len(values)} mean={statistics.mean(values):.3f} '
-                  f'p99={p99:.3f} max={max(values):.3f}')
+                  f'p95={p95:.3f} p99={p99:.3f} max={ordered[-1]:.3f}')
     if lag:
         print(f'lag over 5 ms={sum(v > 5.0 for v in lag)} '
               f'wall over 100 ms before/at/after lock='

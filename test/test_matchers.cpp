@@ -79,6 +79,61 @@ sloc::OccupancyGrid make_symmetric_rooms(double resolution = 0.05)
   return g;
 }
 
+TEST(MatchersTest, DenseCellWindowPreservesPeakAndCovarianceAtEdgesAndHalfCells)
+{
+  const auto grid = make_symmetric_rooms();
+  sloc::MapField field;
+  ASSERT_TRUE(field.build(grid, .20));
+  sloc::CorrelativeMatcher matcher;
+  sloc::MatchOptions opt;
+  opt.window_lin = .20;
+  opt.window_ang = .15;
+  opt.step_lin = grid.resolution;
+  opt.step_ang = .05;
+  // Duplicate the exact same 256 endpoints to enter the dense path.
+  // Both counts saturate the covariance temperature at 250. All scores,
+  // ties and softmax contributions must therefore have the same weights.
+  const auto compare = [&](const sloc::Pose2 & prior, const sloc::Scan & sparse) {
+      auto dense = sparse;
+      dense.points.insert(dense.points.end(), sparse.points.begin(), sparse.points.end());
+      for (bool two_stage : {false, true}) {
+        opt.correlative_two_stage = two_stage;
+        const auto expected = matcher.match(field, prior, sparse, opt);
+        const auto actual = matcher.match(field, prior, dense, opt);
+        ASSERT_TRUE(expected.valid);
+        ASSERT_TRUE(actual.valid);
+        EXPECT_DOUBLE_EQ(actual.pose.x, expected.pose.x);
+        EXPECT_DOUBLE_EQ(actual.pose.y, expected.pose.y);
+        EXPECT_DOUBLE_EQ(actual.pose.theta, expected.pose.theta);
+        EXPECT_NEAR(actual.score, expected.score, 1e-12);
+        EXPECT_DOUBLE_EQ(actual.inlier_ratio, expected.inlier_ratio);
+        EXPECT_LT((actual.covariance - expected.covariance).norm(), 1e-10);
+      }
+    };
+  for (const auto & prior : {sloc::Pose2(4., 4., 0.), sloc::Pose2(12., 4., 0.),
+    sloc::Pose2(.15, .25, .02), sloc::Pose2(15.9, 7.8, -.03)})
+  {
+    sloc::Scan sparse;
+    for (int i = 0; i < 256; ++i) {
+      const double eps = (i % 3 - 1) * 1e-10;
+      const double x = i % 2 == 0 ? .1 : (i % 17 - 8) * grid.resolution;
+      const double y = i % 4 < 2 ? 7.9 : .05 * (i % 13 - 6);
+      sparse.points.emplace_back(
+        (i % 8 < 4 ? x : 16. - x) - prior.x + eps, y - prior.y - eps);
+    }
+    compare(prior, sparse);
+  }
+
+  // Only four returns can reach the map. The low peak makes empty
+  // translation rows significant if they are included in the softmax.
+  sloc::Scan grazing;
+  grazing.points.assign(256, sloc::Vec2(0., -10.));
+  for (int i = 0; i < 4; ++i) {
+    grazing.points[i] = sloc::Vec2(.05 * i, -.1);
+  }
+  compare(sloc::Pose2(4., .1, 0.), grazing);
+}
+
 TEST(MatchersTest, CorrelativeConvergesWithoutDoubleOffset)
 {
   const auto grid = sloc::sim::make_warehouse(0.05);
