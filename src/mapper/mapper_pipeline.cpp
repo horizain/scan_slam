@@ -22,6 +22,7 @@
 #include <sstream>
 #include <utility>
 
+#include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/thread_utils.hpp"
 #include "scan_slam/common/version.hpp"
 #include "scan_slam/governor/pipeline_ops_helper.hpp"
@@ -753,6 +754,44 @@ bool MapperPipeline::finalize_and_save_map(const std::string& base_path, std::st
     map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
   }
   return ok;
+}
+
+bool MapperPipeline::save_bundle(const std::string& base_path, OccupancyGrid& grid,
+                                 Pose2& pose, bool finalizing, std::string& err) {
+  if (!loop_worker_.wait_idle(10000)) {
+    err = "timed out waiting for loop closures";
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  (void)drain_and_apply_async_loops_locked();
+  // Avoid changing the live map frame during a manual checkpoint.
+  if (finalizing && cfg_.core.enable_map_auto_align) {
+    core_.optimizeGraph();
+    (void)core_.alignToDominantWallAxis();
+  }
+  // saveSession performs the last graph optimization. Render that exact state.
+  const bool saved = core_.saveSession(base_path + ".ssmap", err);
+  pose = core_.currentPose();
+  if (has_last_scan_odom_) {
+    map_to_odom_ = pose * last_scan_odom_.inverse();
+  }
+  if (!saved) {
+    return false;
+  }
+  grid = core_.buildGlobalMap(cfg_.core.final_map_reproject);
+  // With very few keyframes the replay hit probability can be below the
+  // occupancy threshold. Never freeze a wall-free grid into the localizer.
+  const auto has_walls = [&grid] {
+    return std::any_of(grid.cells.begin(), grid.cells.end(), [](int8_t v) { return v > 65; });
+  };
+  if (cfg_.core.final_map_reproject && !has_walls()) {
+    grid = core_.buildGlobalMap(false);
+  }
+  if (!has_walls()) {
+    err = "no occupied cells in map, collect more scans before saving";
+    return false;
+  }
+  return save_map_yaml(grid, base_path, err);
 }
 
 bool MapperPipeline::save_session(const std::string& ssmap_path, std::string& err,

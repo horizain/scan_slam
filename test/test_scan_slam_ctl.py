@@ -57,6 +57,27 @@ class ScanSlamCtlTest(unittest.TestCase):
         ready.wait(timeout=2.0)
         return t, received
 
+    def test_mapping_commands(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / 'mapping.sock')
+            commands = ['status', 'save', 'stop', 'load', 'start', 'reset']
+            thread, requests = self._start_mock_server(path, len(commands))
+            for cmd in commands:
+                args = ['--sock', path, 'mapping', cmd]
+                if cmd == 'save':
+                    args.append('/data/maps/office')
+                if cmd == 'load':
+                    args.extend(['/data/maps/office', '--pose', '1', '0', '-1.5'])
+                self.assertEqual(ctl.main(args), 0)
+            thread.join(timeout=2.0)
+            self.assertEqual(requests, [
+                {'cmd': 'status'}, {'cmd': 'save', 'out': '/data/maps/office'},
+                {'cmd': 'stop'}, {'cmd': 'load', 'directory': '/data/maps/office',
+                                  'pose': {'x': 1.0, 'y': 0.0, 'yaw': -1.5}},
+                {'cmd': 'start'}, {'cmd': 'reset'},
+            ])
+            self.assertNotIn(('unknown', path), ctl.discover_sockets([tmpdir]))
+
     def test_send_uds_command_roundtrip(self):
         """Verify backward-compatible CLI subcommands send exact JSON payloads."""
         with tempfile.TemporaryDirectory() as tmpdir:

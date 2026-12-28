@@ -161,6 +161,11 @@ def discover_sockets(extra_dirs=None):
     if env_generic:
         _add(infer_role_from_path(env_generic), env_generic)
 
+    control_dir = os.environ.get('CYBER_SDP_SLAM_CONTROL_DIR')
+    if control_dir:
+        for role in ('mapper', 'localizer'):
+            _add(role, os.path.join(control_dir, role + '.sock'))
+
     for path in LOCALIZER_CANDIDATE_SOCKS:
         _add('localizer', path)
     for path in MAPPER_CANDIDATE_SOCKS:
@@ -177,7 +182,9 @@ def discover_sockets(extra_dirs=None):
 
     for pattern in scan_patterns:
         for path in sorted(glob.glob(pattern)):
-            _add(infer_role_from_path(path), path)
+            # The node control endpoint is not a pipeline telemetry source.
+            if os.path.basename(path) != 'mapping.sock':
+                _add(infer_role_from_path(path), path)
 
     return found
 
@@ -1433,6 +1440,22 @@ def build_parser():
     sub = p.add_subparsers(dest='action')
 
     sub.add_parser('tui', help='Launch interactive TUI dashboard (default when no action given)')
+    mapping = sub.add_parser('mapping', help='Control cyber_sdp mapping and checkpoints')
+    actions = mapping.add_subparsers(dest='operation', required=True)
+    actions.add_parser('status', help='Show mode, current pose and last saved directory')
+    actions.add_parser('start', help='Start or resume mapping from the frozen session')
+    load = actions.add_parser('load', help='Load a saved map for localization after stop')
+    load.add_argument('directory', help='Existing archive directory')
+    load.add_argument('--pose', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
+                      help='Current map pose in meters/radians, defaults to pose.json')
+    actions.add_parser('reset', help='Discard the in-memory map and start a new one')
+    for name, help_text in (
+        ('save', 'Checkpoint without stopping mapping'),
+        ('stop', 'Save map, session and pose before switching to localization'),
+    ):
+        action = actions.add_parser(name, help=help_text)
+        action.add_argument('directory', nargs='?', help='New absolute output directory')
+
     sub.add_parser('nodes', help='List discovered scan_slam UDS sockets and live status')
     sub.add_parser('status', help='Query live diagnostics JSON')
 
@@ -1519,6 +1542,26 @@ def main(argv=None):
     """CLI entry point: launch TUI when no subcommand is given, else execute one-shot command."""
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.action == 'mapping':
+        directory = os.environ.get('CYBER_SDP_SLAM_CONTROL_DIR', '/opt/scan-slam/control')
+        path = args.sock or os.path.join(directory, 'mapping.sock')
+        payload = {'cmd': args.operation}
+        if getattr(args, 'directory', None) is not None:
+            if not os.path.isabs(args.directory):
+                parser.error('mapping requires an absolute directory')
+            if args.operation == 'load':
+                payload['directory'] = os.path.normpath(args.directory)
+                if args.pose is not None:
+                    if not all(math.isfinite(v) for v in args.pose):
+                        parser.error('pose must contain finite values')
+                    payload['pose'] = dict(zip(('x', 'y', 'yaw'), args.pose))
+            else:
+                payload['out'] = os.path.normpath(args.directory)
+        timeout = max(60.0, args.timeout) if args.operation != 'status' else args.timeout
+        resp = send_uds_command(path, payload, timeout_s=timeout)
+        print(json.dumps(resp, indent=2, ensure_ascii=False))
+        return 0 if resp.get('ok') else 1
 
     if args.action == 'nodes':
         sockets = discover_sockets()

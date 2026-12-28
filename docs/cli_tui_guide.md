@@ -215,3 +215,27 @@ python3 tools/inspect_recording.py "${LATEST_RAW}" --json-out "${OUT_BASE}_healt
 | `No active scan_slam UDS sockets found` | 节点未启用 `control_socket_path`（仅 `*_prod.yaml` 默认开启或自定义路径不在标准扫描目录） | 检查启动参数中的 `control_socket_path`，或显式传入 `--sock /path/to.sock` |
 | 串口 / 非交互环境无法启动 curses | 缺少 TTY 或 `$TERM` 未设置 | 自动降级为编号菜单；也可直接加 `--plain` 或使用 `-P status` |
 | 终端框线出现乱码 | 终端 `LANG` / `LC_ALL` 非 UTF-8 | 设置 `export LANG=C.UTF-8`，工具亦会自动检测并回退 ASCII 字符集 |
+
+## cyber_sdp 建图模式
+
+在运行新版 cyber_sdp 的机器人上使用节点控制端点 `/opt/scan-slam/control/mapping.sock`。
+独立 Mapper 或 Localizer 不提供这个端点。使用 `-m status` 和 `-l status` 查看各自的算法状态。
+
+```bash
+scan_slam_ctl.py mapping status
+scan_slam_ctl.py mapping save /data/maps/office  # 新建指定目录，继续建图
+scan_slam_ctl.py mapping stop                    # 自动保存并切换到定位
+scan_slam_ctl.py mapping start                   # 同一进程内从刚保存的会话续建
+```
+
+`save` 和 `stop` 都可以省略目录，默认在 `/data/maps/scan_slam` 下创建带时间戳的目录。
+返回的 `last_saved` 指向最近一次成功保存的目录，包含地图、会话和位姿。
+`mapping reset` 会直接丢弃内存中的进度并重新建图。仅在明确需要清图时使用。
+
+### 使用存档定位
+
+在停车、确认没有导航任务后，若仍在建图，先执行 `scan_slam_ctl.py mapping stop`。
+随后用 `scan_slam_ctl.py mapping load /data/maps/office` 加载存档。默认使用存档位姿，
+机器人位置有变时追加 `--pose X Y YAW`，以米和弧度给出当前在该地图中的位姿。
+通过 `mapping status` 的 `active_archive` 核对加载目录，再用 `-l status` 检查跟踪状态。
+`last_saved` 仅表示最近保存的目录，可能与当前加载目录不同。此时 `mapping start` 会从加载的会话续建。

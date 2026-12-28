@@ -423,6 +423,57 @@ TEST(MapperPipelineTest, ConcurrentMapBuildSnapshotAndTfDeskewConsistency)
 }
 
 
+TEST(MapperPipelineTest, SaveBundleExportsReloadableGridAndSessionAtCurrentPose)
+{
+  MapperPipelineConfig cfg;
+  cfg.auto_record.enabled = false;
+  cfg.core.enable_loop_closure = false;
+  cfg.core.final_map_reproject = true;
+  MapperPipeline pipe(cfg);
+  const auto dir = std::filesystem::temp_directory_path() /
+    ("sloc_bundle_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  OccupancyGrid grid;
+  Pose2 pose;
+  std::string err;
+  EXPECT_FALSE(pipe.save_bundle((dir / "empty").string(), grid, pose, true, err));
+  EXPECT_FALSE(err.empty());
+
+  const auto world = sim::make_warehouse(0.05);
+  std::mt19937 rng(4242);
+  sim::ScanSimConfig scan;
+  scan.beams = 360;
+  scan.range_max = 12.0;
+  for (bool finalizing : {false, true}) {
+    const int start = finalizing ? 6 : 0;
+    for (int i = start; i < start + 6; ++i) {
+      const Pose2 robot(5.0 + i * .2, 5.0, 0.0);
+      pipe.process_scan_with_odom(
+        .1 * i, sim::make_scan(world, robot, scan, rng), true, Pose2(i * .2, 0.0, 0.0));
+    }
+    const auto base = (dir / (finalizing ? "final" : "checkpoint")).string();
+    ASSERT_TRUE(pipe.save_bundle(base, grid, pose, finalizing, err)) << err;
+    EXPECT_DOUBLE_EQ(pose.x, pipe.pose().x);
+    EXPECT_DOUBLE_EQ(pose.y, pipe.pose().y);
+    EXPECT_DOUBLE_EQ(pose.theta, pipe.pose().theta);
+    OccupancyGrid disk;
+    ASSERT_TRUE(load_map_yaml(base + ".yaml", disk, err)) << err;
+    EXPECT_EQ(disk.width, grid.width);
+    EXPECT_EQ(disk.height, grid.height);
+    ASSERT_EQ(disk.cells.size(), grid.cells.size());
+    bool has_wall = false;
+    for (std::size_t i = 0; i < grid.cells.size(); ++i) {
+      ASSERT_EQ(disk.cells[i], grid.cells[i] > 65 ? 100 : (grid.cells[i] < 0 ? -1 : 0));
+      has_wall |= disk.cells[i] == 100;
+    }
+    EXPECT_TRUE(has_wall);
+    MapperPipeline restored(cfg);
+    ASSERT_TRUE(restored.load_session(base + ".ssmap", err)) << err;
+    EXPECT_FALSE(restored.build_global_map().cells.empty());
+  }
+  std::filesystem::remove_all(dir);
+}
+
 TEST(MapperPipelineTest, SaveAndLoadSessionRoundtripReportsAsyncIdle)
 {
   const auto gt_map = sim::make_warehouse(0.05);

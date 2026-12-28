@@ -182,6 +182,10 @@ public:
     int wait_timeout_ms = 5000, bool * async_idle_out = nullptr,
     bool force_auto_align = false);
 
+  // 从同一次图优化导出 .ssmap、地图和位姿。调用者应使用独立临时目录，成功后再发布。
+  bool save_bundle(const std::string & base_path, OccupancyGrid & grid, Pose2 & pose,
+                   bool finalizing, std::string & err);
+
   // 线程安全保存/加载二进制 .ssmap 会话（支持多会话续建与局部更新）
   bool save_session(
     const std::string & ssmap_path, std::string & err,
