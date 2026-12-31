@@ -79,7 +79,7 @@ def summarize(directory, reference, moving, rounds, starts=None, require_all=Fal
     pre_cpu, first_cpu = [], []
     pre_wall, first_wall, post_wall = [], [], []
     dropped = worker_dropped = 0
-    counts = dict(ok=0, miss=0, alias=0)
+    counts = {'ok': 0, 'miss': 0, 'alias': 0}
     times = []
     follow = 0
     interrupted = 0

@@ -186,7 +186,8 @@ int row_pitch(int w) { return 3 * w; }
 // pairs so all 128 samples (at most 12800) fit in a signed 16-bit sum.
 // GCC can vectorize the same integer loop at both widths. Dispatch at
 // runtime on glibc x86 hosts. Other targets keep the native loop.
-#if defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__)
+#if defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__) && \
+    !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
 __attribute__((target_clones("avx2", "default")))
 #endif
 void correlate(const Raster& field, int w, int h, const std::vector<Span>& spans,

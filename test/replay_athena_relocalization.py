@@ -171,7 +171,7 @@ def main():
         for name, starts, minimum in suites:
             times = []
             results = pool.map(run, [(name, start) for start in starts])
-            counts = dict(ok=0, miss=0, alias=0)
+            counts = {'ok': 0, 'miss': 0, 'alias': 0}
             for start, (status, detail, elapsed) in zip(starts, results):
                 if elapsed is not None:
                     times.append(elapsed)

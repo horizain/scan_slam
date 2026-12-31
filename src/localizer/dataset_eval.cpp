@@ -162,8 +162,7 @@ int main(int argc, char ** argv)
       enable_log_stderr = true;
     } else if (arg == "--start-frame" || arg == "--max-frames" ||
       arg == "--global-budget-ms" || arg == "--global-timeout-scans" ||
-      arg == "--recover-confirm-frames")
-    {
+      arg == "--recover-confirm-frames") {
       std::string v;
       if (!need_val(v)) {print_usage(argv[0]); return 2;}
       std::size_t value = 0;
