@@ -401,7 +401,7 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
 
   struct RayWorld
   {
-    double ox, oy, hx, hy, range;
+    double ox, oy, hx, hy, range_sq;
   };
   std::vector<RayWorld> rays;
   rays.reserve(scan.points.size());
@@ -417,7 +417,7 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
     const double dx_b = pt.x() - ox_b;
     const double dy_b = pt.y() - oy_b;
     const double r2 = dx_b * dx_b + dy_b * dy_b;
-    if (r2 < 1e-4 || r2 > max_r2) {
+    if (!(r2 > 1e-6 && r2 <= max_r2) || !std::isfinite(r2)) {
       continue;
     }
     const double ox = pose_in_world.x + c * ox_b - s * oy_b;
@@ -428,7 +428,7 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
     max_x = std::max({max_x, ox, hx});
     min_y = std::min({min_y, oy, hy});
     max_y = std::max({max_y, oy, hy});
-    rays.push_back({ox, oy, hx, hy, std::sqrt(r2)});
+    rays.push_back({ox, oy, hx, hy, r2});
   }
 
   if (rays.empty()) {
@@ -439,8 +439,6 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
   const double inv_res = 1.0 / cfg_.resolution;
   const std::uint16_t cur_stamp = static_cast<std::uint16_t>((num_inserts_ % 65534) + 1);
   const bool two_pass_mode = (cfg_.dedup_log_odds_per_scan || cfg_.max_free_ray_range > 0.0);
-  const double free_cap = (cfg_.max_free_ray_range > 0.0) ?
-    std::min(cfg_.max_free_ray_range, cfg_.max_ray_range) : cfg_.max_ray_range;
 
   if (!two_pass_mode) {
     for (const auto & r : rays) {
@@ -567,13 +565,16 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
   }
 
   // Pass 2：自由空间涂白（截断至 max_free_ray_range 且自动跳过 Pass 1 同帧已命中栅格）
+  const double free_cap = (cfg_.max_free_ray_range > 0.0) ?
+    std::min(cfg_.max_free_ray_range, cfg_.max_ray_range) : cfg_.max_ray_range;
+  const double free_cap_sq = free_cap * free_cap;
   for (const auto & r : rays) {
     const int x0 = static_cast<int>(std::floor((r.ox - origin_x_) * inv_res));
     const int y0 = static_cast<int>(std::floor((r.oy - origin_y_) * inv_res));
     double ex = r.hx;
     double ey = r.hy;
-    if (r.range > free_cap && r.range > 1e-3) {
-      const double scale = free_cap / r.range;
+    if (r.range_sq > free_cap_sq) {
+      const double scale = free_cap / std::sqrt(r.range_sq);
       ex = r.ox + (r.hx - r.ox) * scale;
       ey = r.oy + (r.hy - r.oy) * scale;
     }
@@ -611,10 +612,16 @@ double SubmapGrid::computeKnownOverlapRatio(
   const double inv_res = 1.0 / cfg_.resolution;
   const double c = std::cos(pose_in_world.theta);
   const double s = std::sin(pose_in_world.theta);
+  const bool has_origins = scan.origins.size() == scan.points.size();
+  const double max_r2 = cfg_.max_ray_range * cfg_.max_ray_range;
   int known = 0;
   int valid = 0;
-  for (const auto & pt : scan.points) {
-    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+  for (std::size_t i = 0; i < scan.points.size(); ++i) {
+    const auto & pt = scan.points[i];
+    const double dx = pt.x() - (has_origins ? scan.origins[i].x() : 0.0);
+    const double dy = pt.y() - (has_origins ? scan.origins[i].y() : 0.0);
+    const double r2 = dx * dx + dy * dy;
+    if (!std::isfinite(r2) || !(r2 > 1e-6 && r2 <= max_r2)) {
       continue;
     }
     ++valid;

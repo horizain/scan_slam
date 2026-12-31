@@ -57,13 +57,19 @@
 namespace sloc {
 
 struct MapperConfig {
-  SubmapConfig submap{};
+  SubmapConfig submap = [] {
+    SubmapConfig cfg;
+    cfg.max_ray_range = 15.0;
+    return cfg;
+  }();
   ScanFilterConfig scan_filter{};
 
   // 前端子图与关键帧采样
   int submap_num_scans{45};       // 每个子图冻结前的关键帧数
   double keyframe_dist_m{0.25};   // 关键帧平移门限 (m)
   double keyframe_ang_rad{0.15};  // 关键帧旋转门限 (rad)
+  double in_place_keyframe_ang_rad{0.30};
+  double in_place_dist_thresh_m{0.08};
   int scan_subsample{1};          // 激光降采样步长（>=1）
   double scan_voxel_size_m{0.02};  // 高密激光自适应 2D 网格均匀降采样分辨率 (m)，<=0 关闭
   int scan_voxel_min_points{400};  // 仅当扫描点数超过该阈值时启用 2D 网格均匀降采样
@@ -106,6 +112,9 @@ struct MapperConfig {
   // 闭环检测参数
   bool enable_loop_closure{true};
   bool async_loop_closure{false};    // true 时由外层 AsyncLoopWorker 异步执行
+  bool rebuild_active_submaps_on_loop{true};
+  double active_submap_rebuild_dist_m{0.10};
+  double active_submap_rebuild_ang_rad{0.035};
   int loop_min_submap_gap{2};        // 跳过最近若干个子图避免局部重复闭环
   double loop_search_radius_m{6.0};  // 候选历史子图空间检索半径 (m)
   double loop_window_lin{1.5};       // 闭环粗搜平移窗 (±m)
@@ -439,6 +448,7 @@ class MapperCore {
 
   // 触发一次全局位姿图优化并同步当前位姿
   PoseGraphStats optimizeGraph();
+  void finalizePendingFrozenSubmaps();
   int detectAndAddLoopClosures(int kf_id, bool allow_global_fallback);
 
   // 按曼哈顿主墙轴刚性旋转位姿图与当前位姿使地图横平竖直（返回旋转角 rad）
@@ -511,6 +521,9 @@ class MapperCore {
   std::size_t numFinishedSubmaps() const {
     return finished_submaps_.size();
   }
+  std::uint64_t numActiveSubmapRebuilds() const {
+    return active_submap_rebuilds_;
+  }
   std::size_t numCachedLoopFields() const;
   std::size_t numPrunedSubmaps() const {
     return pruned_submaps_;
@@ -567,6 +580,7 @@ class MapperCore {
     int anchor_kf_id{0};
     Pose2 anchor_pose_at_creation{};
     std::shared_ptr<SubmapGrid> grid;
+    std::uint64_t grid_generation{1};
     int scheduled_inserts{0};  // 主线程维护的已派发插入帧数（含副活跃子图后台队列）
     std::shared_ptr<MapField> field;  // 冻结后填充
     bool build_dispatched{false};
@@ -577,7 +591,8 @@ class MapperCore {
     std::shared_ptr<std::vector<SubmapMemberKf>> member_kfs;  // 子图内各关键帧入图时的局部精确位姿
   };
 
-  Scan preprocessScan(const Scan& raw_scan) const;
+  Scan preprocessScan(const Scan& raw_scan, bool& rejected_all_submap_rays) const;
+  void buildFrozenSubmapDerivatives(SubmapRecord& sm);
   bool shouldInsertKeyframe(const Pose2& pose) const;
   void updateLoopFieldCache(const LoopWorkerResult& result);
   void enforceLoopFieldLru(int keep_submap_id = -1);
@@ -745,8 +760,12 @@ class MapperCore {
   void enqueueSecondarySubmapInsert(const std::shared_ptr<SubmapGrid>& grid,
                                     const Pose2& pose_in_sm, const Scan& scan);
   void flushSecondarySubmapWriter() const;
+  const Keyframe* findKeyframeById(int kf_id) const;
+  void rebuildDeformedActiveSubmaps();
+  PoseGraphStats optimizeGraphImpl();
 
   std::vector<Keyframe> keyframes_;
+  std::uint64_t active_submap_rebuilds_{0};
   PoseGraph2D graph_;
   std::uint64_t graph_epoch_{1};
   mutable bool has_synced_graph_{false};

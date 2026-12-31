@@ -41,6 +41,7 @@ GlobalMapSnapshot MapperCore::captureGlobalMapSnapshot() const {
     }
     GlobalMapSubmapSlice sl;
     sl.immutable_grid = sm.grid;
+    sl.grid_generation = sm.grid_generation;
     sl.width = sm.grid->width();
     sl.height = sm.grid->height();
     sl.origin_x = sm.grid->originX();
@@ -111,6 +112,7 @@ std::uint64_t compute_frozen_signature(const GlobalMapSnapshot& snap) {
     ++frozen_cnt;
     fnv1a_mix(
         h, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sl.immutable_grid.get())));
+    fnv1a_mix(h, sl.grid_generation);
     fnv1a_mix(h, static_cast<std::uint64_t>(sl.width));
     fnv1a_mix(h, static_cast<std::uint64_t>(sl.height));
     fnv1a_mix(h, double_bits(sl.sm_to_world.x));
@@ -200,10 +202,11 @@ void accumulate_item_into_region(const StitchedSubmapItem& it, double ox, double
   // 保持 v != 255 跳过写回，避免旋转 AABB 空白区对大数组 sum_lo/sum_w 造成无效缓存写脏与带宽抖动
   std::array<float, 256> u8_to_wlo{};
   std::array<float, 256> u8_to_w{};
+  const float lo_strong_occ = std::log(0.80f / 0.20f);
   for (std::size_t v = 0; v < 255u; ++v) {
     const float lo_v = u8_to_lo[v];
     // 适度提高已确认占据子图的融合权重，防止早期远距/漂移白区子图把后发现的墙体稀释为自由区
-    const float w_v = (lo_v >= lo_occ) ? 1.5f : 1.0f;
+    const float w_v = (lo_v >= lo_strong_occ) ? 2.5f : ((lo_v >= lo_occ) ? 1.8f : 1.0f);
     u8_to_wlo[v] = lo_v * w_v;
     u8_to_w[v] = w_v;
   }
@@ -665,7 +668,7 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const {
         std::clamp(cfg_.reproj_dynamic_min_static_ratio, 0.0, 1.0);
     reproj_cfg.dedup_log_odds_per_scan = true;
     reproj_cfg.use_tsdf_matching = false;
-    if (reproj_cfg.max_free_ray_range <= 0.0 && cfg_.reproj_max_free_ray_range > 0.0) {
+    if (cfg_.reproj_max_free_ray_range > 0.0) {
       reproj_cfg.max_free_ray_range = cfg_.reproj_max_free_ray_range;
     }
     if (cfg_.reproj_max_hit_range > 0.0) {

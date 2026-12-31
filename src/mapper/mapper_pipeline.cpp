@@ -541,6 +541,8 @@ bool MapperPipeline::wait_async_idle(int timeout_ms) {
     if (has_last_scan_odom_) {
       map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
     }
+  } else {
+    core_.finalizePendingFrozenSubmaps();
   }
   return idle;
 }

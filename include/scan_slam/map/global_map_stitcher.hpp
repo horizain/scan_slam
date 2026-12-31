@@ -35,6 +35,7 @@ struct GlobalMapSubmapSlice
   double origin_y{0.0};
   double resolution{0.05};
   Pose2 sm_to_world{};
+  std::uint64_t grid_generation{1};
 };
 
 struct GlobalMapSnapshot

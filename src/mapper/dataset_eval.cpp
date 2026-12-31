@@ -107,7 +107,8 @@ struct EvalArgs
   int gnc_tls_override{-1};  // -1 按默认，0 强制关闭，1 强制开启
   bool adaptive_trim{false};
   double resolution{-1.0};
-  double max_range{30.0};
+  double max_range{-1.0};
+  double max_free_range{-1.0};
   int submap_scans{-1};
   double loop_radius{-1.0};
   int max_frames{0};
@@ -740,6 +741,8 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.resolution = std::stod(need_val(arg));
     } else if (arg == "--max-range") {
       a.max_range = std::stod(need_val(arg));
+    } else if (arg == "--max-free-range") {
+      a.max_free_range = std::stod(need_val(arg));
     } else if (arg == "--submap-scans") {
       a.submap_scans = std::stoi(need_val(arg));
     } else if (arg == "--loop-radius") {
@@ -792,6 +795,7 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds|.slocraw> "
                 << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
                 << "[--profile lite|pro|max] [--sync] [--no-odom] "
+                << "[--max-range <m>] [--max-free-range <m>] "
                 << "[--joint-calib | --no-joint-calib] [--ieskf | --no-ieskf] "
                 << "[--local-smoother | --no-local-smoother] "
                 << "[--final-reproject] [--reproj-occ-thresh <p>] [--reproj-min-hits <n>] "
@@ -824,7 +828,8 @@ int main(int argc, char ** argv)
   std::vector<DatasetFrame> frames;
   std::vector<ImuSample> imus;
   std::string err;
-  if (!load_dataset(args.input_path, args.max_range, args.max_frames, frames, imus, err)) {
+  const double raw_range_cap = args.max_range > 0.0 ? args.max_range : 30.0;
+  if (!load_dataset(args.input_path, raw_range_cap, args.max_frames, frames, imus, err)) {
     std::cerr << "Error: " << err << "\n";
     return 2;
   }
@@ -841,7 +846,12 @@ int main(int argc, char ** argv)
   if (args.adaptive_trim) {
     pcfg.core.enable_adaptive_trim_dist = true;
   }
-  pcfg.core.submap.max_ray_range = args.max_range;
+  if (args.max_range > 0.0) {
+    pcfg.core.submap.max_ray_range = args.max_range;
+  }
+  if (args.max_free_range >= 0.0) {
+    pcfg.core.submap.max_free_ray_range = args.max_free_range;
+  }
   pcfg.core.async_loop_closure = !args.sync_mode;
   if (args.resolution > 0.0) {
     pcfg.core.submap.resolution = args.resolution;
@@ -1179,6 +1189,8 @@ int main(int argc, char ** argv)
        << "  \"profile\": \"" << args.profile << "\",\n"
        << "  \"mode\": \"" << (args.sync_mode ? "sync" : "async") << "\",\n"
        << "  \"resolution_m\": " << pcfg.core.submap.resolution << ",\n"
+       << "  \"max_ray_range\": " << pcfg.core.submap.max_ray_range << ",\n"
+       << "  \"max_free_ray_range\": " << pcfg.core.submap.max_free_ray_range << ",\n"
        << "  \"frames\": " << frames.size() << ",\n"
        << "  \"keyframes\": " << num_keyframes << ",\n"
        << "  \"submaps\": " << num_submaps << ",\n"

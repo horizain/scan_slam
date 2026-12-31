@@ -115,6 +115,7 @@ struct PendingSubmapBuild
   double sigma_m{0.20};
   double target_res{0.05};
   std::shared_ptr<const SubmapGrid> grid;
+  std::uint64_t grid_generation{1};
   bool compress_on_build{false};
   bool build_bev_features{false};
   BevIndexConfig bev_cfg{};
@@ -129,6 +130,14 @@ struct BuiltSubmapFreezeData
   std::array<float, 25> bev_descriptor{};
   bool has_bev_descriptor{false};
   std::vector<BevKeypoint> bev_keypoints;
+  std::uint64_t grid_generation{1};
+};
+
+struct BuiltSubmapField
+{
+  int submap_id{0};
+  std::shared_ptr<MapField> field;
+  std::uint64_t grid_generation{1};
 };
 
 struct LoopJob
@@ -195,7 +204,7 @@ struct LoopWorkerResult
   std::vector<Pose2> optimized_poses;
   std::vector<GncRejectedEdge> gnc_rejected_details;
   bool deferred_opt{false};
-  std::vector<std::pair<int, std::shared_ptr<MapField>>> built_fields;
+  std::vector<BuiltSubmapField> built_fields;
   std::vector<BuiltSubmapFreezeData> built_freezes;
   std::vector<IntensitySubmapFeatures> built_intensity_features;
   int intensity_hints_evaluated{0};

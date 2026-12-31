@@ -33,11 +33,13 @@
     resolution: 0.05
     hit_prob: 0.65
     miss_prob: 0.40
-    max_ray_range: 25.0
+    max_ray_range: 15.0
     max_free_ray_range: 0.0
     submap_num_scans: 45
     keyframe_dist_m: 0.25
     keyframe_ang_rad: 0.15
+    in_place_keyframe_ang_rad: 0.30
+    in_place_dist_thresh_m: 0.08
     scan_subsample: 1
 
     # 激光滤波与 IMU 融合
@@ -61,6 +63,9 @@
     prior_rot_var: 0.0015
     enable_loop_closure: true
     async_loop_closure: true
+    rebuild_active_submaps_on_loop: true
+    active_submap_rebuild_dist_m: 0.10
+    active_submap_rebuild_ang_rad: 0.035
     loop_min_submap_gap: 2
     loop_search_radius_m: 8.0
     loop_window_lin: 1.5

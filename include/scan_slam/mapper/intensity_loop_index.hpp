@@ -25,6 +25,7 @@
 // ============================================================================
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 
@@ -59,6 +60,7 @@ struct IntensitySubmapFeatures
 {
   int submap_id{-1};
   std::vector<IntensityKeypoint> keypoints;
+  std::uint64_t grid_generation{1};
 };
 
 struct IntensityLoopMatch

@@ -84,16 +84,26 @@ void MapperCore::updateLoopFieldCache(const LoopWorkerResult& res) {
     }
   }
   for (const auto& bf : res.built_fields) {
-    if (!bf.second || !bf.second->valid()) {
+    if (!bf.field || !bf.field->valid()) {
       continue;
     }
     for (auto& sm : finished_submaps_) {
-      if (sm.id == bf.first) {
-        sm.field = bf.second;
+      if (sm.id == bf.submap_id &&
+          (bf.grid_generation == 0 || bf.grid_generation == sm.grid_generation)) {
+        sm.field = bf.field;
         field_lru_order_.erase(std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
                                field_lru_order_.end());
         field_lru_order_.push_back(sm.id);
         enforceLoopFieldLru(sm.id);
+        break;
+      }
+    }
+  }
+  for (const auto& feat : res.built_intensity_features) {
+    for (const auto& sm : finished_submaps_) {
+      if (sm.id == feat.submap_id &&
+          (feat.grid_generation == 0 || feat.grid_generation == sm.grid_generation)) {
+        intensity_loop_index_.addFeatures(feat);
         break;
       }
     }
@@ -444,7 +454,8 @@ bool MapperCore::buildLoopJob(int kf_id, LoopJob& out, bool allow_global_fallbac
       for (const auto& sm : finished_submaps_) {
         if (sm.id == item.snap.submap_id && sm.grid && !sm.grid->empty()) {
           out.pending_submap_builds.push_back(
-              {sm.id, cfg_.map_field_sigma, cfg_.loop_map_resolution_m, sm.grid});
+              {sm.id, cfg_.map_field_sigma, cfg_.loop_map_resolution_m, sm.grid,
+               sm.grid_generation});
           if (is_loc) {
             ++reload_local;
           } else {
@@ -516,13 +527,15 @@ int MapperCore::applyLoopClosureEdges(const std::vector<PoseEdge2D>& edges) {
 std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds() {
   std::vector<PendingSubmapBuild> out;
   for (auto& sm : finished_submaps_) {
-    if (!sm.build_dispatched && (!sm.field || !sm.field->valid()) && sm.grid && !sm.grid->empty()) {
+    if (!sm.build_dispatched && (sm.freeze_pending || !sm.field || !sm.field->valid()) &&
+        sm.grid && !sm.grid->empty()) {
       sm.build_dispatched = true;
       PendingSubmapBuild pb;
       pb.submap_id = sm.id;
       pb.sigma_m = cfg_.map_field_sigma;
       pb.target_res = cfg_.loop_map_resolution_m;
       pb.grid = sm.grid;
+      pb.grid_generation = sm.grid_generation;
       pb.compress_on_build = sm.freeze_pending;
       pb.build_bev_features = sm.freeze_pending;
       pb.build_intensity_features = cfg_.use_intensity_loop;
@@ -769,6 +782,129 @@ bool MapperCore::verifyLocalLoopConsistency(const PoseEdge2D& edge, int submap_i
   return false;
 }
 
+void MapperCore::rebuildDeformedActiveSubmaps() {
+  if (!cfg_.rebuild_active_submaps_on_loop || keyframes_.empty()) {
+    return;
+  }
+
+  const double dist_thresh = std::max(0.0, cfg_.active_submap_rebuild_dist_m);
+  const double dist_thresh_sq = dist_thresh * dist_thresh;
+  const std::size_t num_nodes = graph_.numNodes();
+  bool writer_flushed = false;
+  auto rebuild = [&](SubmapRecord& sm, bool write_async) {
+    if (!sm.member_kfs || sm.member_kfs->empty() || sm.anchor_kf_id < 0 ||
+        static_cast<std::size_t>(sm.anchor_kf_id) >= num_nodes) {
+      return false;
+    }
+
+    const Pose2 world_to_sm =
+        sm.anchor_pose_at_creation * graph_.nodePose(sm.anchor_kf_id).inverse();
+    const double c = std::cos(world_to_sm.theta);
+    const double s = std::sin(world_to_sm.theta);
+    bool deformed = false;
+    for (const auto& m : *sm.member_kfs) {
+      const Keyframe* kf = findKeyframeById(m.kf_id);
+      if (!kf || kf->scan.pointCount() == 0 || static_cast<std::size_t>(m.kf_id) >= num_nodes) {
+        return false;
+      }
+      if (!deformed) {
+        const Pose2 pose = graph_.nodePose(m.kf_id);
+        // The relative rotation preserves the norm of the translation difference.
+        const double dx = world_to_sm.x + c * pose.x - s * pose.y - m.pose_in_sm.x;
+        const double dy = world_to_sm.y + s * pose.x + c * pose.y - m.pose_in_sm.y;
+        const double yaw_delta = world_to_sm.theta + pose.theta - m.pose_in_sm.theta;
+        const double dyaw = std::abs(yaw_delta) <= kPi ? std::abs(yaw_delta)
+                                                      : std::abs(wrap_angle(yaw_delta));
+        deformed = dx * dx + dy * dy > dist_thresh_sq ||
+                   dyaw > cfg_.active_submap_rebuild_ang_rad;
+      }
+    }
+    if (!deformed) {
+      return false;
+    }
+
+    if (!writer_flushed) {
+      flushSecondarySubmapWriter();
+      writer_flushed = true;
+    }
+    auto rebuilt = std::make_shared<SubmapGrid>(sm.id, sm.anchor_pose_at_creation, cfg_.submap);
+    auto members = std::make_shared<std::vector<SubmapMemberKf>>(*sm.member_kfs);
+    bool has_inserted_ray = false;
+    for (auto& m : *members) {
+      m.pose_in_sm = world_to_sm * graph_.nodePose(m.kf_id);
+      const Scan scan = findKeyframeById(m.kf_id)->scan.toScan();
+      // Seed a nonempty grid before handing its remaining inserts to the writer.
+      if (write_async && has_inserted_ray) {
+        enqueueSecondarySubmapInsert(rebuilt, m.pose_in_sm, scan);
+      } else {
+        rebuilt->insertScan(m.pose_in_sm, scan);
+        has_inserted_ray = !rebuilt->empty();
+      }
+    }
+    if (!has_inserted_ray) {
+      return false;
+    }
+    sm.scheduled_inserts = static_cast<int>(members->size());
+    sm.member_kfs = std::move(members);
+    ++sm.grid_generation;
+    sm.grid = std::move(rebuilt);
+    ++active_submap_rebuilds_;
+    return true;
+  };
+
+  for (std::size_t sm_i = 0; sm_i < active_submaps_.size(); ++sm_i) {
+    rebuild(active_submaps_[sm_i], sm_i > 0 && cfg_.async_loop_closure);
+  }
+  if (finished_submaps_.empty() || !rebuild(finished_submaps_.back(), false)) {
+    return;
+  }
+
+  auto& sm = finished_submaps_.back();
+  sm.field.reset();
+  field_lru_order_.erase(std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
+                         field_lru_order_.end());
+  sm.has_bev_descriptor = false;
+  bev_index_.removeSubmap(sm.id);
+  intensity_loop_index_.removeSubmap(sm.id);
+  if (cfg_.async_loop_closure && cfg_.enable_loop_closure) {
+    sm.freeze_pending = true;
+    sm.build_dispatched = false;
+    return;
+  }
+
+  sm.grid->compressOnFreeze();
+  buildFrozenSubmapDerivatives(sm);
+}
+
+void MapperCore::buildFrozenSubmapDerivatives(SubmapRecord& sm) {
+  sm.bev_descriptor = sm.grid->computeBevDescriptor(sm.grid->centerWorld());
+  sm.has_bev_descriptor = true;
+  bev_index_.addSubmap(sm.id, *sm.grid);
+  if (cfg_.use_intensity_loop) {
+    intensity_loop_index_.addSubmap(sm.id, *sm.grid);
+  }
+  sm.field = sm.grid->freezeToMapField(cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
+  sm.build_dispatched = sm.field && sm.field->valid();
+  if (sm.build_dispatched) {
+    field_lru_order_.push_back(sm.id);
+    enforceLoopFieldLru(sm.id);
+  }
+}
+
+void MapperCore::finalizePendingFrozenSubmaps() {
+  for (auto& sm : finished_submaps_) {
+    if (!sm.freeze_pending || !sm.grid || sm.grid->empty()) {
+      continue;
+    }
+    // A worker or map snapshot may still be reading the old grid.
+    sm.grid = sm.grid->createCompressedCopy();
+    ++sm.grid_generation;
+    buildFrozenSubmapDerivatives(sm);
+    sm.freeze_pending = false;
+    ++map_version_;
+  }
+}
+
 int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& results) {
   last_async_loop_fault_flags_ = MapFaultFlag::kNone;
   // 1. 回挂后台已构建完成的子图 MapField
@@ -786,10 +922,12 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
     intensity_diag_.loop_retrieval_total_ms += r.intensity_retrieval_ms;
     for (const auto& fz : r.built_freezes) {
       for (auto& sm : finished_submaps_) {
-        if (sm.id == fz.submap_id) {
+        if (sm.id == fz.submap_id &&
+            (fz.grid_generation == 0 || fz.grid_generation == sm.grid_generation)) {
           if (fz.compressed_grid) {
             sm.grid = fz.compressed_grid;
             sm.freeze_pending = false;
+            ++map_version_;
           }
           if (fz.has_bev_descriptor) {
             sm.bev_descriptor = fz.bev_descriptor;
@@ -801,9 +939,6 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
           break;
         }
       }
-    }
-    for (const auto& feat : r.built_intensity_features) {
-      intensity_loop_index_.addFeatures(feat);
     }
     updateLoopFieldCache(r);
   }
@@ -883,6 +1018,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
     if (!keyframes_.empty()) {
       last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
       local_smoother_.rebaseFromGraph(graph_);
+      rebuildDeformedActiveSubmaps();
       resetPoseCovarianceKeepBias();
       if (n_opt == n_total && latest->kf_id == keyframes_.back().id &&
           latest->edge.to_id == latest->kf_id) {
@@ -898,7 +1034,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult>& resul
   } else if (any_deferred_opt) {
     pending_unoptimized_loop_edges_ += added;
   } else {
-    const PoseGraphStats pgo_stats = optimizeGraph();
+    const PoseGraphStats pgo_stats = optimizeGraphImpl();
     if (!pgo_stats.converged) {
       last_async_loop_fault_flags_ |= MapFaultFlag::kPoseGraphNotConverged;
     }
@@ -925,9 +1061,6 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback) 
     ++intensity_diag_.loop_hints_accepted;
   }
   intensity_diag_.loop_retrieval_total_ms += res.intensity_retrieval_ms;
-  for (const auto& feat : res.built_intensity_features) {
-    intensity_loop_index_.addFeatures(feat);
-  }
   updateLoopFieldCache(res);
   if (!res.found) {
     return 0;
@@ -973,6 +1106,12 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback) 
 }
 
 PoseGraphStats MapperCore::optimizeGraph() {
+  const PoseGraphStats stats = optimizeGraphImpl();
+  finalizePendingFrozenSubmaps();
+  return stats;
+}
+
+PoseGraphStats MapperCore::optimizeGraphImpl() {
   Pose2 rel_since_last_kf{};
   if (!keyframes_.empty()) {
     rel_since_last_kf = last_kf_pose_.inverse() * current_pose_;
@@ -988,6 +1127,9 @@ PoseGraphStats MapperCore::optimizeGraph() {
   online_calib_.break_continuity();
   pending_unoptimized_loop_edges_ = 0;
   invalidateLoopGraphSync();
+  if (stats.iterations > 0) {
+    rebuildDeformedActiveSubmaps();
+  }
   rebuildSubmapSpatialHash();
   ++map_version_;
   return stats;

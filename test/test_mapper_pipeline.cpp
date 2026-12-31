@@ -28,6 +28,164 @@
 
 using namespace sloc;  // NOLINT
 
+namespace sloc {
+struct MapperPipelineTestAccess {
+  static MapperCore& core(MapperPipeline& pipeline) { return pipeline.core_; }
+};
+}  // namespace sloc
+
+TEST(MapperPipelineTest, PartiallyInRangeWallApproachKeepsMapping)
+{
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    MapperPipelineConfig cfg;
+    cfg.auto_record.enabled = false;
+    cfg.enable_resource_governor = false;
+    cfg.core.async_loop_closure = async;
+    cfg.core.enable_frontend_ieskf = async;
+    cfg.core.loop_min_submap_gap = 100;
+    cfg.core.submap_num_scans = 8;
+    cfg.core.keyframe_dist_m = 0.12;
+    cfg.core.match_window_lin = 0.05;
+    cfg.core.match_window_ang = 0.02;
+    cfg.core.scan_subsample = 2;
+    MapperPipeline pipeline(cfg);
+
+    for (int i = 0; i < 74; ++i) {
+      SCOPED_TRACE(i);
+      const Pose2 odom{0.05 * i, 0.0, 0.0};
+      Scan scan;
+      for (int j = 0; j < 120; ++j) {
+        scan.points.emplace_back(-20.0 - odom.x, 0.05 * j);
+      }
+      // Only the first eight points from this wall are within 15 m at startup.
+      for (int j = 0; j < 30; ++j) {
+        scan.points.emplace_back(14.975 - odom.x, 0.475 + 0.05 * j);
+      }
+      const auto update = pipeline.process_scan_with_odom(0.1 * i, scan, true, odom);
+      if (i == 0) {
+        ASSERT_TRUE(update.keyframe_inserted);
+      } else {
+        ASSERT_TRUE(update.match_accepted);
+        EXPECT_TRUE(update.map_write_allowed);
+        EXPECT_EQ(update.consecutive_match_failures, 0);
+      }
+    }
+    ASSERT_TRUE(pipeline.wait_async_idle());
+    const auto diag = pipeline.diagnostics();
+    EXPECT_GT(diag.num_keyframes, 10u);
+    EXPECT_GT(diag.num_finished_submaps, 0u);
+    EXPECT_NEAR(diag.pose.x, 3.65, 0.2);
+    if (async) {
+      EXPECT_GT(diag.ieskf_direct_frames, 0u);
+    }
+  }
+}
+
+TEST(MapperPipelineTest, FinalizationCompressesDeformedFrozenSubmap)
+{
+  const auto dir = std::filesystem::temp_directory_path() /
+    ("sloc_finalize_freeze_" +
+     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  enum class Finalizer { kWaitIdle, kSaveMap, kSaveBundle };
+  for (const auto finalizer : {Finalizer::kWaitIdle, Finalizer::kSaveMap, Finalizer::kSaveBundle}) {
+    SCOPED_TRACE(static_cast<int>(finalizer));
+    MapperPipelineConfig cfg;
+    cfg.auto_record.enabled = false;
+    cfg.enable_resource_governor = false;
+    cfg.core.async_loop_closure = true;
+    cfg.core.final_map_reproject = false;
+    cfg.core.loop_min_submap_gap = 100;
+    cfg.core.require_local_loop_consistency = false;
+    cfg.core.graph_opt.use_gnc_tls = false;
+    cfg.core.submap_num_scans = 6;
+    cfg.core.keyframe_dist_m = 0.10;
+    cfg.core.match_window_lin = 0.05;
+    cfg.core.match_window_ang = 0.02;
+    cfg.core.submap.enable_dynamic_filter = true;
+    cfg.core.submap.miss_prob = 0.49;
+    cfg.core.submap.dynamic_carve_miss_min = 1;
+    cfg.core.submap.dynamic_min_static_ratio = 0.70;
+    MapperPipeline pipeline(cfg);
+
+    const Vec2 ghost{-1.025, -0.975};
+    for (int i = 0; i < 6; ++i) {
+      SCOPED_TRACE(i);
+      const Pose2 odom{0.0, 0.20 * i, 0.0};
+      Scan scan;
+      for (int j = 0; j < 31; ++j) {
+        const double y = 0.025 + 0.05 * j - odom.y;
+        scan.points.emplace_back(i == 5 ? 3.375 : 3.025, y);
+        scan.points.emplace_back(-2.025, y);
+      }
+      if (i < 3) {
+        scan.origins.resize(scan.points.size(), Vec2::Zero());
+        scan.origins.emplace_back(0.0, ghost.y() - odom.y);
+        scan.points.emplace_back(i == 0 ? ghost.x() : -1.825, ghost.y() - odom.y);
+      }
+      const auto update = pipeline.process_scan_with_odom(0.1 * i, scan, true, odom);
+      ASSERT_TRUE(update.keyframe_inserted);
+      ASSERT_EQ(update.num_finished_submaps, i == 5 ? 1 : 0);
+    }
+
+    auto& core = MapperPipelineTestAccess::core(pipeline);
+    const auto before = core.captureGlobalMapSnapshot().slices.front();
+    ASSERT_TRUE(before.immutable_grid);
+    ASSERT_FALSE(before.immutable_grid->finished());
+    ASSERT_GT(before.immutable_grid->probabilityAtWorld(ghost.x(), ghost.y()), 0.55);
+    ASSERT_LT(before.immutable_grid->createCompressedCopy()->probabilityAtWorld(ghost.x(), ghost.y()),
+              0.45);
+
+    // Deliver a deferred loop at the freeze boundary. Finalization runs the
+    // graph optimization, which bends the last scan within the frozen submap.
+    const Pose2 corrected =
+        Pose2{3.025, 0.775, 0.08} * Pose2{3.375, 0.775, 0.0}.inverse() * core.keyframePose(5);
+    LoopWorkerResult result;
+    result.found = true;
+    result.kf_id = 5;
+    result.edge = PoseEdge2D{4, 5, core.keyframePose(4).inverse() * corrected,
+                            Eigen::Matrix3d::Identity() * 1e6, true};
+    result.edge.multi_frame_confirmed = true;
+    result.deferred_opt = true;
+    ASSERT_EQ(core.applyAsyncLoopResults({result}), 1);
+    ASSERT_EQ(core.numActiveSubmapRebuilds(), 0u);
+
+    std::string err;
+    const auto base = (dir / std::to_string(static_cast<int>(finalizer))).string();
+    if (finalizer == Finalizer::kWaitIdle) {
+      ASSERT_TRUE(pipeline.wait_async_idle());
+    } else if (finalizer == Finalizer::kSaveMap) {
+      ASSERT_TRUE(pipeline.finalize_and_save_map(base, err)) << err;
+    } else {
+      OccupancyGrid grid;
+      Pose2 pose;
+      ASSERT_TRUE(pipeline.save_bundle(base, grid, pose, true, err)) << err;
+      MapperCore restored(cfg.core);
+      ASSERT_TRUE(restored.loadSession(base + ".ssmap", err)) << err;
+      const auto saved = restored.captureGlobalMapSnapshot().slices.front().immutable_grid;
+      ASSERT_TRUE(saved);
+      EXPECT_LT(saved->probabilityAtWorld(ghost.x(), ghost.y()), 0.45);
+    }
+    if (finalizer != Finalizer::kWaitIdle) {
+      OccupancyGrid saved;
+      ASSERT_TRUE(load_map_yaml(base + ".yaml", saved, err)) << err;
+      const auto cell = saved.worldToGridIndex(ghost.x(), ghost.y());
+      ASSERT_TRUE(saved.inside(cell.x(), cell.y()));
+      EXPECT_LT(saved.cells[static_cast<std::size_t>(cell.y()) * saved.width + cell.x()], 65);
+    }
+
+    const auto after = core.captureGlobalMapSnapshot().slices.front();
+    ASSERT_TRUE(after.immutable_grid);
+    EXPECT_GE(after.grid_generation, before.grid_generation + 2);
+    EXPECT_GT(core.numActiveSubmapRebuilds(), 0u);
+    EXPECT_TRUE(after.immutable_grid->finished());
+    EXPECT_LT(after.immutable_grid->probabilityAtWorld(ghost.x(), ghost.y()), 0.45);
+    EXPECT_TRUE(core.takePendingSubmapBuilds().empty());
+  }
+  std::filesystem::remove_all(dir);
+}
+
 TEST(MapperPipelineTest, ImuFusionSurvivesHeavyRotationSlipAndConvergesBias)
 {
   const auto gt_map = sim::make_warehouse(0.05);
@@ -555,8 +713,8 @@ TEST(MapperPipelineTest, AsyncSubmapBuildHonorsLoopMapResolutionDecoupling)
   const auto results = worker.drain_results();
   ASSERT_EQ(results.size(), 1u);
   ASSERT_EQ(results[0].built_fields.size(), 1u);
-  ASSERT_NE(results[0].built_fields[0].second, nullptr);
-  EXPECT_NEAR(results[0].built_fields[0].second->grid().resolution, 0.05, 1e-6);
+  ASSERT_NE(results[0].built_fields[0].field, nullptr);
+  EXPECT_NEAR(results[0].built_fields[0].field->grid().resolution, 0.05, 1e-6);
 }
 
 TEST(MapperPipelineTest, SameScanLoopPrecedesFreezeAndFreezesKeepFifoOrder)
@@ -774,7 +932,7 @@ TEST(MapperPipelineTest, IntensityLoopIndexGeneratesSe2PoseHintAndBypassObsStats
   cand.submap_id = 0;
   cand.has_intensity_pose_hint = true;
   cand.intensity_pose_hint_in_sm = Pose2(2.0, 0.5, 0.0);
-  cand.field = res_list[0].built_fields[0].second;
+  cand.field = res_list[0].built_fields[0].field;
   job.candidates.push_back(cand);
   CorrelativeMatcher lm;
   auto fm = make_matcher("field_gn");

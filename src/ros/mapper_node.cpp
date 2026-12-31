@@ -110,11 +110,13 @@ void MapperNode::declareParameters() {
   declare_parameter<double>("resolution", 0.05);
   declare_parameter<double>("hit_prob", 0.65);
   declare_parameter<double>("miss_prob", 0.40);
-  declare_parameter<double>("max_ray_range", 25.0);
+  declare_parameter<double>("max_ray_range", 15.0);
   declare_parameter<double>("max_free_ray_range", 0.0);
   declare_parameter<int>("submap_num_scans", 45);
   declare_parameter<double>("keyframe_dist_m", 0.25);
   declare_parameter<double>("keyframe_ang_rad", 0.15);
+  declare_parameter<double>("in_place_keyframe_ang_rad", 0.30);
+  declare_parameter<double>("in_place_dist_thresh_m", 0.08);
   declare_parameter<int>("scan_subsample", 1);
 
   // 传感器滤波与 IMU 融合
@@ -157,6 +159,9 @@ void MapperNode::declareParameters() {
   declare_parameter<double>("prior_rot_var", 1.5e-3);
   declare_parameter<bool>("enable_loop_closure", true);
   declare_parameter<bool>("async_loop_closure", true);
+  declare_parameter<bool>("rebuild_active_submaps_on_loop", true);
+  declare_parameter<double>("active_submap_rebuild_dist_m", 0.10);
+  declare_parameter<double>("active_submap_rebuild_ang_rad", 0.035);
   declare_parameter<int>("loop_min_submap_gap", 2);
   declare_parameter<double>("loop_search_radius_m", 8.0);
   declare_parameter<double>("loop_window_lin", 1.5);
@@ -277,6 +282,14 @@ bool MapperNode::buildPipelineConfig(MapperPipelineConfig& out) const {
   cfg.core.submap_num_scans = submap_num_scans;
   cfg.core.keyframe_dist_m = get_parameter("keyframe_dist_m").as_double();
   cfg.core.keyframe_ang_rad = get_parameter("keyframe_ang_rad").as_double();
+  cfg.core.in_place_keyframe_ang_rad = get_parameter("in_place_keyframe_ang_rad").as_double();
+  cfg.core.in_place_dist_thresh_m = get_parameter("in_place_dist_thresh_m").as_double();
+  if (!std::isfinite(cfg.core.in_place_keyframe_ang_rad) ||
+      cfg.core.in_place_keyframe_ang_rad < 0.0 ||
+      !std::isfinite(cfg.core.in_place_dist_thresh_m) || cfg.core.in_place_dist_thresh_m < 0.0) {
+    RCLCPP_ERROR(get_logger(), "in-place keyframe thresholds must be finite and nonnegative");
+    return false;
+  }
   cfg.core.scan_subsample = scan_subsample;
 
   cfg.core.scan_filter.self_crop_radius = get_parameter("self_crop_radius").as_double();
@@ -334,6 +347,16 @@ bool MapperNode::buildPipelineConfig(MapperPipelineConfig& out) const {
 
   cfg.core.enable_loop_closure = get_parameter("enable_loop_closure").as_bool();
   cfg.core.async_loop_closure = get_parameter("async_loop_closure").as_bool();
+  cfg.core.rebuild_active_submaps_on_loop = get_parameter("rebuild_active_submaps_on_loop").as_bool();
+  cfg.core.active_submap_rebuild_dist_m = get_parameter("active_submap_rebuild_dist_m").as_double();
+  cfg.core.active_submap_rebuild_ang_rad = get_parameter("active_submap_rebuild_ang_rad").as_double();
+  if (!std::isfinite(cfg.core.active_submap_rebuild_dist_m) ||
+      cfg.core.active_submap_rebuild_dist_m < 0.0 ||
+      !std::isfinite(cfg.core.active_submap_rebuild_ang_rad) ||
+      cfg.core.active_submap_rebuild_ang_rad < 0.0) {
+    RCLCPP_ERROR(get_logger(), "active submap rebuild thresholds must be finite and nonnegative");
+    return false;
+  }
   cfg.core.loop_min_submap_gap = static_cast<int>(get_parameter("loop_min_submap_gap").as_int());
   cfg.core.loop_search_radius_m = get_parameter("loop_search_radius_m").as_double();
   cfg.core.loop_window_lin = get_parameter("loop_window_lin").as_double();

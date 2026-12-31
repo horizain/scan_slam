@@ -173,6 +173,7 @@ void buildPendingSubmapField(
     auto comp = pb.grid->createCompressedCopy();
     BuiltSubmapFreezeData fd;
     fd.submap_id = pb.submap_id;
+    fd.grid_generation = pb.grid_generation;
     fd.compressed_grid = comp;
     fd.bev_descriptor = comp->computeBevDescriptor(comp->centerWorld());
     fd.has_bev_descriptor = true;
@@ -201,10 +202,11 @@ void buildPendingSubmapField(
         cand.field = field;
       }
     }
-    res->built_fields.emplace_back(pb.submap_id, std::move(field));
+    res->built_fields.push_back({pb.submap_id, std::move(field), pb.grid_generation});
     if (pb.build_intensity_features) {
       auto feats = IntensityLoopIndex::extract(
         pb.submap_id, *src_grid, pb.intensity_loop_cfg);
+      feats.grid_generation = pb.grid_generation;
       if (!feats.keypoints.empty()) {
         res->built_intensity_features.push_back(std::move(feats));
       }
@@ -1003,46 +1005,8 @@ void AsyncLoopWorker::worker_loop()
     LoopWorkerResult res;
     if (do_build) {
       res.epoch = build_epoch;
-      if (build_item.grid && !build_item.grid->empty()) {
-        std::shared_ptr<const SubmapGrid> src_grid = build_item.grid;
-        if (build_item.compress_on_build) {
-          auto comp = build_item.grid->createCompressedCopy();
-          BuiltSubmapFreezeData fd;
-          fd.submap_id = build_item.submap_id;
-          fd.compressed_grid = comp;
-          fd.bev_descriptor = comp->computeBevDescriptor(comp->centerWorld());
-          fd.has_bev_descriptor = true;
-          if (build_item.build_bev_features) {
-            fd.bev_keypoints =
-              BevFeatureIndex(build_item.bev_cfg).extract(*comp, build_item.submap_id);
-          }
-          res.built_freezes.push_back(std::move(fd));
-          src_grid = std::move(comp);
-        }
-        auto occ = std::make_shared<OccupancyGrid>(
-          (build_item.target_res > 0.0) ?
-          src_grid->toOccupancyGridForLoop(build_item.target_res) :
-          src_grid->toOccupancyGrid());
-        auto field = std::make_shared<MapField>();
-        if (field->build(occ, build_item.sigma_m, 65, 25, 5, true, 0u, false)) {
-          if (!src_grid->quantizedTsdfData().empty()) {
-            field->applySubpixelTsdf(
-              src_grid->quantizedTsdfData(),
-              src_grid->width(),
-              src_grid->height(),
-              src_grid->resolution(),
-              src_grid->tsdfTruncM());
-          }
-          res.built_fields.emplace_back(build_item.submap_id, std::move(field));
-          if (build_item.build_intensity_features) {
-            auto feats = IntensityLoopIndex::extract(
-              build_item.submap_id, *src_grid, build_item.intensity_loop_cfg);
-            if (!feats.keypoints.empty()) {
-              res.built_intensity_features.push_back(std::move(feats));
-            }
-          }
-        }
-      }
+      std::vector<LoopCandidateSnapshot> candidates;
+      buildPendingSubmapField(build_item, &candidates, &res);
       completed_.fetch_add(1, std::memory_order_relaxed);
     } else {
       PoseGraph2D * ext_graph =

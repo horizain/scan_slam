@@ -20,6 +20,7 @@
 #include "gtest/gtest.h"
 #include "scan_slam/common/sim_world.hpp"
 #include "scan_slam/map/bev_feature_index.hpp"
+#include "scan_slam/mapper/mapper_core.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
@@ -414,6 +415,39 @@ TEST(SubmapGridTest, DynamicFilterRecoversLaterDiscoveredWallAndPreservesFoamWal
   const int fix = static_cast<int>(std::floor((2.525 - g_foam.origin_x) / g_foam.resolution));
   const int fiy = static_cast<int>(std::floor((0.025 - g_foam.origin_y) / g_foam.resolution));
   EXPECT_EQ(g_foam.cells[static_cast<std::size_t>(fiy) * g_foam.width + fix], 100);
+}
+
+TEST(SubmapGridTest, SharedAndOnlineRangeDefaults)
+{
+  EXPECT_DOUBLE_EQ(SubmapConfig{}.max_ray_range, 25.0);
+  EXPECT_DOUBLE_EQ(SubmapConfig{}.max_free_ray_range, 0.0);
+  EXPECT_DOUBLE_EQ(MapperConfig{}.submap.max_ray_range, 15.0);
+  EXPECT_DOUBLE_EQ(MapperConfig{}.submap.max_free_ray_range, 0.0);
+}
+
+TEST(SubmapGridTest, DefaultFreeRayCapPreservesLongRangeHit)
+{
+  SubmapConfig cfg;
+  cfg.max_ray_range = 25.0;
+  cfg.max_free_ray_range = 10.0;
+  SubmapGrid sm(0, Pose2{}, cfg);
+  Scan scan;
+  scan.points.emplace_back(18.025, 0.025);
+  scan.points.emplace_back(3.025, 0.025);
+  for (const double x : {8.025, 8.525, 9.025}) {
+    scan.points.emplace_back(x, 0.025);
+  }
+  sm.insertScan(Pose2{}, scan);
+
+  const auto grid = sm.toOccupancyGrid();
+  const auto at = [&](double x) {
+    const auto cell = grid.worldToGridIndex(x, 0.025);
+    return grid.cells.at(static_cast<std::size_t>(cell.y()) * grid.width + cell.x());
+  };
+  EXPECT_EQ(at(9.525), 0);
+  EXPECT_EQ(at(10.525), -1);
+  EXPECT_EQ(at(18.025), 100);
+  EXPECT_EQ(at(3.025), 100);
 }
 
 TEST(SubmapGridTest, FreeRayCapPreservesCorridorWallAndMinHitsFiltersFarGhost)

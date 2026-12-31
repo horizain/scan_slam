@@ -30,6 +30,440 @@
 
 using namespace sloc;  // NOLINT
 
+namespace {
+
+int occupancyAt(const OccupancyGrid& grid, double x, double y)
+{
+  const auto cell = grid.worldToGridIndex(x, y);
+  if (!grid.inside(cell.x(), cell.y())) {
+    return -1;
+  }
+  return grid.cells[static_cast<std::size_t>(cell.y()) * grid.width + cell.x()];
+}
+
+Scan makeBendingWallScan(double odom_y, double wall_x)
+{
+  Scan scan;
+  for (int j = 0; j < 31; ++j) {
+    const double wall_y = 0.025 + 0.05 * j;
+    scan.points.emplace_back(wall_x, wall_y - odom_y);
+    scan.points.emplace_back(-2.025, wall_y - odom_y);
+  }
+  return scan;
+}
+
+Pose2 alignGhostWall(const Pose2& pose)
+{
+  return Pose2{3.025, 0.775, 0.08} * Pose2{3.375, 0.775, 0.0}.inverse() * pose;
+}
+
+}  // namespace
+
+TEST(MapperCoreTest, StartupAndResumeUseOnlyInRangeRays)
+{
+  MapperConfig cfg;
+  cfg.enable_loop_closure = false;
+  cfg.keyframe_dist_m = 0.10;
+  cfg.match_window_lin = 0.05;
+  const auto near_scan = makeBendingWallScan(0.0, 3.025);
+  const Pose2 resume_pose{0.0, 5.0, 0.0};
+  const auto mixed_scan = [](Scan scan) {
+    scan.points.resize(8);
+    for (int i = 0; i < 120; ++i) {
+      scan.points.emplace_back(18.0, 0.05 * i);
+    }
+    return scan;
+  };
+
+  for (const bool resume : {false, true}) {
+    SCOPED_TRACE(resume);
+    MapperCore mapper(cfg);
+    if (resume) {
+      MapperCore historical(cfg);
+      ASSERT_TRUE(historical.processScan(0.0, near_scan, Pose2{}).keyframe_inserted);
+      const std::string path = "/tmp/sloc_far_only_scan_resume.ssmap";
+      std::string err;
+      ASSERT_TRUE(historical.saveSession(path, err)) << err;
+      const bool loaded = mapper.loadSession(path, err, resume_pose, true);
+      std::remove(path.c_str());
+      ASSERT_TRUE(loaded) << err;
+    }
+    const auto version = mapper.mapVersion();
+    const auto pose = mapper.currentPose();
+    const auto finished = mapper.numFinishedSubmaps();
+    Scan far_scan;
+    far_scan.points.emplace_back(16.0, 0.0);
+    for (int i = 0; i < 2; ++i) {
+      if (i == 1) {
+        far_scan.points.front().x() = 14.0;
+        far_scan.origins.emplace_back(-2.0, 0.0);
+      }
+      const auto update = mapper.processScan(1.0 + 0.1 * i, far_scan, Pose2{});
+      EXPECT_FALSE(update.keyframe_inserted);
+      EXPECT_NE(update.fault_flags & MapFaultFlag::kEmptyScan, 0u);
+      EXPECT_DOUBLE_EQ(update.pose.y, pose.y);
+      EXPECT_EQ(update.num_finished_submaps, static_cast<int>(finished));
+      EXPECT_EQ(mapper.numKeyframes(), 0u);
+      EXPECT_EQ(mapper.mapVersion(), version);
+    }
+
+    const auto started = mapper.processScan(1.2, mixed_scan(near_scan), Pose2{});
+    ASSERT_TRUE(started.keyframe_inserted);
+    EXPECT_EQ(started.keyframe_id, resume ? 1 : 0);
+    EXPECT_DOUBLE_EQ(started.pose.y, pose.y);
+    const auto next = mapper.processScan(
+        1.3, mixed_scan(makeBendingWallScan(0.2, 3.025)), Pose2{0.0, 0.2, 0.0});
+    EXPECT_TRUE(next.keyframe_inserted);
+    EXPECT_TRUE(next.map_write_allowed);
+    EXPECT_EQ(next.consecutive_match_failures, 0);
+    EXPECT_DOUBLE_EQ(next.known_overlap_ratio, 1.0);
+    EXPECT_DOUBLE_EQ(next.match_inlier_ratio, 1.0);
+    EXPECT_EQ(occupancyAt(mapper.buildGlobalMap(), 3.025, pose.y + 0.125), 100);
+  }
+
+  MapperCore mapper(cfg);
+  Scan offset_ray;
+  offset_ray.points.emplace_back(16.0, 0.0);
+  offset_ray.origins.emplace_back(1.0, 0.0);
+  EXPECT_TRUE(mapper.processScan(0.0, offset_ray, Pose2{}).keyframe_inserted);
+  EXPECT_EQ(occupancyAt(mapper.buildGlobalMap(), 16.025, 0.025), 100);
+}
+
+TEST(MapperCoreTest, SubmapKnownOverlapCountsOnlyInsertableRays)
+{
+  SubmapGrid grid(0, Pose2{}, MapperConfig{}.submap);
+  Scan scan;
+  scan.points = {Vec2{16.0, 0.0}, Vec2{0.0, 14.0}};
+  scan.origins = {Vec2{1.0, 0.0}, Vec2{0.0, -1.0}};
+  Scan seed;
+  seed.points = {scan.points.front()};
+  seed.origins = {scan.origins.front()};
+  grid.insertScan(Pose2{}, seed);
+
+  // The extra rays end in known space but are too long, degenerate, or nonfinite.
+  scan.points.insert(scan.points.end(), 3, seed.points.front());
+  scan.origins.emplace_back(0.0, 0.0);
+  scan.origins.push_back(seed.points.front());
+  scan.origins.emplace_back(std::numeric_limits<double>::infinity(), 0.0);
+  EXPECT_DOUBLE_EQ(grid.computeKnownOverlapRatio(Pose2{}, scan), 0.5);
+  scan.origins.clear();
+  EXPECT_DOUBLE_EQ(grid.computeKnownOverlapRatio(Pose2{}, scan), 0.0);
+}
+
+TEST(MapperCoreTest, OutOfRangeScansDoNotAdvanceSubmapPromotion)
+{
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    MapperConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.async_loop_closure = async;
+    cfg.submap_num_scans = 6;
+    cfg.keyframe_dist_m = 0.10;
+    cfg.match_window_lin = 0.05;
+    MapperCore mapper(cfg);
+    for (int i = 0; i < 9; ++i) {
+      SCOPED_TRACE(i);
+      const Pose2 odom{0.0, 0.20 * i, 0.0};
+      auto scan = makeBendingWallScan(odom.y, 3.025);
+      // The secondary starts after three inserts. The next three scans still
+      // have endpoints on the mapped walls, but every ray is beyond range.
+      const bool out_of_range = i >= 3 && i < 6;
+      if (out_of_range) {
+        scan.origins.assign(scan.points.size(), Vec2{-20.0, 0.0});
+      }
+      const auto update = mapper.processScan(0.1 * i, scan, odom);
+      ASSERT_EQ(update.keyframe_inserted, !out_of_range);
+      if (out_of_range) {
+        EXPECT_FALSE(update.map_write_allowed);
+        EXPECT_NEAR(update.pose.y, odom.y, 0.05);
+      }
+      EXPECT_EQ(mapper.numFinishedSubmaps(), i == 8 ? 1u : 0u);
+    }
+    EXPECT_EQ(occupancyAt(mapper.buildGlobalMap(), 3.025, 0.775), 100);
+  }
+}
+
+TEST(MapperCoreTest, InPlaceRotationKeyframesKeepMovingTurnPrecision)
+{
+  const auto world = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scan_cfg;
+  scan_cfg.beams = 360;
+  scan_cfg.noise_std = 0.0;
+  std::mt19937 rng(42);
+
+  MapperConfig cfg;
+  cfg.enable_loop_closure = false;
+  cfg.keyframe_ang_rad = 0.15;
+  cfg.in_place_keyframe_ang_rad = 0.30;
+  MapperCore mapper(cfg);
+  const Pose2 start(2.0, 2.0, 0.0);
+  const auto process = [&](double stamp, const Pose2& delta) {
+    const Pose2 pose = start * delta;
+    return mapper.processScan(stamp, sim::make_scan(world, pose, scan_cfg, rng), pose);
+  };
+
+  ASSERT_TRUE(process(0.0, Pose2{}).keyframe_inserted);
+  const auto small_turn = process(0.1, Pose2{0.0, 0.0, 0.20});
+  ASSERT_TRUE(small_turn.map_write_allowed);
+  EXPECT_FALSE(small_turn.keyframe_inserted);
+  ASSERT_TRUE(process(0.2, Pose2{0.0, 0.0, 0.32}).keyframe_inserted);
+  ASSERT_TRUE(process(0.3, Pose2{0.15, 0.0, 0.50}).keyframe_inserted);
+  EXPECT_EQ(mapper.numKeyframes(), 3u);
+}
+
+TEST(MapperCoreTest, ActiveSubmapRebuildRemovesGhostWallAfterLoopBending)
+{
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    MapperConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.async_loop_closure = async;
+    cfg.require_local_loop_consistency = false;
+    cfg.graph_opt.use_gnc_tls = false;
+    cfg.submap_num_scans = 6;
+    cfg.keyframe_dist_m = 0.10;
+    cfg.submap.enable_dynamic_filter = false;
+    cfg.match_window_lin = 0.05;
+    cfg.match_window_ang = 0.02;
+    MapperCore mapper(cfg);
+
+    // Both walls are seen by the first three keyframes. A slip in the fourth
+    // keyframe shifts a wall outward, while the opposite wall still overlaps.
+    for (int i = 0; i < 4; ++i) {
+      const Pose2 odom{0.0, 0.20 * i, 0.0};
+      const double wall_x = i == 3 ? 3.375 : 3.025;
+      const auto scan = makeBendingWallScan(odom.y, wall_x);
+      ASSERT_TRUE(mapper.processScan(0.1 * i, scan, odom).keyframe_inserted);
+    }
+    ASSERT_EQ(mapper.numFinishedSubmaps(), 0u);
+    const auto before = mapper.buildGlobalMap();
+    EXPECT_EQ(occupancyAt(before, 3.025, 0.775), 100);
+    EXPECT_EQ(occupancyAt(before, 3.375, 0.775), 100);
+
+    // Rotate the newest keyframe about the ghost wall's midpoint and move
+    // that midpoint onto the wall observed by the earlier keyframes.
+    const Pose2 old_pose = mapper.keyframePose(3);
+    const Pose2 corrected_pose = alignGhostWall(old_pose);
+    ASSERT_GT((corrected_pose.trans() - old_pose.trans()).norm(), 0.20);
+    PoseEdge2D edge{2, 3, mapper.keyframePose(2).inverse() * corrected_pose,
+                   Eigen::Matrix3d::Identity() * 1e6, true};
+    edge.multi_frame_confirmed = true;
+    if (async) {
+      LoopWorkerResult result;
+      result.found = true;
+      result.kf_id = 3;
+      result.edge = edge;
+      result.optimized_poses = {mapper.keyframePose(0), mapper.keyframePose(1),
+                                mapper.keyframePose(2), corrected_pose};
+      ASSERT_EQ(mapper.applyAsyncLoopResults({result}), 1);
+    } else {
+      ASSERT_EQ(mapper.applyLoopClosureEdges({edge}), 1);
+    }
+
+    EXPECT_EQ(mapper.numActiveSubmapRebuilds(), 2u);
+    const auto after = mapper.buildGlobalMap();
+    for (const double y : {0.675, 0.775, 0.875}) {
+      EXPECT_EQ(occupancyAt(after, 3.025, y), 100);
+      EXPECT_NE(occupancyAt(after, 3.375, y), 100);
+    }
+  }
+}
+
+TEST(MapperCoreTest, FreezeBoundaryRebuildRejectsStaleAsyncDerivatives)
+{
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    MapperConfig cfg;
+    cfg.async_loop_closure = async;
+    cfg.loop_check_every_n_keyframes = 100;
+    cfg.require_local_loop_consistency = false;
+    cfg.graph_opt.use_gnc_tls = false;
+    cfg.submap_num_scans = 6;
+    cfg.keyframe_dist_m = 0.10;
+    cfg.submap.enable_dynamic_filter = false;
+    cfg.match_window_lin = 0.05;
+    cfg.match_window_ang = 0.02;
+    MapperCore mapper(cfg);
+
+    for (int i = 0; i < 6; ++i) {
+      const Pose2 odom{0.0, 0.20 * i, 0.0};
+      const auto scan = makeBendingWallScan(odom.y, i == 5 ? 3.375 : 3.025);
+      ASSERT_TRUE(mapper.processScan(0.1 * i, scan, odom).keyframe_inserted);
+      ASSERT_EQ(mapper.numFinishedSubmaps(), i == 5 ? 1u : 0u);
+    }
+    FrozenGlobalMapCache cache;
+    const auto snapshot = mapper.captureGlobalMapSnapshot();
+    const auto& original_grid = snapshot.slices.front().immutable_grid;
+    ASSERT_TRUE(original_grid);
+    const auto before = MapperCore::buildGlobalMapFromSnapshot(snapshot, &cache);
+    EXPECT_EQ(occupancyAt(before, 3.375, 0.775), 100);
+
+    const Pose2 corrected_pose = alignGhostWall(mapper.keyframePose(5));
+    PoseEdge2D edge{4, 5, mapper.keyframePose(4).inverse() * corrected_pose,
+                   Eigen::Matrix3d::Identity() * 1e6, true};
+    edge.multi_frame_confirmed = true;
+    if (async) {
+      auto builds = mapper.takePendingSubmapBuilds();
+      ASSERT_EQ(builds.size(), 1u);
+      const auto old_generation = builds.front().grid_generation;
+      AsyncLoopWorker worker;
+      worker.enqueue_submap_build(std::move(builds.front()));
+      ASSERT_TRUE(worker.wait_idle(5000));
+      const auto stale = worker.drain_results();
+      ASSERT_EQ(stale.size(), 1u);
+      ASSERT_EQ(stale.front().built_freezes.size(), 1u);
+      ASSERT_EQ(stale.front().built_fields.size(), 1u);
+      EXPECT_EQ(stale.front().built_freezes.front().grid_generation, old_generation);
+      EXPECT_EQ(stale.front().built_fields.front().grid_generation, old_generation);
+
+      LoopWorkerResult loop;
+      loop.found = true;
+      loop.kf_id = 5;
+      loop.edge = edge;
+      for (int id = 0; id < 5; ++id) {
+        loop.optimized_poses.push_back(mapper.keyframePose(id));
+      }
+      loop.optimized_poses.push_back(corrected_pose);
+      ASSERT_EQ(mapper.applyAsyncLoopResults({loop}), 1);
+      const auto rebuilt = mapper.captureGlobalMapSnapshot().slices.front().immutable_grid;
+      ASSERT_TRUE(rebuilt);
+      EXPECT_NE(rebuilt, original_grid);
+      EXPECT_FALSE(rebuilt->finished());
+
+      const auto version = mapper.mapVersion();
+      EXPECT_EQ(mapper.applyAsyncLoopResults(stale), 0);
+      EXPECT_EQ(mapper.mapVersion(), version);
+      EXPECT_EQ(mapper.numCachedLoopFields(), 0u);
+      EXPECT_EQ(mapper.captureGlobalMapSnapshot().slices.front().immutable_grid, rebuilt);
+
+      builds = mapper.takePendingSubmapBuilds();
+      ASSERT_EQ(builds.size(), 1u);
+      EXPECT_EQ(builds.front().submap_id, stale.front().built_freezes.front().submap_id);
+      EXPECT_EQ(builds.front().grid_generation, old_generation + 1u);
+      EXPECT_TRUE(builds.front().compress_on_build);
+      worker.enqueue_submap_build(std::move(builds.front()));
+      ASSERT_TRUE(worker.wait_idle(5000));
+      const auto fresh = worker.drain_results();
+      ASSERT_EQ(fresh.size(), 1u);
+      ASSERT_EQ(fresh.front().built_freezes.size(), 1u);
+      ASSERT_EQ(fresh.front().built_fields.size(), 1u);
+      EXPECT_EQ(fresh.front().built_freezes.front().grid_generation, old_generation + 1u);
+      EXPECT_EQ(fresh.front().built_fields.front().grid_generation, old_generation + 1u);
+      EXPECT_EQ(mapper.applyAsyncLoopResults(fresh), 0);
+      EXPECT_EQ(mapper.mapVersion(), version + 1u);
+    } else {
+      ASSERT_EQ(mapper.applyLoopClosureEdges({edge}), 1);
+    }
+
+    EXPECT_EQ(mapper.numActiveSubmapRebuilds(), 2u);
+    EXPECT_EQ(mapper.numCachedLoopFields(), 1u);
+    const auto corrected = mapper.captureGlobalMapSnapshot();
+    const auto& corrected_grid = corrected.slices.front().immutable_grid;
+    ASSERT_TRUE(corrected_grid);
+    EXPECT_NE(corrected_grid, original_grid);
+    EXPECT_TRUE(corrected_grid->finished());
+    bool cache_hit = true;
+    const auto after = MapperCore::buildGlobalMapFromSnapshot(corrected, &cache, &cache_hit);
+    EXPECT_FALSE(cache_hit);
+    for (const double y : {0.675, 0.775, 0.875}) {
+      EXPECT_EQ(occupancyAt(after, 3.025, y), 100);
+      EXPECT_NE(occupancyAt(after, 3.375, y), 100);
+    }
+  }
+}
+
+TEST(MapperCoreTest, ResumedSessionRebuildUsesLiveKeyframeIdOffset)
+{
+  MapperConfig cfg;
+  cfg.enable_loop_closure = false;
+  cfg.require_local_loop_consistency = false;
+  cfg.submap_num_scans = 6;
+  cfg.keyframe_dist_m = 0.10;
+  cfg.submap.enable_dynamic_filter = false;
+  cfg.match_window_lin = 0.05;
+  cfg.match_window_ang = 0.02;
+  MapperCore historical(cfg);
+  ASSERT_TRUE(historical.processScan(0.0, makeBendingWallScan(0.0, 3.025), Pose2{})
+                  .keyframe_inserted);
+  const std::string path = "/tmp/sloc_rebuild_resumed_session.ssmap";
+  std::string err;
+  ASSERT_TRUE(historical.saveSession(path, err)) << err;
+  const Pose2 resume_pose{0.0, 5.0, 0.0};
+  MapperCore mapper(cfg);
+  const bool loaded = mapper.loadSession(path, err, resume_pose, true);
+  std::remove(path.c_str());
+  ASSERT_TRUE(loaded) << err;
+  const auto historical_grid = mapper.captureGlobalMapSnapshot().slices.front().immutable_grid;
+  ASSERT_TRUE(historical_grid);
+
+  for (int i = 0; i < 4; ++i) {
+    const Pose2 odom{0.0, 0.20 * i, 0.0};
+    const auto scan = makeBendingWallScan(odom.y, i == 3 ? 3.375 : 3.025);
+    const auto update = mapper.processScan(1.0 + 0.1 * i, scan, odom);
+    ASSERT_TRUE(update.keyframe_inserted);
+    EXPECT_EQ(update.keyframe_id, i + 1);
+  }
+  EXPECT_EQ(occupancyAt(mapper.buildGlobalMap(), 3.375, 5.775), 100);
+
+  const Pose2 corrected_pose = resume_pose * alignGhostWall(resume_pose.inverse() *
+                                                           mapper.keyframePose(4));
+  LoopWorkerResult loop;
+  loop.found = true;
+  loop.kf_id = 4;
+  loop.edge = {3, 4, mapper.keyframePose(3).inverse() * corrected_pose,
+               Eigen::Matrix3d::Identity() * 1e6, true};
+  for (int id = 0; id < 4; ++id) {
+    loop.optimized_poses.push_back(mapper.keyframePose(id));
+  }
+  loop.optimized_poses.push_back(corrected_pose);
+  ASSERT_EQ(mapper.applyAsyncLoopResults({loop}), 1);
+  EXPECT_EQ(mapper.numActiveSubmapRebuilds(), 2u);
+  EXPECT_EQ(mapper.captureGlobalMapSnapshot().slices.front().immutable_grid, historical_grid);
+  const auto after = mapper.buildGlobalMap();
+  EXPECT_EQ(occupancyAt(after, 3.025, 0.775), 100);
+  EXPECT_EQ(occupancyAt(after, 3.025, 5.775), 100);
+  EXPECT_NE(occupancyAt(after, 3.375, 5.775), 100);
+}
+
+TEST(MapperCoreTest, FinalReprojectionFreeRayCapOverridesOnlineCap)
+{
+  MapperConfig cfg;
+  cfg.submap.max_free_ray_range = 10.0;
+  cfg.reproj_max_free_ray_range = 8.0;
+  cfg.reproj_occ_thresh = 0.60;
+  MapperCore mapper(cfg);
+  Scan scan;
+  scan.points.emplace_back(9.025, 0.025);
+  ASSERT_TRUE(mapper.processScan(0.0, scan, Pose2{}).keyframe_inserted);
+
+  const auto online = mapper.buildGlobalMap();
+  EXPECT_EQ(occupancyAt(online, 8.525, 0.025), 0);
+  const auto reprojected = mapper.buildGlobalMap(true);
+  EXPECT_EQ(occupancyAt(reprojected, 7.525, 0.025), 0);
+  EXPECT_EQ(occupancyAt(reprojected, 8.525, 0.025), -1);
+  EXPECT_EQ(occupancyAt(reprojected, 9.025, 0.025), 100);
+}
+
+TEST(MapperCoreTest, StitchingKeepsConfirmedWallAgainstOverlappingFreeSpace)
+{
+  GlobalMapSnapshot snapshot;
+  snapshot.occ_thresh = 0.55;
+  snapshot.free_thresh = 0.45;
+  GlobalMapSubmapSlice wall;
+  wall.width = 1;
+  wall.height = 1;
+  wall.resolution = snapshot.resolution;
+  wall.copied_prob_u8 = {206u};  // p = 0.81
+  GlobalMapSubmapSlice free_space = wall;
+  free_space.copied_prob_u8 = {84u};  // p = 0.33
+  snapshot.slices = {wall, free_space, free_space, free_space};
+
+  const auto map = MapperCore::buildGlobalMapFromSnapshot(snapshot);
+  EXPECT_EQ(occupancyAt(map, 0.025, 0.025), 100);
+  snapshot.slices.erase(snapshot.slices.begin());
+  EXPECT_EQ(occupancyAt(MapperCore::buildGlobalMapFromSnapshot(snapshot), 0.025, 0.025), 0);
+}
+
 TEST(MapperCoreTest, WarehouseLoopMappingLoopClosureAndLocalizerRoundtrip)
 {
   const auto gt_map = sim::make_warehouse(0.05);
@@ -1251,6 +1685,7 @@ TEST(MapperCoreTest, CoarseFineLoopJobPreservesFarPointsAndFullFineScan)
   cfg.loop_min_submap_gap = 1;
   cfg.loop_search_radius_m = 10.0;
   cfg.loop_map_resolution_m = 0.05;
+  cfg.submap.max_ray_range = 16.0;
 
   MapperCore mapper(cfg);
 
@@ -1258,13 +1693,16 @@ TEST(MapperCoreTest, CoarseFineLoopJobPreservesFarPointsAndFullFineScan)
   // 随位姿平移反变换到机器人系，确保扫描匹配准确跟踪位移并冻结子图。
   auto make_scan_at = [](const Pose2 & p_world) {
     Scan s;
-        for (int i = 0; i < 1200; ++i) {
+    for (int i = 0; i < 1200; ++i) {
       const double a = (2.0 * M_PI * i) / 1200.0;
       s.points.push_back({1.5 * std::cos(a) - p_world.x, 1.5 * std::sin(a) - p_world.y});
     }
     for (int i = 0; i < 36; ++i) {
       const double a = (2.0 * M_PI * i) / 36.0;
       s.points.push_back({12.0 * std::cos(a) - p_world.x, 12.0 * std::sin(a) - p_world.y});
+    }
+    for (int i = 0; i < 8; ++i) {
+      s.points.emplace_back(18.0, 0.1 * i);
     }
     return s;
   };
@@ -1281,7 +1719,7 @@ TEST(MapperCoreTest, CoarseFineLoopJobPreservesFarPointsAndFullFineScan)
 
   LoopJob job;
   ASSERT_TRUE(mapper.buildLoopJob(last_kf, job, false));
-  // 1. 精修 scan 必须保留 100% 原始点（1236 点）
+  // Fine matching keeps every ray within the submap range (1236 points).
   EXPECT_EQ(job.scan.points.size(), expected_pts);
   // 2. 粗搜 coarse_scan 必须显著压缩近处冗余点，但 100% 保留 36 个远处稀疏点
   EXPECT_FALSE(job.coarse_scan.points.empty());
@@ -2298,7 +2736,7 @@ TEST(MapperCoreTest, EvaluatedCacheHitsSurviveRebuildUnderFieldLimit)
       // Reuse the oldest field before rebuilding the missing candidate.
       result.local_evaluated_ids = {builds[0].submap_id, builds[2].submap_id};
     }
-    result.built_fields.emplace_back(builds[i].submap_id, std::move(field));
+    result.built_fields.push_back({builds[i].submap_id, std::move(field), builds[i].grid_generation});
     (void)mapper.applyAsyncLoopResults({result});
   }
   EXPECT_EQ(mapper.numCachedLoopFields(), 2u);
@@ -2362,14 +2800,14 @@ TEST(MapperCoreTest, LocalLoopSkipsUnusedGlobalReloadButStillFreezesSubmaps)
   ASSERT_TRUE(both.found);
   EXPECT_EQ(both.local_evaluated_ids, (std::vector<int>{1, 2}));
   ASSERT_EQ(both.built_fields.size(), 1u);
-  EXPECT_EQ(both.built_fields.front().first, 2);
+  EXPECT_EQ(both.built_fields.front().submap_id, 2);
 
   job.max_local_candidates_eval = 1;
   job.min_score = 1.1;
   const auto miss = run();
   EXPECT_EQ(miss.local_evaluated_ids, (std::vector<int>{1}));
   ASSERT_EQ(miss.built_fields.size(), 1u);
-  EXPECT_EQ(miss.built_fields.front().first, 2);
+  EXPECT_EQ(miss.built_fields.front().submap_id, 2);
   job.min_score = LoopJob{}.min_score;
   job.candidates.back().local_window_eligible = false;
   job.pending_submap_builds.front().compress_on_build = true;
@@ -2383,8 +2821,8 @@ TEST(MapperCoreTest, LocalLoopSkipsUnusedGlobalReloadButStillFreezesSubmaps)
   job.candidates.erase(job.candidates.begin());
   const auto fallback = run();
   ASSERT_EQ(fallback.built_fields.size(), 1u);
-  EXPECT_EQ(fallback.built_fields.front().first, 2);
-  EXPECT_TRUE(fallback.built_fields.front().second->valid());
+  EXPECT_EQ(fallback.built_fields.front().submap_id, 2);
+  EXPECT_TRUE(fallback.built_fields.front().field->valid());
 }
 
 TEST(MapperCoreTest, MultiEdgeLocalLoopAddsPairwiseConsistentExtraEdgeAndRejectsInconsistent)

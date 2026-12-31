@@ -30,6 +30,46 @@ namespace sloc {
 
 namespace {
 
+void filterSubmapRays(Scan& scan, double max_ray_range) {
+  const bool has_origins = scan.origins.size() == scan.points.size();
+  const bool has_intensities = scan.hasIntensities();
+  const bool has_sensor_ids = scan.sensor_ids.size() == scan.points.size();
+  const double max_r2 = max_ray_range * max_ray_range;
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < scan.points.size(); ++i) {
+    const auto& point = scan.points[i];
+    const double dx = point.x() - (has_origins ? scan.origins[i].x() : 0.0);
+    const double dy = point.y() - (has_origins ? scan.origins[i].y() : 0.0);
+    const double r2 = dx * dx + dy * dy;
+    if (!std::isfinite(r2) || !(r2 > 1e-6 && r2 <= max_r2)) {
+      continue;
+    }
+    if (kept != i) {
+      scan.points[kept] = point;
+      if (has_origins) {
+        scan.origins[kept] = scan.origins[i];
+      }
+      if (has_intensities) {
+        scan.intensities[kept] = scan.intensities[i];
+      }
+      if (has_sensor_ids) {
+        scan.sensor_ids[kept] = scan.sensor_ids[i];
+      }
+    }
+    ++kept;
+  }
+  scan.points.resize(kept);
+  if (has_origins) {
+    scan.origins.resize(kept);
+  }
+  if (has_intensities) {
+    scan.intensities.resize(kept);
+  }
+  if (has_sensor_ids) {
+    scan.sensor_ids.resize(kept);
+  }
+}
+
 std::uint32_t compute_match_fault_flags(const MatchResult& mr, double known_overlap, bool match_ok,
                                         bool rapid_turn_guard_trip, bool allow_map_write,
                                         const MapperConfig& cfg) {
@@ -326,6 +366,7 @@ void MapperCore::reset() {
   pending_global_loops_.clear();
   pending_local_loops_.clear();
   active_submaps_.clear();
+  active_submap_rebuilds_ = 0;
   finished_submaps_.clear();
   field_lru_order_.clear();
   submap_spatial_hash_.clear();
@@ -395,7 +436,7 @@ void MapperCore::onImuTilt(double roll_rad, double pitch_rad) {
   has_imu_tilt_ = true;
 }
 
-Scan MapperCore::preprocessScan(const Scan& raw_scan) const {
+Scan MapperCore::preprocessScan(const Scan& raw_scan, bool& rejected_all_submap_rays) const {
   Scan sanitized;
   const bool has_raw_org = (raw_scan.origins.size() == raw_scan.points.size());
   const bool has_raw_int = raw_scan.hasIntensities();
@@ -436,6 +477,9 @@ Scan MapperCore::preprocessScan(const Scan& raw_scan) const {
   if (cfg_.enable_tilt_projection && has_imu_tilt_) {
     filtered = project_scan_horizontal(filtered, imu_roll_, imu_pitch_);
   }
+  const bool had_points = !filtered.points.empty();
+  filterSubmapRays(filtered, cfg_.submap.max_ray_range);
+  rejected_all_submap_rays = had_points && filtered.points.empty();
 
   // 自适应 2D 空间网格均匀降采样：针对 40Hz 高密雷达（如 1080 束）消除近密远疏权重偏斜并提速
   if (cfg_.scan_voxel_size_m > 1e-3 &&
@@ -550,8 +594,26 @@ bool MapperCore::shouldInsertKeyframe(const Pose2& pose) const {
     return true;
   }
   const double dist = std::hypot(pose.x - last_kf_pose_.x, pose.y - last_kf_pose_.y);
+  if (dist >= cfg_.keyframe_dist_m) {
+    return true;
+  }
   const double dang = std::abs(wrap_angle(pose.theta - last_kf_pose_.theta));
-  return dist >= cfg_.keyframe_dist_m || dang >= cfg_.keyframe_ang_rad;
+  const bool in_place = cfg_.in_place_keyframe_ang_rad > 0.0 &&
+                        cfg_.in_place_keyframe_ang_rad > cfg_.keyframe_ang_rad &&
+                        dist < cfg_.in_place_dist_thresh_m;
+  return dang >= (in_place ? cfg_.in_place_keyframe_ang_rad : cfg_.keyframe_ang_rad);
+}
+
+const Keyframe* MapperCore::findKeyframeById(int kf_id) const {
+  if (keyframes_.empty() || kf_id < keyframes_.front().id) {
+    return nullptr;
+  }
+  // Live keyframe IDs are contiguous, starting after the restored historical nodes.
+  const auto index = static_cast<std::size_t>(kf_id - keyframes_.front().id);
+  if (index >= keyframes_.size() || keyframes_[index].id != kf_id) {
+    return nullptr;
+  }
+  return &keyframes_[index];
 }
 
 bool MapperCore::hasStraightYawBiasAlarm(double* deg_per_100m_out, double* sigma_out) const {
@@ -1195,8 +1257,10 @@ void MapperCore::fuseFrontendPosterior(const FrontendPriorStep& prior,
 MapperUpdate MapperCore::processScanWithDelta(double stamp_s, const Scan& raw_scan,
                                               const Pose2& odom_delta, bool has_odom) {
   MapperUpdate out;
-  Scan scan = preprocessScan(raw_scan);
-  if (scan.points.empty()) {
+  bool rejected_all_submap_rays = false;
+  Scan scan = preprocessScan(raw_scan, rejected_all_submap_rays);
+  // In an established submap, an out-of-range scan still advances the motion prior.
+  if (scan.points.empty() && (!rejected_all_submap_rays || !initialized_ || resuming_session_)) {
     pending_loop_.reset();
     out.pose = current_pose_;
     out.pose_in_keyframe = last_kf_pose_.inverse() * current_pose_;
@@ -1435,8 +1499,12 @@ void MapperCore::commitKeyframeAndSubmaps(double stamp_s, const Scan& scan, cons
 
   // 当最老活跃子图满帧时冻结；升格副活跃子图前先 flush 后台写队列，确保零数据竞争
   bool submap_just_frozen = false;
-  if (active_submaps_.front().scheduled_inserts >= cfg_.submap_num_scans) {
+  const bool can_try_promotion = active_submaps_.size() > 1 && active_submaps_[1].grid &&
+                                 active_submaps_.front().scheduled_inserts >= cfg_.submap_num_scans;
+  if (can_try_promotion) {
     flushSecondarySubmapWriter();
+  }
+  if (can_try_promotion && !active_submaps_[1].grid->empty()) {
     SubmapRecord done = std::move(active_submaps_.front());
     active_submaps_.pop_front();
     // 异步闭环模式下将耗时的冻结压缩、BEV 特征提取与 MapField 构建全部卸载至后台线程，
@@ -1517,6 +1585,9 @@ void MapperCore::commitKeyframeAndSubmaps(double stamp_s, const Scan& scan, cons
         current_pose_ = graph_.nodePose(kf_id);
         last_kf_pose_ = current_pose_;
         local_smoother_.rebaseFromGraph(graph_);
+        if (pgo_stats.iterations > 0) {
+          rebuildDeformedActiveSubmaps();
+        }
         resetPoseCovarianceKeepBias();
         rebuildSubmapSpatialHash();
       }
